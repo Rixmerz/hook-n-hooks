@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.2.0] - 2026-11-29
+## [1.2.1] - 2026-11-29
+
+### Fixed
+
+- The launcher (`bin/hk`) pinned 1.1.1, so the v1.2.0 tag was refused by the release check and never published. 1.2.1 ships the 1.2.0 change with every version string aligned.
+
+## [1.2.0] - 2026-11-29 (not published)
 
 ### Changed
 
@@ -151,7 +157,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and verifies its SHA256.
 - CI on Linux, macOS and Windows, and a release workflow for six targets.
 
-[Unreleased]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.0.0...v1.1.0
