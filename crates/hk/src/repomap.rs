@@ -66,7 +66,19 @@ pub fn render_with(root: &Path, short: bool) -> String {
             }
             return cap(out);
         }
-        out.push_str("stack: unknown\n");
+        // A repository whose projects live one level down (a backend and a
+        // frontend side by side) has no manifest at its root: name the stack
+        // of each folder instead of saying "unknown".
+        let by_folder = stacks_by_folder(root);
+        if by_folder.is_empty() {
+            out.push_str("stack: unknown\n");
+        } else {
+            out.push_str("stack by folder:\n");
+            for (name, stacks) in by_folder.iter().take(PER_DIR) {
+                let names: Vec<&str> = stacks.iter().map(|s| s.name).collect();
+                out.push_str(&format!("  {name}/: {}\n", names.join(", ")));
+            }
+        }
     } else {
         let names: Vec<&str> = stacks.iter().map(|s| s.name).collect();
         out.push_str(&format!("stack: {}\n", names.join(", ")));
@@ -177,6 +189,27 @@ fn git_line(root: &Path) -> Option<String> {
 }
 
 /// Direct children that are git repositories.
+/// Direct, non-hidden subfolders that hold a recognised manifest, sorted.
+fn stacks_by_folder(root: &Path) -> Vec<(String, Vec<crate::stack::Stack>)> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .filter_map(|p| {
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+                return None;
+            }
+            let st = crate::stack::detect(&p);
+            (!st.is_empty()).then_some((name, st))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
 fn sub_repos(root: &Path) -> Vec<std::path::PathBuf> {
     if root.join(".git").exists() {
         return Vec::new();

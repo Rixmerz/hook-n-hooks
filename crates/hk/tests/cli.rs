@@ -241,3 +241,22 @@ fn hook_handles_chains_and_stdout_only_pipes() {
         "{cmd}"
     );
 }
+
+#[test]
+fn session_start_names_stack_per_folder_when_root_has_none() {
+    let root = std::env::temp_dir().join(format!("hk-by-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("backend")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::write(root.join("backend/Cargo.toml"), "[package]\nname='b'\n").unwrap();
+    std::fs::write(root.join("web/deno.json"), "{}").unwrap();
+    let cwd = root.to_string_lossy().replace('\\', "\\\\");
+    let (code, out) = hook("session-start", &format!(r#"{{"cwd":"{cwd}"}}"#));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 0);
+    assert!(!out.contains("stack: unknown"), "{out}");
+    assert!(out.contains("stack by folder:"), "{out}");
+    assert!(out.contains("backend/: rust"), "{out}");
+    assert!(out.contains("web/: deno"), "{out}");
+}

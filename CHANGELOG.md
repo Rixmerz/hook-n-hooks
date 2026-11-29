@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-29
+
+### Changed
+
+- The repo map no longer says `stack: unknown` for a repository whose projects live one folder down (a backend and a frontend side by side, no manifest at the root). It prints `stack by folder:` with each folder's stack instead.
+
 ## [1.1.1] - 2026-11-26
 
 ### Fixed
@@ -145,7 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and verifies its SHA256.
 - CI on Linux, macOS and Windows, and a release workflow for six targets.
 
-[Unreleased]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Rixmerz/hook-n-hooks/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Rixmerz/hook-n-hooks/compare/v0.1.0...v1.0.0
