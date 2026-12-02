@@ -283,6 +283,17 @@ fn ci_line(root: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Drop one pair of quotes wrapping the whole command. Quotes at only one end
+/// belong to the command (`echo "hi"`) and are kept.
+fn unquote(c: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = c.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    c
+}
+
 pub fn ci_commands(yaml: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_script: Option<usize> = None;
@@ -298,7 +309,7 @@ pub fn ci_commands(yaml: &str) -> Vec<String> {
             }
         }
         let mut push = |c: &str| {
-            let c = c.trim().trim_matches(['"', '\'']).trim();
+            let c = unquote(c.trim()).trim();
             if !c.is_empty() && c != "|" && c != ">" && !out.iter().any(|x| x == c) {
                 out.push(c.chars().take(80).collect());
             }
@@ -401,6 +412,15 @@ fn tree(dir: &Path, depth: usize, ignored: &[String], out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_commands_keep_quotes_inside_the_command() {
+        let gh = "jobs:\n  t:\n    steps:\n      - run: echo \"hi\"\n      - run: 'make test'\n      - run: grep -q 'x' f\n";
+        assert_eq!(
+            ci_commands(gh),
+            vec!["echo \"hi\"", "make test", "grep -q 'x' f"]
+        );
+    }
 
     #[test]
     fn reads_ci_commands() {

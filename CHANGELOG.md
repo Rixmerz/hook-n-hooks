@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hk stats` showed 0 for a run whose wrapped output was longer than the raw one, hiding a token loss. The loss is now subtracted: the totals and the per-filter, project and session columns are net and can be negative, the summary says how many tokens were lost when any were, and `hk stats --json` adds `tokens_lost`.
+- The repo map cut the closing quote off a CI command such as `echo "hi"`, because it stripped quotes from each end separately. Only a pair of quotes wrapping the whole command is dropped now.
 - A short output that needed no summary cost more tokens than it saved: `hk run` added the `[hk] log:` header and the footer (~130 characters with the path) to it, so `ruff check .` printing `All checks passed!` (18 characters) reached Claude as 133. Now an output that hides nothing, or is no longer than its summary plus that frame, is printed as it is, with no header, footer or log, and counted as `passthrough` in `hk stats`. A command still running after 2 seconds prints the log path first, as before, so a timeout kill still leaves it.
 
 ## [1.2.1] - 2026-11-29
