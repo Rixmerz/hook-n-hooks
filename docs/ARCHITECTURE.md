@@ -122,15 +122,19 @@ and neither was the separate marketplace-reference page (the full `owner` and
    gets an argv and runs it directly, with no shell, so the same code runs on
    every OS. On Windows, `.cmd` shims (npm, pnpm, npx) found on `PATH` run
    through `cmd /C`.
-6. **`hk run`** prints `[hk] log: <path>` first and flushes it. Then it merges
-   the child's stdout and stderr into one pipe (`std::io::pipe`), which keeps
-   their interleaving. Every chunk is teed to the log as it arrives, so a
-   timeout kill still leaves the path in Claude's output and the log on disk.
-   Stdin is inherited.
+6. **`hk run`** merges the child's stdout and stderr into one pipe
+   (`std::io::pipe`), which keeps their interleaving. Every chunk is teed to
+   the log as it arrives. When the child is still running after 2 seconds,
+   `[hk] log: <path>` is printed and flushed at once, so a timeout kill still
+   leaves the path in Claude's output and the log on disk. Stdin is inherited.
 7. When the child exits, the cleaned output goes to the filter.
    `text::clean` strips ANSI, normalises CRLF, and collapses `\r` progress
    redraws. If the filter returns `None`, or a result that is not shorter than
-   the input, the generic filter is used. `hk` then prints the result, appends
+   the input, the generic filter is used. When the result hides nothing, or
+   the whole output is no longer than the result plus the header and footer,
+   the output is printed as it is, with no header or footer, and its log is
+   removed; otherwise the header is printed now if the timer did not print it.
+   `hk` then prints the result, appends
    a stats record, and exits with **the child's exact exit code**: on Unix,
    `128 + signal` for a signal; on Windows, the full 32-bit code, through
    `process::exit`.

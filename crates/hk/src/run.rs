@@ -1,9 +1,13 @@
 //! `hk run`: execute a command, tee its raw output to a local log, print a
 //! compact summary, and exit with the command's exact exit code.
 //!
-//! Golden rule: whenever the printed output differs from the raw output, the
-//! path to the full log is printed. It is printed *first* and flushed, so it
-//! reaches Claude even if the Bash tool's timeout kills us mid-run.
+//! Golden rule: whenever the printed output hides or rewrites any of the raw
+//! output (ANSI colours aside), the path to the full log is printed. A command
+//! still running after `HEADER_AFTER` prints it *first* and flushed, so it
+//! reaches Claude even if the Bash tool's timeout kills us mid-run. One that
+//! ends sooner prints it only when something was hidden: a short output that
+//! needs no summary is printed as it is, with no header, footer or log, since
+//! those cost more tokens than the output itself.
 
 use crate::config::Config;
 use crate::filters::{self, generic, Cmd};
@@ -20,6 +24,11 @@ const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 /// last hour or by the running session.
 const MAX_LOGS: usize = 1000;
 const MIN_AGE_SECS: u64 = 3600;
+/// A command still running after this long gets its log path printed up
+/// front, so a timeout kill leaves it in Claude's output.
+const HEADER_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// The characters of the header and footer lines besides the log path.
+const FRAME_CHARS: usize = 64;
 
 pub struct RunArgs {
     pub filter: Option<String>,
@@ -93,10 +102,7 @@ pub fn run(args: RunArgs) -> i32 {
     let mut log = open_log(&log_path, &args.argv, &cwd);
 
     let mut stdout = std::io::stdout();
-    if log.is_some() {
-        let _ = writeln!(stdout, "[hk] log: {}", log_path.display());
-        let _ = stdout.flush();
-    }
+    let header = Header::start(log.is_some().then(|| log_path.clone()));
 
     let (raw, status) = match execute(&args.argv, log.as_mut(), !args.stdout_only) {
         Ok(v) => v,
@@ -113,6 +119,31 @@ pub fn run(args: RunArgs) -> i32 {
     let c = compact(filter, &raw, exit, &cfg);
     let project = crate::paths::project_root(&cwd);
     let diff = crate::history::compare(&project, &args.argv, &c.text, filter_name);
+    let cleaned = text::clean(&raw);
+    let whole = cleaned.trim_end();
+    let frame = log_path.as_os_str().len() + FRAME_CHARS;
+    // Nothing hidden, or the whole output no longer than summary + frame:
+    // print it as it is, and drop the log, which would only repeat it.
+    if diff.is_none() && (!c.changed || whole.chars().count() <= c.text.chars().count() + frame) {
+        if header.finish(false) {
+            let _ = writeln!(stdout, "{whole}");
+            let _ = stdout.flush();
+            drop(log);
+            let _ = std::fs::remove_file(&log_path);
+            record(
+                &args,
+                &raw,
+                whole.chars().count(),
+                &project,
+                exit,
+                started,
+                "",
+            );
+            return exit;
+        }
+    } else {
+        header.finish(true);
+    }
     let _ = writeln!(stdout, "{}", c.text);
     if let Some(d) = &diff {
         let _ = writeln!(stdout, "{d}");
@@ -132,20 +163,106 @@ pub fn run(args: RunArgs) -> i32 {
     let _ = stdout.flush();
 
     // The log is kept even when nothing was hidden: its path was already printed.
+    record(
+        &args,
+        &raw,
+        c.text.chars().count() + frame,
+        &project,
+        exit,
+        started,
+        c.filter,
+    );
+    exit
+}
+
+/// Append the stats record and prune old logs.
+fn record(
+    args: &RunArgs,
+    raw: &str,
+    out: usize,
+    project: &Path,
+    exit: i32,
+    started: std::time::Instant,
+    filter: &str,
+) {
     let rec = Record {
         ts: now(),
         session: args.session.clone(),
-        filter: c.filter.to_string(),
+        filter: if filter.is_empty() {
+            "passthrough"
+        } else {
+            filter
+        }
+        .to_string(),
         raw: raw.chars().count(),
-        out: c.text.chars().count() + log_path.as_os_str().len() + 64,
+        out,
         project: project.display().to_string(),
         exit: Some(exit),
-        ms: Some((secs * 1000.0) as u64),
+        ms: Some(started.elapsed().as_millis() as u64),
         kind: String::new(),
     };
     let _ = stats::append(&crate::paths::stats_file(), &rec);
     prune_logs(&crate::paths::logs_dir(), &args.session);
-    exit
+}
+
+/// The `[hk] log: <path>` line: printed by a timer once the command has run
+/// `HEADER_AFTER`, else by `finish` when the output needs it.
+struct Header {
+    path: Option<PathBuf>,
+    /// (finished, printed), under one lock so the timer and `finish` agree.
+    state: std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+}
+
+impl Header {
+    fn start(path: Option<PathBuf>) -> Header {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        if let Some(p) = path.clone() {
+            let st = state.clone();
+            std::thread::spawn(move || {
+                let (lock, cv) = &*st;
+                let Ok(g) = lock.lock() else { return };
+                let Ok((mut g, _)) = cv.wait_timeout_while(g, HEADER_AFTER, |s| !s.0) else {
+                    return;
+                };
+                if !g.0 {
+                    print_header(&p);
+                    g.1 = true;
+                }
+            });
+        }
+        Header { path, state }
+    }
+
+    /// Stop the timer; print the header now when `needed` and not printed
+    /// yet. Returns true when the output may go without it (nothing printed).
+    fn finish(&self, needed: bool) -> bool {
+        let (lock, cv) = &*self.state;
+        let mut g = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.0 = true;
+        cv.notify_all();
+        if g.1 {
+            return false;
+        }
+        if needed {
+            if let Some(p) = &self.path {
+                print_header(p);
+                g.1 = true;
+            }
+        }
+        !needed
+    }
+}
+
+fn print_header(path: &Path) {
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "[hk] log: {}", path.display());
+    let _ = out.flush();
 }
 
 /// Run `argv` with stdout and stderr merged into one pipe (preserving their

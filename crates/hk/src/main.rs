@@ -104,8 +104,18 @@ fn main() {
         Some("__emit") => {
             let code: i32 = args.get(1).and_then(|c| c.parse().ok()).unwrap_or(0);
             let text = args.get(2).map(String::as_str).unwrap_or("");
+            // An optional count of filler lines, for an output long enough
+            // that hk compacts it (and so prints its log path).
+            let filler: usize = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0);
             println!("{text}");
             eprintln!("{text} (stderr)");
+            for i in 0..filler {
+                println!("filler line {i}");
+            }
+            // An optional pause before exiting, in milliseconds.
+            if let Some(ms) = args.get(4).and_then(|n| n.parse().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             code
         }
         Some("help" | "--help" | "-h") | None => {

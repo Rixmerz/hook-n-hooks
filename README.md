@@ -8,7 +8,8 @@ not block anything: blocking and safety are what Claude Code's own permission
 modes are for.
 
 Nothing is hidden without a trace. Whenever output is compacted, the first line
-Claude sees is the path to the full log on your disk. There is no telemetry, and
+Claude sees is the path to the full log on your disk. A short output that needs
+no summary is shown as it is, with nothing added. There is no telemetry, and
 stats stay on your machine.
 
 ## What it saves
