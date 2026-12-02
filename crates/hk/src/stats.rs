@@ -40,6 +40,11 @@ impl Record {
     pub fn saved_chars(&self) -> usize {
         self.raw.min(BASH_OUTPUT_CAP).saturating_sub(self.out)
     }
+
+    /// Chars hk added: a wrapped output longer than the raw one costs tokens.
+    pub fn lost_chars(&self) -> usize {
+        self.out.saturating_sub(self.raw.min(BASH_OUTPUT_CAP))
+    }
 }
 
 pub fn tokens(chars: usize) -> usize {
@@ -77,6 +82,7 @@ pub struct Agg {
     pub raw: usize,
     pub out: usize,
     pub saved: usize,
+    pub lost: usize,
 }
 
 impl Agg {
@@ -85,6 +91,12 @@ impl Agg {
         self.raw += r.raw.min(BASH_OUTPUT_CAP);
         self.out += r.out;
         self.saved += r.saved_chars();
+        self.lost += r.lost_chars();
+    }
+
+    /// Saved minus lost, in tokens; negative when hk cost more than it saved.
+    pub fn net_tokens(&self) -> i64 {
+        tokens(self.saved) as i64 - tokens(self.lost) as i64
     }
 }
 
@@ -153,20 +165,26 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
     let mut out = Vec::new();
     out.push(format!(
         "Estimated tokens saved: {} over {} run(s) ({} -> {} chars, tokens = chars/4)",
-        tokens(total.saved),
+        total.net_tokens(),
         total.runs,
         total.raw,
         total.out
     ));
+    if total.lost > 0 {
+        out.push(format!(
+            "  net of {} tokens lost where the wrapped output was longer than the raw one",
+            tokens(total.lost)
+        ));
+    }
     out.push(String::new());
     out.push(format!(
         "{:<16} {:>6} {:>12}",
         "filter", "runs", "tokens saved"
     ));
     let mut filters: Vec<_> = by_filter.into_iter().collect();
-    filters.sort_by_key(|f| std::cmp::Reverse(f.1.saved));
+    filters.sort_by_key(|f| std::cmp::Reverse(f.1.net_tokens()));
     for (name, a) in filters {
-        out.push(format!("{name:<16} {:>6} {:>12}", a.runs, tokens(a.saved)));
+        out.push(format!("{name:<16} {:>6} {:>12}", a.runs, a.net_tokens()));
     }
     out.push(String::new());
     out.push(format!(
@@ -174,10 +192,10 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
         "project (top 10)", "runs", "tokens saved"
     ));
     let mut projects: Vec<_> = by_project.into_iter().collect();
-    projects.sort_by_key(|p| std::cmp::Reverse(p.1.saved));
+    projects.sort_by_key(|p| std::cmp::Reverse(p.1.net_tokens()));
     for (name, a) in projects.into_iter().take(10) {
         let short = shorten(name, 38);
-        out.push(format!("{short:<38} {:>6} {:>12}", a.runs, tokens(a.saved)));
+        out.push(format!("{short:<38} {:>6} {:>12}", a.runs, a.net_tokens()));
     }
     out.push(String::new());
     out.push(format!(
@@ -187,7 +205,7 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
     let mut sessions: Vec<_> = by_session.into_iter().collect();
     sessions.sort_by_key(|s| std::cmp::Reverse(s.1 .0));
     for (name, (_, a)) in sessions.into_iter().take(10) {
-        out.push(format!("{name:<38} {:>6} {:>12}", a.runs, tokens(a.saved)));
+        out.push(format!("{name:<38} {:>6} {:>12}", a.runs, a.net_tokens()));
     }
     out.join("\n")
 }
@@ -224,7 +242,7 @@ pub fn report_json(records: &[Record], scope: &Scope) -> serde_json::Value {
             .or_default()
             .add(r);
     }
-    let agg = |a: &Agg| serde_json::json!({"runs": a.runs, "raw_chars": a.raw, "out_chars": a.out, "tokens_saved": tokens(a.saved)});
+    let agg = |a: &Agg| serde_json::json!({"runs": a.runs, "raw_chars": a.raw, "out_chars": a.out, "tokens_saved": a.net_tokens(), "tokens_lost": tokens(a.lost)});
     let mut out = serde_json::json!({"total": agg(&total)});
     for (k, m) in by {
         out[k] = m
@@ -289,6 +307,21 @@ mod tests {
     fn caps_raw_at_bash_limit() {
         assert_eq!(rec("s", "f", 100_000, 0).saved_chars(), BASH_OUTPUT_CAP);
         assert_eq!(rec("s", "f", 10, 40).saved_chars(), 0);
+        assert_eq!(rec("s", "f", 10, 40).lost_chars(), 30);
+    }
+
+    #[test]
+    fn report_counts_a_longer_output_as_a_loss() {
+        let rs = vec![rec("a", "ruff", 72, 532), rec("a", "pytest", 400, 0)];
+        let r = report(&rs, None);
+        assert!(
+            r.starts_with("Estimated tokens saved: -15 over 2 run(s)"),
+            "{r}"
+        );
+        assert!(r.contains("net of 115 tokens lost"), "{r}");
+        let j = report_json(&rs, &Scope::default());
+        assert_eq!(j["total"]["tokens_lost"], 115);
+        assert_eq!(j["total"]["tokens_saved"], -15);
     }
 
     #[test]
