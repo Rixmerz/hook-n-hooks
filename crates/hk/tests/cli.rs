@@ -26,6 +26,7 @@ fn run_preserves_exit_code_and_prints_log_path() {
                 "__emit",
                 &code.to_string(),
                 "hello",
+                "200",
             ])
             .env("HK_DATA_DIR", &dir)
             .output()
@@ -119,6 +120,39 @@ fn session_start_prints_repo_map() {
 }
 
 #[test]
+fn short_output_goes_through_without_frame_or_log() {
+    let dir = data_dir("short");
+    let out = Command::new(HK)
+        .args(["run", "--session", "t2", "--", HK, "__emit", "1", "hello"])
+        .env("HK_DATA_DIR", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // The whole output, nothing added: a frame would cost more than it saves.
+    assert_eq!(stdout, "hello\nhello (stderr)\n");
+    let logs = dir.join("logs");
+    let kept = std::fs::read_dir(&logs).map_or(0, |d| d.count());
+    assert_eq!(kept, 0, "no log for an output shown whole");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slow_command_prints_log_path_first() {
+    let dir = data_dir("slow");
+    let out = Command::new(HK)
+        .args(["run", "--", HK, "__emit", "0", "hello", "0", "2600"])
+        .env("HK_DATA_DIR", &dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Printed while it ran, so a timeout kill would still have shown it.
+    assert!(stdout.starts_with("[hk] log: "), "{stdout}");
+    assert!(stdout.contains("hello\n"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stdout_only_lets_stderr_through() {
     let dir = data_dir("stdout-only");
     let out = Command::new(HK)
@@ -131,6 +165,7 @@ fn stdout_only_lets_stderr_through() {
             "__emit",
             "0",
             "hi",
+            "200",
         ])
         .env("HK_DATA_DIR", &dir)
         .output()
@@ -160,6 +195,7 @@ fn logs_are_private_and_masked() {
             "__emit",
             "0",
             "Authorization: Bearer abcdefghijklmnopqrstuv",
+            "200",
         ])
         .env("HK_DATA_DIR", &dir)
         .output()
