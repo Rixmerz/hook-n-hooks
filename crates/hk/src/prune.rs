@@ -1,425 +1,538 @@
-//! Audit which MCP servers a project actually uses, and disable the rest for
-//! that project only.
+//! `hk prune`: switch off, per project, what a project loads but never calls.
 //!
-//! Every MCP server costs context in every session: its tool names and its
-//! instructions are sent even when no tool is called. This module reads the
-//! project's own session transcripts (`~/.claude/projects/<encoded cwd>/`),
-//! counts the `mcp__<server>__*` tool calls of the newest sessions, and adds
-//! the servers that were never called to the project's `disabledMcpServers`
-//! list in `~/.claude.json`. Nothing is uninstalled, other projects keep them,
-//! and `hk prune --restore` gives back exactly what hk took away.
+//! Every MCP server, claude.ai connector, plugin and user skill costs context
+//! in every session: tool names, server instructions and skill descriptions
+//! are sent even when nothing is called. This module counts the real calls of
+//! the project's newest sessions (see [`crate::usage`]) and switches off what
+//! was never called, for that project only, through the same settings
+//! Claude Code's own `/mcp`, `/plugin` and `/skills` toggles use:
 //!
-//! Scope: only servers configured in `~/.claude.json` (user scope and this
-//! project's local scope). Plugin servers and claude.ai connectors are not
-//! touched: they are switched on and off elsewhere.
+//! - MCP server or claude.ai connector: `disabledMcpServers` in the project's
+//!   entry of `~/.claude.json`.
+//! - `.mcp.json` server: `disabledMcpjsonServers` in the project's
+//!   `.claude/settings.local.json`.
+//! - Plugin: `enabledPlugins: {id: false}` in that same local file.
+//! - User skill: `skillOverrides: {name: "off"}` in that same local file.
 //!
-//! Claude Code reads the list when a session starts, so a change takes effect
-//! in the next session, never in the running one.
+//! Global settings are never edited, and nothing is uninstalled.
+//!
+//! A ledger records what hk switched off, so `--restore` gives back exactly
+//! that. When the user switches one of those back on by hand, hk notices on
+//! its next run and never switches it off again in that project.
+//!
+//! Claude Code reads these settings when a session starts: a change takes
+//! effect in the next session.
 
+use crate::prune_sources::{self as src, names, read_json};
+use crate::usage::Calls;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Settings of `[prune]` in hk.toml, already resolved.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Opts {
     /// How many of the newest sessions to look at.
     pub sessions: usize,
     /// Below this many sessions there is not enough evidence to disable.
     pub min_sessions: usize,
-    /// Servers never disabled, whatever the audit says.
+    /// Names never switched off.
     pub keep: Vec<String>,
-    /// Plugin id or name -> marker file: on only where the file exists.
+    /// Name -> marker file: on only where the file exists in the project.
     pub require: BTreeMap<String, String>,
 }
 
-/// One configured server and how often the audited sessions called it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Mcp,
+    McpJson,
+    Plugin,
+    Skill,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Mcp, Kind::McpJson, Kind::Plugin, Kind::Skill];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Mcp => "mcp",
+            Kind::McpJson => "mcpjson",
+            Kind::Plugin => "plugin",
+            Kind::Skill => "skill",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Kind::Mcp => "MCP servers and claude.ai connectors",
+            Kind::McpJson => "Project .mcp.json servers",
+            Kind::Plugin => "Plugins",
+            Kind::Skill => "User skills",
+        }
+    }
+}
+
+/// What hk wants for one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Off,
+    On,
+    Leave,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Usage {
-    pub server: String,
+pub struct Item {
+    pub kind: Kind,
+    pub name: String,
+    /// Other names `keep` and `require` may use (a plugin's short and
+    /// manifest names).
+    pub aliases: Vec<String>,
     pub calls: usize,
-    pub disabled: bool,
+    pub off: bool,
+    pub want: Want,
+    pub reason: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Audit {
-    pub project: String,
-    pub sessions: usize,
-    pub servers: Vec<Usage>,
-}
+const DISABLED_MCP: &str = "disabledMcpServers";
+const DISABLED_MCPJSON: &str = "disabledMcpjsonServers";
+const PLUGINS: &str = "enabledPlugins";
+const SKILLS: &str = "skillOverrides";
 
-impl Audit {
-    /// Enabled servers with no call in the audited sessions, minus `keep`.
-    /// Empty while there are fewer than `min_sessions` sessions.
-    pub fn unused(&self, opts: &Opts) -> Vec<String> {
-        if self.sessions < opts.min_sessions.max(1) {
-            return Vec::new();
-        }
-        self.servers
-            .iter()
-            .filter(|u| !u.disabled && u.calls == 0 && !opts.keep.contains(&u.server))
-            .map(|u| u.server.clone())
-            .collect()
+fn obj(v: &mut Value) -> &mut Map<String, Value> {
+    if !v.is_object() {
+        *v = Value::Object(Map::new());
     }
-
-    pub fn render(&self, opts: &Opts) -> String {
-        let mut out = format!(
-            "MCP servers in {} (last {} sessions)\n",
-            self.project, self.sessions
-        );
-        let w = self
-            .servers
-            .iter()
-            .map(|u| u.server.len())
-            .max()
-            .unwrap_or(0);
-        for u in &self.servers {
-            let note = if u.disabled {
-                "disabled here"
-            } else if opts.keep.contains(&u.server) {
-                "kept"
-            } else if u.calls == 0 {
-                "unused"
-            } else {
-                ""
-            };
-            out.push_str(&format!(
-                "  {:<w$}  {:>6} calls  {note}\n",
-                u.server,
-                u.calls,
-                w = w
-            ));
-        }
-        if self.sessions < opts.min_sessions {
-            out.push_str(&format!(
-                "Only {} sessions here; nothing is disabled below {}.\n",
-                self.sessions, opts.min_sessions
-            ));
-        }
-        out
-    }
-}
-
-pub(crate) fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-}
-
-/// `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`.
-pub fn claude_json() -> PathBuf {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d).join(".claude.json"),
-        None => home().join(".claude.json"),
-    }
-}
-
-/// `~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects`.
-pub fn transcripts_root() -> PathBuf {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d).join("projects"),
-        None => home().join(".claude").join("projects"),
-    }
-}
-
-/// Claude Code names a project's transcript folder after its path with every
-/// character that is not ASCII alphanumeric replaced by `-`.
-pub fn encode_project(path: &str) -> String {
-    path.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
-/// The server segment of tool names (`mcp__<segment>__tool`) for a server
-/// named `name`: characters outside `[A-Za-z0-9_-]` become `_`.
-pub fn tool_segment(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// Count `"name":"mcp__<segment>__` occurrences per segment in `text`.
-pub fn count_calls(text: &str, counts: &mut BTreeMap<String, usize>) {
-    const NEEDLE: &str = "\"name\":\"mcp__";
-    let mut rest = text;
-    while let Some(i) = rest.find(NEEDLE) {
-        rest = &rest[i + NEEDLE.len()..];
-        if let Some(end) = rest.find("__") {
-            let seg = &rest[..end];
-            if !seg.is_empty() && !seg.contains('"') {
-                *counts.entry(seg.to_string()).or_default() += 1;
-            }
-        }
-    }
-}
-
-/// The newest `n` transcripts of a project, newest first.
-pub(crate) fn newest_transcripts(dir: &Path, n: usize) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-        .collect();
-    files.sort_by_key(|a| std::cmp::Reverse(a.0));
-    files.into_iter().take(n).map(|(_, p)| p).collect()
-}
-
-/// The key of `project` in `~/.claude.json`'s `projects`: the exact path if
-/// present, else its closest listed ancestor.
-pub(crate) fn project_key(cfg: &Value, project: &Path) -> Option<String> {
-    let projects = cfg.get("projects")?.as_object()?;
-    project
-        .ancestors()
-        .filter_map(|p| p.to_str())
-        .find(|p| projects.contains_key(*p))
-        .map(String::from)
-}
-
-pub(crate) fn names(v: Option<&Value>) -> BTreeSet<String> {
     match v {
-        Some(Value::Object(m)) => m.keys().cloned().collect(),
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
-        _ => BTreeSet::new(),
+        Value::Object(m) => m,
+        _ => unreachable!("just made an object"),
     }
 }
 
-/// Audit `project` from an already parsed `~/.claude.json` and a transcripts
-/// root. Split from [`run_audit`] so tests need no real home.
-pub fn audit(cfg: &Value, root: &Path, project: &Path, opts: &Opts) -> Option<Audit> {
-    let key = project_key(cfg, project)?;
-    let entry = &cfg["projects"][&key];
-    let mut configured = names(cfg.get("mcpServers"));
-    configured.extend(names(entry.get("mcpServers")));
-    let disabled = names(entry.get("disabledMcpServers"));
+fn arr(v: &mut Value) -> &mut Vec<Value> {
+    if !v.is_array() {
+        *v = Value::Array(Vec::new());
+    }
+    match v {
+        Value::Array(a) => a,
+        _ => unreachable!("just made an array"),
+    }
+}
 
-    let files = newest_transcripts(&root.join(encode_project(&key)), opts.sessions);
-    let mut counts = BTreeMap::new();
-    for f in &files {
-        if let Ok(text) = std::fs::read_to_string(f) {
-            count_calls(&text, &mut counts);
+/// Add `name` to (or remove it from) the string array `field` of `doc`.
+fn set_in_list(doc: &mut Value, field: &str, name: &str, off: bool) -> bool {
+    let list = arr(obj(doc).entry(field).or_insert(Value::Null));
+    let pos = list.iter().position(|v| v.as_str() == Some(name));
+    match (off, pos) {
+        (true, None) => list.push(Value::String(name.to_string())),
+        (false, Some(i)) => {
+            list.remove(i);
         }
+        _ => return false,
     }
-    let mut servers: Vec<Usage> = configured
-        .into_iter()
-        .map(|s| Usage {
-            calls: counts.get(&tool_segment(&s)).copied().unwrap_or(0),
-            disabled: disabled.contains(&s),
-            server: s,
-        })
-        .collect();
-    servers.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.server.cmp(&b.server)));
-    Some(Audit {
-        project: key,
-        sessions: files.len(),
-        servers,
-    })
+    true
 }
 
-pub fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-}
-
-pub fn run_audit(project: &Path, opts: &Opts) -> Option<Audit> {
-    audit(
-        &read_json(&claude_json())?,
-        &transcripts_root(),
-        project,
-        opts,
-    )
-}
-
-/// Add `servers` to (or, with `restore`, remove them from) the project's
-/// `disabledMcpServers` in `cfg`. Returns the names that actually changed.
-pub fn edit_disabled(cfg: &mut Value, key: &str, servers: &[String], restore: bool) -> Vec<String> {
-    let Some(entry) = cfg
-        .get_mut("projects")
-        .and_then(|p| p.get_mut(key))
-        .and_then(Value::as_object_mut)
-    else {
-        return Vec::new();
+/// Set `doc[field][name] = off_value`, or remove it when it holds
+/// `off_value` (a value the user set to anything else is left alone).
+fn set_in_map(doc: &mut Value, field: &str, name: &str, off_value: Value, off: bool) -> bool {
+    let root = obj(doc);
+    let map = obj(root.entry(field).or_insert(Value::Null));
+    let is_off = map.get(name) == Some(&off_value);
+    let changed = if off && !is_off {
+        map.insert(name.to_string(), off_value);
+        true
+    } else if !off && is_off {
+        map.remove(name);
+        true
+    } else {
+        false
     };
-    let list = entry
-        .entry("disabledMcpServers")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !list.is_array() {
-        *list = Value::Array(Vec::new());
-    }
-    let arr = list.as_array_mut().expect("just made an array");
-    let mut changed = Vec::new();
-    for s in servers {
-        let pos = arr.iter().position(|v| v.as_str() == Some(s));
-        match (restore, pos) {
-            (false, None) => {
-                arr.push(Value::String(s.clone()));
-                changed.push(s.clone());
-            }
-            (true, Some(i)) => {
-                arr.remove(i);
-                changed.push(s.clone());
-            }
-            _ => {}
-        }
+    if map.is_empty() {
+        root.remove(field);
     }
     changed
 }
 
-/// Write `cfg` to `path` through a temporary file and a rename, so a reader
+/// Write `doc` to `path` through a temporary file and a rename, so a reader
 /// never sees half a file. Keeps the original file's permissions.
-pub fn write_json(path: &Path, cfg: &Value) -> std::io::Result<()> {
+pub fn write_json(path: &Path, doc: &Value) -> Result<(), String> {
     let tmp = path.with_extension("json.hk-tmp");
-    let body = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, body)?;
+    let body = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// What hk disabled, per project, so `--restore` never re-enables a server
-/// the user disabled by hand.
+/// The project's two settings documents, edited in memory.
+struct Docs {
+    key: String,
+    project: PathBuf,
+    claude_path: PathBuf,
+    claude: Value,
+    local_path: PathBuf,
+    local: Value,
+    claude_dirty: bool,
+    local_dirty: bool,
+}
+
+impl Docs {
+    fn load(project: &Path) -> Result<Docs, String> {
+        let claude_path = src::claude_json();
+        let claude = read_json(&claude_path)
+            .ok_or_else(|| format!("cannot read {}", claude_path.display()))?;
+        // A project Claude Code has not listed yet (print mode does not list
+        // one) gets its entry created on first write.
+        let key = src::project_key(&claude, project)
+            .unwrap_or_else(|| project.to_string_lossy().into_owned());
+        let project = PathBuf::from(&key);
+        let local_path = project.join(".claude").join("settings.local.json");
+        let local = read_json(&local_path).unwrap_or_else(|| Value::Object(Map::new()));
+        Ok(Docs {
+            key,
+            project,
+            claude_path,
+            claude,
+            local_path,
+            local,
+            claude_dirty: false,
+            local_dirty: false,
+        })
+    }
+
+    fn entry(&mut self) -> &mut Value {
+        let projects = obj(obj(&mut self.claude)
+            .entry("projects")
+            .or_insert(Value::Null));
+        projects.entry(self.key.clone()).or_insert(Value::Null)
+    }
+
+    fn is_off(&self, kind: Kind, name: &str) -> bool {
+        match kind {
+            Kind::Mcp => names(self.claude["projects"][&self.key].get(DISABLED_MCP)).contains(name),
+            Kind::McpJson => names(self.local.get(DISABLED_MCPJSON)).contains(name),
+            Kind::Plugin => self.local[PLUGINS][name] == Value::Bool(false),
+            Kind::Skill => self.local[SKILLS][name] == "off",
+        }
+    }
+
+    fn set(&mut self, kind: Kind, name: &str, off: bool) -> bool {
+        let changed = match kind {
+            Kind::Mcp => set_in_list(self.entry(), DISABLED_MCP, name, off),
+            Kind::McpJson => set_in_list(&mut self.local, DISABLED_MCPJSON, name, off),
+            Kind::Plugin => set_in_map(&mut self.local, PLUGINS, name, Value::Bool(false), off),
+            Kind::Skill => set_in_map(&mut self.local, SKILLS, name, "off".into(), off),
+        };
+        if changed && kind == Kind::Mcp {
+            self.claude_dirty = true;
+        } else if changed {
+            self.local_dirty = true;
+        }
+        changed
+    }
+
+    fn save(&self) -> Result<(), String> {
+        if self.claude_dirty {
+            write_json(&self.claude_path, &self.claude)?;
+        }
+        if self.local_dirty {
+            if let Some(dir) = self.local_path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            write_json(&self.local_path, &self.local)?;
+        }
+        Ok(())
+    }
+}
+
+/// What hk switched off (`off`) and what the user switched back on after
+/// that (`kept`), per kind, for one project.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ledger {
+    pub off: BTreeMap<String, BTreeSet<String>>,
+    pub kept: BTreeMap<String, BTreeSet<String>>,
+}
+
 fn ledger_file() -> PathBuf {
     crate::paths::data_dir().join("prune.json")
 }
 
-pub(crate) fn ledger() -> Map<String, Value> {
+fn read_ledgers() -> Map<String, Value> {
     match read_json(&ledger_file()) {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     }
 }
 
-pub(crate) fn save_ledger(m: &Map<String, Value>) -> std::io::Result<()> {
-    crate::paths::create_private_dir(&crate::paths::data_dir())?;
-    std::fs::write(
-        ledger_file(),
-        serde_json::to_string_pretty(m).unwrap_or_default(),
+fn parse_sets(v: Option<&Value>) -> BTreeMap<String, BTreeSet<String>> {
+    v.and_then(Value::as_object)
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), names(Some(v)))).collect())
+        .unwrap_or_default()
+}
+
+fn sets_json(sets: &BTreeMap<String, BTreeSet<String>>) -> Value {
+    Value::Object(
+        sets.iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(k, s)| (k.clone(), s.iter().cloned().collect()))
+            .collect(),
     )
 }
 
-/// Disable the unused servers of `project`. Returns the audit and the names
-/// disabled now (empty when there was nothing to do).
-pub fn apply(project: &Path, opts: &Opts) -> Result<(Audit, Vec<String>), String> {
-    let path = claude_json();
-    let mut cfg = read_json(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
-    let audit = audit(&cfg, &transcripts_root(), project, opts)
-        .ok_or_else(|| format!("{} is not a known Claude Code project", project.display()))?;
-    let changed = edit_disabled(&mut cfg, &audit.project, &audit.unused(opts), false);
-    if changed.is_empty() {
-        return Ok((audit, changed));
-    }
-    write_json(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let mut led = ledger();
-    let mut mine = names(led.get(&audit.project));
-    mine.extend(changed.iter().cloned());
-    led.insert(
-        audit.project.clone(),
-        Value::Array(mine.into_iter().map(Value::String).collect()),
-    );
-    save_ledger(&led).map_err(|e| format!("cannot write the hk ledger: {e}"))?;
-    Ok((audit, changed))
+fn in_set(field: &BTreeMap<String, BTreeSet<String>>, kind: Kind, name: &str) -> bool {
+    field.get(kind.key()).is_some_and(|s| s.contains(name))
 }
 
-/// Re-enable every server hk disabled in `project`. Returns their names.
-pub fn restore(project: &Path) -> Result<Vec<String>, String> {
-    let path = claude_json();
-    let mut cfg = read_json(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
-    let key = project_key(&cfg, project)
-        .ok_or_else(|| format!("{} is not a known Claude Code project", project.display()))?;
-    let mut led = ledger();
-    let mine: Vec<String> = names(led.get(&key)).into_iter().collect();
-    let changed = edit_disabled(&mut cfg, &key, &mine, true);
-    if !changed.is_empty() {
-        write_json(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+impl Ledger {
+    fn load(key: &str) -> Ledger {
+        let all = read_ledgers();
+        let entry = all.get(key);
+        Ledger {
+            off: parse_sets(entry.and_then(|e| e.get("off"))),
+            kept: parse_sets(entry.and_then(|e| e.get("kept"))),
+        }
     }
-    led.remove(&key);
-    save_ledger(&led).map_err(|e| format!("cannot write the hk ledger: {e}"))?;
-    Ok(changed)
+
+    fn save(&self, key: &str) -> Result<(), String> {
+        let mut all = read_ledgers();
+        all.insert(
+            key.to_string(),
+            serde_json::json!({"off": sets_json(&self.off), "kept": sets_json(&self.kept)}),
+        );
+        crate::paths::create_private_dir(&crate::paths::data_dir()).map_err(|e| e.to_string())?;
+        write_json(&ledger_file(), &Value::Object(all))
+    }
+
+    fn mark(&mut self, kind: Kind, name: &str, off: bool) {
+        let set = self.off.entry(kind.key().to_string()).or_default();
+        if off {
+            set.insert(name.to_string());
+        } else {
+            set.remove(name);
+        }
+    }
+
+    /// Items hk switched off that are on again were switched on by the
+    /// user: move them to `kept` so hk leaves them alone from now on.
+    fn notice_user_choices(&mut self, still_off: impl Fn(Kind, &str) -> bool) {
+        for kind in Kind::ALL {
+            let mine: Vec<String> = self
+                .off
+                .get(kind.key())
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            for name in mine.into_iter().filter(|n| !still_off(kind, n)) {
+                self.mark(kind, &name, false);
+                self.kept
+                    .entry(kind.key().to_string())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+    }
+}
+
+/// Every item the project loads, with its calls and current state.
+fn inventory(docs: &Docs, calls: &Calls) -> Vec<Item> {
+    let item = |kind, name: String, aliases: Vec<String>, calls| Item {
+        off: docs.is_off(kind, &name),
+        kind,
+        name,
+        aliases,
+        calls,
+        want: Want::Leave,
+        reason: "",
+    };
+    let mut out = Vec::new();
+    for s in src::mcp_servers(&docs.claude, &docs.key) {
+        let n = calls.mcp_calls(&s);
+        out.push(item(Kind::Mcp, s, vec![], n));
+    }
+    for s in src::mcpjson_servers(&docs.project) {
+        let n = calls.mcp_calls(&s);
+        out.push(item(Kind::McpJson, s, vec![], n));
+    }
+    for p in src::plugins(&docs.project) {
+        let mut n = calls.plugin_calls(&p.name);
+        if p.short() != p.name {
+            n += calls.plugin_calls(p.short());
+        }
+        let aliases = p.aliases().iter().map(|a| a.to_string()).collect();
+        out.push(item(Kind::Plugin, p.id.clone(), aliases, n));
+    }
+    for s in src::user_skills() {
+        let n = calls.named_calls(&s);
+        out.push(item(Kind::Skill, s, vec![], n));
+    }
+    out
+}
+
+fn matches(item: &Item, name: &str) -> bool {
+    item.name == name || item.aliases.iter().any(|a| a == name)
+}
+
+struct Ctx<'a> {
+    opts: &'a Opts,
+    ledger: &'a Ledger,
+    project: &'a Path,
+    sessions: usize,
+}
+
+/// Decide what hk wants for `item`.
+fn decide(item: &Item, ctx: &Ctx) -> (Want, &'static str) {
+    if ctx.opts.keep.iter().any(|k| matches(item, k)) {
+        return (Want::Leave, "kept by config");
+    }
+    if in_set(&ctx.ledger.kept, item.kind, &item.name) {
+        return (Want::Leave, "switched back on by you");
+    }
+    let rule = ctx
+        .opts
+        .require
+        .iter()
+        .find(|(k, _)| matches(item, k))
+        .map(|(_, file)| ctx.project.join(file).exists());
+    let hk_off = in_set(&ctx.ledger.off, item.kind, &item.name);
+    match rule {
+        Some(false) => (Want::Off, "required file missing"),
+        Some(true) if hk_off => (Want::On, "required file present"),
+        Some(true) => (Want::Leave, "required file present"),
+        None if item.calls > 0 => (Want::Leave, ""),
+        None if ctx.sessions < ctx.opts.min_sessions.max(1) => {
+            (Want::Leave, "unused, too few sessions to act")
+        }
+        None => (Want::Off, "unused"),
+    }
 }
 
 /// Everything one `hk prune` run found and changed.
 #[derive(Debug, Clone)]
 pub struct Report {
-    pub audit: Audit,
-    pub plugins: Vec<crate::prune_plugins::PluginUsage>,
-    pub mcp_off: Vec<String>,
-    pub plugins_off: Vec<String>,
-    pub plugins_back: Vec<String>,
+    pub project: String,
+    pub sessions: usize,
+    pub items: Vec<Item>,
+    pub switched_off: Vec<String>,
+    pub switched_on: Vec<String>,
 }
 
 impl Report {
-    pub fn render(&self, opts: &Opts) -> String {
-        let enough = self.audit.sessions >= opts.min_sessions;
-        let mut out = self.audit.render(opts);
-        out.push_str(&crate::prune_plugins::render(
-            &self.plugins,
-            enough,
-            &opts.keep,
-        ));
+    /// Items the audit would switch off.
+    pub fn would_switch_off(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| i.want == Want::Off && !i.off)
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "{} (calls in the last {} sessions)\n",
+            self.project, self.sessions
+        );
+        let w = self.items.iter().map(|i| i.name.len()).max().unwrap_or(0);
+        for kind in Kind::ALL {
+            let rows: Vec<&Item> = self.items.iter().filter(|i| i.kind == kind).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            out.push_str(kind.title());
+            out.push('\n');
+            for i in rows {
+                let state = if i.off { "off" } else { "on " };
+                out.push_str(&format!(
+                    "  {state}  {:<w$}  {:>6}  {}\n",
+                    i.name,
+                    i.calls,
+                    i.reason,
+                    w = w
+                ));
+            }
+        }
         out
     }
 
-    /// The disabled and re-enabled names, one clause each; empty when none.
+    /// One clause per change; empty when nothing changed.
     pub fn changes(&self) -> String {
         let mut parts = Vec::new();
-        if !self.mcp_off.is_empty() {
-            parts.push(format!("MCP servers off: {}", self.mcp_off.join(", ")));
+        if !self.switched_off.is_empty() {
+            parts.push(format!("switched off: {}", self.switched_off.join(", ")));
         }
-        if !self.plugins_off.is_empty() {
-            parts.push(format!("plugins off: {}", self.plugins_off.join(", ")));
-        }
-        if !self.plugins_back.is_empty() {
-            parts.push(format!("plugins back on: {}", self.plugins_back.join(", ")));
+        if !self.switched_on.is_empty() {
+            parts.push(format!("switched back on: {}", self.switched_on.join(", ")));
         }
         parts.join("; ")
     }
 }
 
-/// Audit MCP servers and plugins of `project`; with `write`, disable what
-/// is unused and re-enable plugins whose `require` file appeared.
-pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
-    let path = claude_json();
-    let cfg = read_json(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
-    let audit = audit(&cfg, &transcripts_root(), project, opts)
-        .ok_or_else(|| format!("{} is not a known Claude Code project", project.display()))?;
-    let key = PathBuf::from(&audit.project);
-    let plugins = crate::prune_plugins::audit(&key, opts.sessions, &opts.require);
-    let mut report = Report {
-        audit,
-        plugins,
-        mcp_off: Vec::new(),
-        plugins_off: Vec::new(),
-        plugins_back: Vec::new(),
-    };
-    if !write {
-        return Ok(report);
+/// Apply what `report` wants to `docs` and `ledger`.
+fn apply(report: &mut Report, docs: &mut Docs, ledger: &mut Ledger) {
+    for i in report.items.iter_mut() {
+        let off = match i.want {
+            Want::Off => true,
+            Want::On => false,
+            Want::Leave => continue,
+        };
+        if !docs.set(i.kind, &i.name, off) {
+            continue;
+        }
+        ledger.mark(i.kind, &i.name, off);
+        i.off = off;
+        if off {
+            report.switched_off.push(i.name.clone());
+        } else {
+            report.switched_on.push(i.name.clone());
+        }
     }
-    report.mcp_off = apply(project, opts)?.1;
-    let enough = report.audit.sessions >= opts.min_sessions;
-    report.plugins_back = crate::prune_plugins::revive_required(&key, &opts.require)?;
-    report.plugins_off = crate::prune_plugins::apply(&key, &report.plugins, enough, &opts.keep)?;
+}
+
+/// Audit `project`; with `write`, apply what the audit wants.
+pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
+    let mut docs = Docs::load(project)?;
+    let calls = crate::usage::scan(&src::transcripts_dir(&docs.key), opts.sessions);
+    let mut ledger = Ledger::load(&docs.key);
+    ledger.notice_user_choices(|k, n| docs.is_off(k, n));
+    let mut items = inventory(&docs, &calls);
+    let ctx = Ctx {
+        opts,
+        ledger: &ledger,
+        project: &docs.project,
+        sessions: calls.sessions,
+    };
+    for i in items.iter_mut() {
+        (i.want, i.reason) = decide(i, &ctx);
+    }
+    items.sort_by(|a, b| (a.kind, b.calls, &a.name).cmp(&(b.kind, a.calls, &b.name)));
+    let mut report = Report {
+        project: docs.key.clone(),
+        sessions: calls.sessions,
+        items,
+        switched_off: Vec::new(),
+        switched_on: Vec::new(),
+    };
+    if write {
+        apply(&mut report, &mut docs, &mut ledger);
+        docs.save()?;
+        ledger.save(&docs.key)?;
+    }
     Ok(report)
 }
 
-/// Undo every change hk made for `project`: MCP servers and plugins.
-pub fn restore_all(project: &Path) -> Result<Vec<String>, String> {
-    let mut back = restore(project)?;
-    let cfg = read_json(&claude_json()).unwrap_or(Value::Null);
-    let key = project_key(&cfg, project).map_or_else(|| project.to_path_buf(), PathBuf::from);
-    back.extend(crate::prune_plugins::restore(&key)?);
+/// Switch back on everything hk switched off in `project`.
+pub fn restore(project: &Path) -> Result<Vec<String>, String> {
+    let mut docs = Docs::load(project)?;
+    let mut ledger = Ledger::load(&docs.key);
+    let mut back = Vec::new();
+    for kind in Kind::ALL {
+        for name in ledger.off.remove(kind.key()).unwrap_or_default() {
+            if docs.set(kind, &name, false) {
+                back.push(name);
+            }
+        }
+    }
+    docs.save()?;
+    ledger.save(&docs.key)?;
     Ok(back)
 }
 
@@ -428,67 +541,101 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn opts() -> Opts {
-        Opts {
-            sessions: 10,
-            min_sessions: 2,
-            keep: vec!["kept".into()],
-            require: BTreeMap::new(),
+    fn item(kind: Kind, name: &str, calls: usize) -> Item {
+        Item {
+            kind,
+            name: name.into(),
+            aliases: vec![format!("{name}-alias")],
+            calls,
+            off: false,
+            want: Want::Leave,
+            reason: "",
+        }
+    }
+
+    fn ctx<'a>(opts: &'a Opts, ledger: &'a Ledger, sessions: usize) -> Ctx<'a> {
+        Ctx {
+            opts,
+            ledger,
+            project: Path::new("/nonexistent-hk-project"),
+            sessions,
         }
     }
 
     #[test]
-    fn encodes_like_claude_code() {
-        assert_eq!(encode_project("/home/a.b/c_d"), "-home-a-b-c-d");
-        assert_eq!(tool_segment("claude.ai Gmail"), "claude_ai_Gmail");
-        assert_eq!(tool_segment("easy-cine"), "easy-cine");
-    }
-
-    #[test]
-    fn counts_tool_calls_per_server() {
-        let mut c = BTreeMap::new();
-        count_calls(
-            r#"{"name":"mcp__neon__run_sql"} {"name":"mcp__neon__x"} {"name":"mcp__easy-cine__y"} {"name":"Bash"}"#,
-            &mut c,
-        );
-        assert_eq!(c.get("neon"), Some(&2));
-        assert_eq!(c.get("easy-cine"), Some(&1));
-        assert_eq!(c.len(), 2);
-    }
-
-    #[test]
-    fn audit_finds_unused_and_respects_keep_and_min_sessions() {
-        let dir = std::env::temp_dir().join(format!("hk-prune-{}", std::process::id()));
-        let proj = "/w/p";
-        let tdir = dir.join(encode_project(proj));
-        std::fs::create_dir_all(&tdir).unwrap();
-        std::fs::write(tdir.join("a.jsonl"), r#"{"name":"mcp__used__t"}"#).unwrap();
-        std::fs::write(tdir.join("b.jsonl"), "{}").unwrap();
-        let cfg = json!({
-            "mcpServers": {"used": {}, "idle": {}, "kept": {}},
-            "projects": {proj: {"mcpServers": {"local": {}}, "disabledMcpServers": ["old"]}}
-        });
-        let a = audit(&cfg, &dir, Path::new("/w/p/sub"), &opts()).unwrap();
-        assert_eq!(a.sessions, 2);
-        assert_eq!(
-            a.unused(&opts()),
-            vec!["idle".to_string(), "local".to_string()]
-        );
-        let strict = Opts {
+    fn unused_goes_off_only_with_enough_sessions() {
+        let opts = Opts {
             min_sessions: 3,
-            ..opts()
+            ..Opts::default()
         };
-        assert!(a.unused(&strict).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        let l = Ledger::default();
+        let idle = item(Kind::Mcp, "idle", 0);
+        assert_eq!(decide(&idle, &ctx(&opts, &l, 3)).0, Want::Off);
+        assert_eq!(decide(&idle, &ctx(&opts, &l, 2)).0, Want::Leave);
+        let busy = item(Kind::Mcp, "busy", 4);
+        assert_eq!(decide(&busy, &ctx(&opts, &l, 3)).0, Want::Leave);
     }
 
     #[test]
-    fn edit_disabled_adds_and_restores_only_what_changed() {
-        let mut cfg = json!({"projects": {"/p": {"disabledMcpServers": ["mine"]}}});
-        let added = edit_disabled(&mut cfg, "/p", &["a".into(), "mine".into()], false);
-        assert_eq!(added, vec!["a".to_string()]);
-        let back = edit_disabled(&mut cfg, "/p", &["a".into()], true);
-        assert_eq!(back, vec!["a".to_string()]);
-        assert_eq!(cfg["projects"]["/p"]["disabledMcpServers"], json!(["mine"]));
+    fn keep_and_user_choice_win_over_require_and_usage() {
+        let opts = Opts {
+            min_sessions: 1,
+            keep: vec!["p-alias".into()],
+            require: [("q".to_string(), "missing.md".to_string())].into(),
+            ..Opts::default()
+        };
+        let mut l = Ledger::default();
+        let p = item(Kind::Plugin, "p", 0);
+        let q = item(Kind::Plugin, "q", 9);
+        assert_eq!(decide(&p, &ctx(&opts, &l, 5)).0, Want::Leave);
+        assert_eq!(decide(&q, &ctx(&opts, &l, 5)).0, Want::Off);
+        l.kept
+            .entry("plugin".into())
+            .or_default()
+            .insert("q".into());
+        assert_eq!(decide(&q, &ctx(&opts, &l, 5)).0, Want::Leave);
+    }
+
+    #[test]
+    fn user_reenable_moves_item_to_kept() {
+        let mut l = Ledger::default();
+        l.mark(Kind::Skill, "s", true);
+        l.mark(Kind::Mcp, "m", true);
+        l.notice_user_choices(|k, _| k == Kind::Mcp);
+        assert!(in_set(&l.kept, Kind::Skill, "s"));
+        assert!(!in_set(&l.off, Kind::Skill, "s"));
+        assert!(in_set(&l.off, Kind::Mcp, "m"));
+    }
+
+    #[test]
+    fn settings_edits_touch_only_their_own_entries() {
+        let mut doc = json!({"permissions": {"allow": []}, "enabledPlugins": {"x@m": true}});
+        assert!(set_in_map(
+            &mut doc,
+            PLUGINS,
+            "a@m",
+            Value::Bool(false),
+            true
+        ));
+        assert!(set_in_map(
+            &mut doc,
+            PLUGINS,
+            "a@m",
+            Value::Bool(false),
+            false
+        ));
+        // A value the user chose is not removed on restore.
+        assert!(!set_in_map(
+            &mut doc,
+            PLUGINS,
+            "x@m",
+            Value::Bool(false),
+            false
+        ));
+        assert_eq!(doc["enabledPlugins"], json!({"x@m": true}));
+        assert!(set_in_list(&mut doc, DISABLED_MCPJSON, "s", true));
+        assert!(!set_in_list(&mut doc, DISABLED_MCPJSON, "s", true));
+        assert!(set_in_list(&mut doc, DISABLED_MCPJSON, "s", false));
+        assert!(doc.get("permissions").is_some());
     }
 }

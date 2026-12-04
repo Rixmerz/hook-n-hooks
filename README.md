@@ -410,26 +410,37 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
 
-## Prune unused MCP servers
+## Prune what a project never calls
 
-Every MCP server costs context in every session, called or not. `hk prune`
-counts the `mcp__<server>__*` calls in the project's newest session
-transcripts and lists the servers it never called. `hk prune --apply`
-disables them for that project only (in `~/.claude.json`), and
-`hk prune --restore` re-enables what hk disabled. MCP servers from
-`~/.claude.json` are switched off in that project's entry there; plugins that
-ship skills, agents, commands or MCP servers are switched off in the project's
-`.claude/settings.local.json`. Hook-only and LSP plugins cost no context and
-are left alone. claude.ai connectors are not covered.
+Every MCP server, claude.ai connector, plugin and user skill costs context in
+every session, called or not. `hk prune` counts the real calls of the
+project's newest sessions (assistant `tool_use` blocks, skills, subagents and
+slash commands, subagent transcripts included; tools that were merely
+available do not count) and lists what was never called. `hk prune --apply`
+switches those off for that project only, with the same settings Claude
+Code's own toggles use:
+
+| Kind | Switched off in |
+|---|---|
+| MCP server, claude.ai connector | `disabledMcpServers`, project entry of `~/.claude.json` |
+| `.mcp.json` server | `disabledMcpjsonServers`, `.claude/settings.local.json` |
+| Plugin with skills, agents, commands or MCP | `enabledPlugins`, `.claude/settings.local.json` |
+| User skill (`~/.claude/skills`) | `skillOverrides`, `.claude/settings.local.json` |
+
+Global settings are never edited and nothing is uninstalled. Hook-only and
+LSP plugins cost no context and are left alone. `hk prune --restore` switches
+back on what hk switched off. If you switch something back on yourself
+(`/mcp enable`, `/plugin`, `/skills`), hk notices and leaves it on in that
+project from then on. Changes take effect in the next session.
 
 ```toml
 [prune]
-enabled = true       # report unused servers at SessionStart
-auto_apply = false   # also disable them; they unload in the next session
+enabled = true       # report at SessionStart (fresh starts only)
+auto_apply = false   # also switch them off
 sessions = 10        # newest sessions audited
-min_sessions = 5     # fewer sessions than this: never disable
-keep = []            # servers and plugins never disabled
+min_sessions = 5     # fewer sessions than this: nothing goes off for lack of use
+keep = []            # names never switched off (server, plugin or skill)
 
-[prune.require]      # plugin -> file: on only where the file exists
+[prune.require]      # name -> file: on only where the file exists
 po-agent = "product-context.md"
 ```

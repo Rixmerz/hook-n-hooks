@@ -614,9 +614,9 @@ pub fn session_start(input: &Value) -> Option<String> {
     Some(crate::repomap::render_with(&cwd, short) + &notes)
 }
 
-/// One line about MCP servers this project never calls, or `None`. Runs
-/// only on a fresh start: after a compaction or a resume the session already
-/// loaded its servers.
+/// One line about what this project loads but never calls, or `None`.
+/// Runs only on a fresh start: after a compaction or a resume the session
+/// has already loaded everything.
 fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
     if !cfg.prune.enabled || input.get("source").and_then(Value::as_str) != Some("startup") {
         return None;
@@ -633,25 +633,17 @@ fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
         let changes = report.changes();
         return (!changes.is_empty()).then(|| {
             format!(
-                "hk prune (last {} sessions here): {changes}. Takes effect in the next session; undo with `hk prune --restore`. Tell the user in one line.",
-                opts.sessions
+                "hk prune (calls in the last {} sessions here) {changes}. Takes effect in the next session; undo with `hk prune --restore`. Tell the user in one line.",
+                report.sessions
             )
         });
     }
-    let enough = report.audit.sessions >= opts.min_sessions;
-    let mut unused = report.audit.unused(&opts);
-    unused.extend(
-        report
-            .plugins
-            .iter()
-            .filter(|u| u.should_disable(enough, &opts.keep))
-            .map(|u| u.id.clone()),
-    );
-    (!unused.is_empty()).then(|| {
+    let off = report.would_switch_off();
+    (!off.is_empty()).then(|| {
         format!(
-            "hk prune: unused in the last {} sessions here: {}. Tell the user; `hk prune --apply` disables them for this project from the next session on.",
-            opts.sessions,
-            unused.join(", ")
+            "hk prune: never called in the last {} sessions here: {}. Tell the user; `hk prune --apply` switches them off for this project from the next session on.",
+            report.sessions,
+            off.join(", ")
         )
     })
 }

@@ -28,9 +28,10 @@ Usage:
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
   hk prune [--apply | --restore] [DIR]
-      Audit the MCP servers and plugins DIR's sessions call; --apply disables
-      the unused ones for that project only, --restore re-enables what hk
-      disabled.
+      Audit what DIR's sessions load and call: MCP servers, claude.ai
+      connectors, .mcp.json servers, plugins and user skills. --apply switches
+      off what is never called, for that project only; --restore switches
+      back on what hk switched off.
   hk version
 ";
 
@@ -194,17 +195,20 @@ fn prune_cmd(args: &[String]) -> i32 {
     let opts = hk::config::Config::load(&dir).prune.opts();
     let has = |f: &str| args.iter().any(|a| a == f);
     let result = if has("--restore") {
-        hk::prune::restore_all(&dir).map(|back| {
+        hk::prune::restore(&dir).map(|back| {
             if back.is_empty() {
                 "Nothing to restore.".to_string()
             } else {
-                format!("Re-enabled from the next session on: {}", back.join(", "))
+                format!(
+                    "Switched back on from the next session: {}",
+                    back.join(", ")
+                )
             }
         })
     } else {
         let write = has("--apply");
         hk::prune::run(&dir, &opts, write).map(|r| {
-            let mut text = r.render(&opts);
+            let mut text = r.render();
             let changes = r.changes();
             if write && changes.is_empty() {
                 text.push_str("Nothing to change.");
