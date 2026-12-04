@@ -29,6 +29,8 @@ pub struct Opts {
     pub min_sessions: usize,
     /// Servers never disabled, whatever the audit says.
     pub keep: Vec<String>,
+    /// Plugin id or name -> marker file: on only where the file exists.
+    pub require: BTreeMap<String, String>,
 }
 
 /// One configured server and how often the audited sessions called it.
@@ -98,7 +100,7 @@ impl Audit {
     }
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -159,7 +161,7 @@ pub fn count_calls(text: &str, counts: &mut BTreeMap<String, usize>) {
 }
 
 /// The newest `n` transcripts of a project, newest first.
-fn newest_transcripts(dir: &Path, n: usize) -> Vec<PathBuf> {
+pub(crate) fn newest_transcripts(dir: &Path, n: usize) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -175,7 +177,7 @@ fn newest_transcripts(dir: &Path, n: usize) -> Vec<PathBuf> {
 
 /// The key of `project` in `~/.claude.json`'s `projects`: the exact path if
 /// present, else its closest listed ancestor.
-fn project_key(cfg: &Value, project: &Path) -> Option<String> {
+pub(crate) fn project_key(cfg: &Value, project: &Path) -> Option<String> {
     let projects = cfg.get("projects")?.as_object()?;
     project
         .ancestors()
@@ -184,7 +186,7 @@ fn project_key(cfg: &Value, project: &Path) -> Option<String> {
         .map(String::from)
 }
 
-fn names(v: Option<&Value>) -> BTreeSet<String> {
+pub(crate) fn names(v: Option<&Value>) -> BTreeSet<String> {
     match v {
         Some(Value::Object(m)) => m.keys().cloned().collect(),
         Some(Value::Array(a)) => a
@@ -293,14 +295,14 @@ fn ledger_file() -> PathBuf {
     crate::paths::data_dir().join("prune.json")
 }
 
-fn ledger() -> Map<String, Value> {
+pub(crate) fn ledger() -> Map<String, Value> {
     match read_json(&ledger_file()) {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     }
 }
 
-fn save_ledger(m: &Map<String, Value>) -> std::io::Result<()> {
+pub(crate) fn save_ledger(m: &Map<String, Value>) -> std::io::Result<()> {
     crate::paths::create_private_dir(&crate::paths::data_dir())?;
     std::fs::write(
         ledger_file(),
@@ -348,6 +350,79 @@ pub fn restore(project: &Path) -> Result<Vec<String>, String> {
     Ok(changed)
 }
 
+/// Everything one `hk prune` run found and changed.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub audit: Audit,
+    pub plugins: Vec<crate::prune_plugins::PluginUsage>,
+    pub mcp_off: Vec<String>,
+    pub plugins_off: Vec<String>,
+    pub plugins_back: Vec<String>,
+}
+
+impl Report {
+    pub fn render(&self, opts: &Opts) -> String {
+        let enough = self.audit.sessions >= opts.min_sessions;
+        let mut out = self.audit.render(opts);
+        out.push_str(&crate::prune_plugins::render(
+            &self.plugins,
+            enough,
+            &opts.keep,
+        ));
+        out
+    }
+
+    /// The disabled and re-enabled names, one clause each; empty when none.
+    pub fn changes(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.mcp_off.is_empty() {
+            parts.push(format!("MCP servers off: {}", self.mcp_off.join(", ")));
+        }
+        if !self.plugins_off.is_empty() {
+            parts.push(format!("plugins off: {}", self.plugins_off.join(", ")));
+        }
+        if !self.plugins_back.is_empty() {
+            parts.push(format!("plugins back on: {}", self.plugins_back.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Audit MCP servers and plugins of `project`; with `write`, disable what
+/// is unused and re-enable plugins whose `require` file appeared.
+pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
+    let path = claude_json();
+    let cfg = read_json(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
+    let audit = audit(&cfg, &transcripts_root(), project, opts)
+        .ok_or_else(|| format!("{} is not a known Claude Code project", project.display()))?;
+    let key = PathBuf::from(&audit.project);
+    let plugins = crate::prune_plugins::audit(&key, opts.sessions, &opts.require);
+    let mut report = Report {
+        audit,
+        plugins,
+        mcp_off: Vec::new(),
+        plugins_off: Vec::new(),
+        plugins_back: Vec::new(),
+    };
+    if !write {
+        return Ok(report);
+    }
+    report.mcp_off = apply(project, opts)?.1;
+    let enough = report.audit.sessions >= opts.min_sessions;
+    report.plugins_back = crate::prune_plugins::revive_required(&key, &opts.require)?;
+    report.plugins_off = crate::prune_plugins::apply(&key, &report.plugins, enough, &opts.keep)?;
+    Ok(report)
+}
+
+/// Undo every change hk made for `project`: MCP servers and plugins.
+pub fn restore_all(project: &Path) -> Result<Vec<String>, String> {
+    let mut back = restore(project)?;
+    let cfg = read_json(&claude_json()).unwrap_or(Value::Null);
+    let key = project_key(&cfg, project).map_or_else(|| project.to_path_buf(), PathBuf::from);
+    back.extend(crate::prune_plugins::restore(&key)?);
+    Ok(back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +433,7 @@ mod tests {
             sessions: 10,
             min_sessions: 2,
             keep: vec!["kept".into()],
+            require: BTreeMap::new(),
         }
     }
 

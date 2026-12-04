@@ -28,8 +28,9 @@ Usage:
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
   hk prune [--apply | --restore] [DIR]
-      Audit the MCP servers DIR's sessions call; --apply disables the unused
-      ones for that project only, --restore re-enables what hk disabled.
+      Audit the MCP servers and plugins DIR's sessions call; --apply disables
+      the unused ones for that project only, --restore re-enables what hk
+      disabled.
   hk version
 ";
 
@@ -193,29 +194,27 @@ fn prune_cmd(args: &[String]) -> i32 {
     let opts = hk::config::Config::load(&dir).prune.opts();
     let has = |f: &str| args.iter().any(|a| a == f);
     let result = if has("--restore") {
-        hk::prune::restore(&dir).map(|back| {
+        hk::prune::restore_all(&dir).map(|back| {
             if back.is_empty() {
                 "Nothing to restore.".to_string()
             } else {
                 format!("Re-enabled from the next session on: {}", back.join(", "))
             }
         })
-    } else if has("--apply") {
-        hk::prune::apply(&dir, &opts).map(|(audit, done)| {
-            let tail = if done.is_empty() {
-                "Nothing to disable.".to_string()
-            } else {
-                format!(
-                    "Disabled for this project from the next session on: {}\nUndo: hk prune --restore",
-                    done.join(", ")
-                )
-            };
-            format!("{}{tail}", audit.render(&opts))
-        })
     } else {
-        hk::prune::run_audit(&dir, &opts)
-            .map(|a| a.render(&opts))
-            .ok_or_else(|| format!("{} is not a known Claude Code project", dir.display()))
+        let write = has("--apply");
+        hk::prune::run(&dir, &opts, write).map(|r| {
+            let mut text = r.render(&opts);
+            let changes = r.changes();
+            if write && changes.is_empty() {
+                text.push_str("Nothing to change.");
+            } else if write {
+                text.push_str(&format!(
+                    "{changes}\nTakes effect in the next session. Undo: hk prune --restore"
+                ));
+            }
+            text
+        })
     };
     match result {
         Ok(text) => {

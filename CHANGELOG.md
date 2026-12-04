@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `hk prune`: audit which MCP servers a project's recent sessions call. `--apply` adds the unused ones to that project's `disabledMcpServers` in `~/.claude.json`, `--restore` re-enables exactly what hk disabled. Opt-in `[prune]` section (`enabled`, `auto_apply`, `sessions`, `min_sessions`, `keep`) reports or applies it at SessionStart; the change takes effect in the next session.
+- `hk prune` also covers plugins that ship skills, agents, commands or MCP servers, switching them off in the project's `.claude/settings.local.json`. `[prune.require]` binds a plugin to a marker file, so it is on only in projects that have it.
 
 - Deno projects are formatted with `deno fmt` (and fixed with `deno lint --fix` when `format.fix` is on) instead of being skipped or run through prettier. A project is Deno when a `deno.json` or `deno.jsonc` is nearer to the file than any `package.json`.
 - Opt-in type check of the touched file after each edit, `[check] enabled = true`: `deno check` and `deno lint` in Deno projects, `pyright` for Python. Only errors are reported, capped by `limits.max_errors`; a missing checker or one past `check.timeout_secs` (default 20) is skipped. `hk doctor` now lists `deno` and `pyright` when found.

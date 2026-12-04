@@ -85,8 +85,11 @@ pub struct Prune {
     pub auto_apply: bool,
     pub sessions: usize,
     pub min_sessions: usize,
-    /// Servers never disabled.
+    /// Servers and plugins never disabled.
     pub keep: Vec<String>,
+    /// Plugin id or name -> marker file in the project root. The plugin is
+    /// on only where that file exists, e.g. `po-agent = "product-context.md"`.
+    pub require: BTreeMap<String, String>,
 }
 
 impl Default for Prune {
@@ -97,6 +100,7 @@ impl Default for Prune {
             sessions: 10,
             min_sessions: 5,
             keep: Vec::new(),
+            require: BTreeMap::new(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl Prune {
             sessions: self.sessions,
             min_sessions: self.min_sessions,
             keep: self.keep.clone(),
+            require: self.require.clone(),
         }
     }
 }

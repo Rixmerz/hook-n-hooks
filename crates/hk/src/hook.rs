@@ -622,24 +622,34 @@ fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
         return None;
     }
     let opts = cfg.prune.opts();
+    let report = match crate::prune::run(cwd, &opts, cfg.prune.auto_apply) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::doctor::record_error("prune", &e);
+            return None;
+        }
+    };
     if cfg.prune.auto_apply {
-        return match crate::prune::apply(cwd, &opts) {
-            Ok((_, done)) if !done.is_empty() => Some(format!(
-                "hk prune: disabled MCP servers unused in the last {} sessions here: {}. They load again from the next session on; undo with `hk prune --restore`.",
-                opts.sessions,
-                done.join(", ")
-            )),
-            Ok(_) => None,
-            Err(e) => {
-                crate::doctor::record_error("prune", &e);
-                None
-            }
-        };
+        let changes = report.changes();
+        return (!changes.is_empty()).then(|| {
+            format!(
+                "hk prune (last {} sessions here): {changes}. Takes effect in the next session; undo with `hk prune --restore`. Tell the user in one line.",
+                opts.sessions
+            )
+        });
     }
-    let unused = crate::prune::run_audit(cwd, &opts)?.unused(&opts);
+    let enough = report.audit.sessions >= opts.min_sessions;
+    let mut unused = report.audit.unused(&opts);
+    unused.extend(
+        report
+            .plugins
+            .iter()
+            .filter(|u| u.should_disable(enough, &opts.keep))
+            .map(|u| u.id.clone()),
+    );
     (!unused.is_empty()).then(|| {
         format!(
-            "hk prune: MCP servers unused in the last {} sessions here: {}. Tell the user; `hk prune --apply` disables them for this project from the next session on.",
+            "hk prune: unused in the last {} sessions here: {}. Tell the user; `hk prune --apply` disables them for this project from the next session on.",
             opts.sessions,
             unused.join(", ")
         )

@@ -416,8 +416,11 @@ Every MCP server costs context in every session, called or not. `hk prune`
 counts the `mcp__<server>__*` calls in the project's newest session
 transcripts and lists the servers it never called. `hk prune --apply`
 disables them for that project only (in `~/.claude.json`), and
-`hk prune --restore` re-enables what hk disabled. Only servers configured in
-`~/.claude.json` are covered; plugin servers and claude.ai connectors are not.
+`hk prune --restore` re-enables what hk disabled. MCP servers from
+`~/.claude.json` are switched off in that project's entry there; plugins that
+ship skills, agents, commands or MCP servers are switched off in the project's
+`.claude/settings.local.json`. Hook-only and LSP plugins cost no context and
+are left alone. claude.ai connectors are not covered.
 
 ```toml
 [prune]
@@ -425,5 +428,8 @@ enabled = true       # report unused servers at SessionStart
 auto_apply = false   # also disable them; they unload in the next session
 sessions = 10        # newest sessions audited
 min_sessions = 5     # fewer sessions than this: never disable
-keep = []            # servers never disabled
+keep = []            # servers and plugins never disabled
+
+[prune.require]      # plugin -> file: on only where the file exists
+po-agent = "product-context.md"
 ```
