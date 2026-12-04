@@ -4,6 +4,7 @@
 
 pub mod check;
 pub mod config;
+pub mod context;
 pub mod doctor;
 pub mod filters;
 pub mod format;

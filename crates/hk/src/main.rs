@@ -27,6 +27,9 @@ Usage:
       List the available filters.
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
+  hk context [DIR] [--sessions N]
+      Where DIR's context went in its newest sessions: skill listing, MCP
+      instructions, rule files, each hook, each tool's output.
   hk prune [--apply | --restore] [DIR]
       Audit what DIR's sessions load and call: MCP servers, claude.ai
       connectors, .mcp.json servers, plugins and user skills. --apply switches
@@ -41,6 +44,21 @@ fn main() {
         Some("run") => run_cmd(&args[1..]),
         Some("hook") => hook_cmd(args.get(1).map(String::as_str)),
         Some("prune") => prune_cmd(&args[1..]),
+        Some("context") => {
+            let dir = args[1..]
+                .iter()
+                .find(|a| !a.starts_with("--") && a.parse::<usize>().is_err())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let n = flag(&args[1..], "--sessions")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+            let t = hk::context::tally(&dir, n);
+            println!("{}", t.render(&dir.to_string_lossy(), 25));
+            0
+        }
         Some("stats") => {
             let session = flag(&args[1..], "--session");
             let project = flag(&args[1..], "--project");

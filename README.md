@@ -410,6 +410,14 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
 
+## See where the context goes
+
+`hk context [DIR] [--sessions N]` reads the project's newest session
+transcripts and ranks what filled the context, per session: the skill
+listing, MCP server instructions, deferred tool names, rule files, each hook's
+output and each tool's output. Sizes are characters / 4, an estimate for
+ranking sources, not for billing.
+
 ## Prune what a project never calls
 
 Every MCP server, claude.ai connector, plugin and user skill costs context in
