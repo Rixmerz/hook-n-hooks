@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-04
+
 ### Added
 
 - `hk find` ranks by meaning through a local Ollama embedding model (`granite-embedding:278m` by default, `HK_EMBED_MODEL` to change it), falling back to shared words without one.
