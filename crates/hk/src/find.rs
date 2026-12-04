@@ -158,6 +158,18 @@ fn fold(c: char) -> char {
     }
 }
 
+/// Common Spanish and English words: they match half the descriptions and
+/// would make every prompt look like a request for some skill.
+const STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "use", "your", "you",
+    "are", "una", "uno", "unos", "las", "los", "del", "con", "por", "para", "que", "como", "esta",
+    "este", "pero", "mas", "hay", "hace", "hacer", "haz", "todo", "toda", "sus", "son", "algo",
+    "cosas", "otra", "otras", "otro", "otros", "debe", "puede", "podem", "quier", "sobre", "cuand",
+    "donde", // Generic task verbs: every coding request has one.
+    "arreg", "corri", "mejor", "optim", "agreg", "cambi", "crea", "crear", "usar", "bug", "fix",
+    "error", "falla", "make", "build", "add", "change", "improv",
+];
+
 /// Word stems: folded, longer than 2 characters, cut to 5 so "charts" and
 /// "chart", "evaluaciones" and "evaluar" meet. Crude, but language-free.
 fn words(s: &str) -> Vec<String> {
@@ -167,7 +179,8 @@ fn words(s: &str) -> Vec<String> {
         .collect::<String>()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() > 2)
-        .map(|w| w.chars().take(5).collect())
+        .map(|w| w.chars().take(5).collect::<String>())
+        .filter(|w| !STOP.contains(&w.as_str()))
         .collect()
 }
 
@@ -257,9 +270,25 @@ fn how(e: &Entry, project: &Path) -> String {
     }
 }
 
+/// The best `top` entries for `query`: by meaning when the local embedding
+/// model answers, else by word overlap.
+fn best<'a>(entries: &'a [Entry], query: &str, top: usize) -> Vec<(f64, &'a Entry)> {
+    let model = crate::semantic::model();
+    if let Some(r) =
+        crate::semantic::index(&model, entries).and_then(|idx| crate::semantic::rank(&idx, query))
+    {
+        return r
+            .into_iter()
+            .take(top)
+            .map(|(i, c, _)| (f64::from(c), &entries[i]))
+            .collect();
+    }
+    rank(entries, query, top)
+}
+
 pub fn render(project: &Path, query: &str, top: usize) -> String {
     let entries = catalog(project);
-    let ranked = rank(&entries, query, top);
+    let ranked = best(&entries, query, top);
     if ranked.is_empty() {
         return format!("No skill, plugin or MCP server matches \"{query}\".");
     }
@@ -272,6 +301,48 @@ pub fn render(project: &Path, query: &str, top: usize) -> String {
         }
     }
     out
+}
+
+/// A short hint for a prompt, for the UserPromptSubmit hook: up to three
+/// skills, plugins or MCP servers that clearly match it, or None. Kept small
+/// on purpose: it is paid on every prompt that triggers it.
+pub fn suggest(project: &Path, prompt: &str) -> Option<String> {
+    let p = prompt.trim();
+    if p.starts_with('<') || p.starts_with('/') || p.split_whitespace().count() < 4 {
+        return None;
+    }
+    let entries = catalog(project);
+    let idx = crate::semantic::index(&crate::semantic::model(), &entries)?;
+    let ranked = crate::semantic::rank(&idx, p)?;
+    let mut by_z = ranked.clone();
+    by_z.sort_by(|a, b| b.2.total_cmp(&a.2));
+    if std::env::var_os("HK_SUGGEST_DEBUG").is_some() {
+        for (i, c, z) in by_z.iter().take(3) {
+            eprintln!(
+                "z={z:.2} cos={c:.3} thr={:.2} {}",
+                idx.threshold(),
+                idx.name(*i)
+            );
+        }
+    }
+    let lines: Vec<String> = by_z
+        .into_iter()
+        .take(2)
+        .filter(|(_, _, z)| *z > idx.threshold())
+        .map(|(i, _, _)| {
+            let e = &entries[i];
+            let desc: String = e.description.chars().take(90).collect();
+            let how = how(e, project);
+            let how = how.split("; or read").next().unwrap_or(&how);
+            format!("- {} {}: {how} ({desc})", e.kind, e.name)
+        })
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "hk find: these may fit this request; use one only if it does (`hk find <words>` for more):\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -297,6 +368,7 @@ mod tests {
             description: d.into(),
             file: None,
         };
+        assert!(words("arregla el bug").is_empty());
         let entries = vec![
             e("slides-maker", "make a deck"),
             e("chart-maker", "draw charts and slides"),

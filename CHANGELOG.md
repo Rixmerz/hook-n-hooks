@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk find` ranks by meaning through a local Ollama embedding model (`granite-embedding:278m` by default, `HK_EMBED_MODEL` to change it), falling back to shared words without one.
+- UserPromptSubmit hook: with that model, names up to two skills, plugins or MCP servers that stand out for the prompt against the user's own prompts that used no skill; `[suggest] enabled = false` turns it off.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added

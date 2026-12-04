@@ -422,6 +422,22 @@ the Skill tool, the SKILL.md path to read, or how to switch a server back on.
 It is what lets prune keep the listing short. Descriptions are mostly English
 and some are Spanish, so a query with words of both finds more.
 
+With a local [Ollama](https://ollama.com) and an embedding model
+(`ollama pull granite-embedding:278m`; another one with `HK_EMBED_MODEL`),
+`hk find` ranks by meaning, so "gráfico de ventas" finds a skill described as
+"charts". Without it, it ranks by shared words.
+
+With that model, the UserPromptSubmit hook also names up to two skills,
+plugins or servers that clearly fit each prompt of four words or more. "Clearly"
+is measured against your own recent prompts that used no skill: a match must
+stand out from how close that entry usually is to an ordinary prompt, which
+about 3% of those prompts manage. On 59 prompts that needed a skill and 60
+that did not, it named the right skill for 13, a wrong one for none, and
+fired on 5 of the 60. Ranking by shared words fired on 39 of the 60, so
+without the model the hook stays quiet. The index is cached in hk's data
+folder and rebuilt daily or when a skill changes (about 4 seconds). Turn the
+hook off with `[suggest] enabled = false`.
+
 ## Run only the tests a change touches
 
 `hk affected [DIR]` prints the narrowest test commands for the files changed
