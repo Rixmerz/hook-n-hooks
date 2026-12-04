@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-04
+
 ### Added
 
 - `hk find`: search every skill, plugin and MCP server on the machine, pruned ones included, and say how to use each match in the current project.
