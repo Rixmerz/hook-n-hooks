@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hk context`: rank what filled a project's context in its newest sessions, by source.
 - `hk prune` covers every skill the sessions listed (bundled, synced, anthropic and user), hiding it from the model with `user-invocable-only` so the user can still run it as a slash command.
 
+- `[check]` runs `cargo clippy` on the touched file's crate after editing a Rust file and reports only that file's diagnostics.
+
 ### Changed
 
 - After formatting a file, hk names the lines that changed instead of asking for a full re-read.

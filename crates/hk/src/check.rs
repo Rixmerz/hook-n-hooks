@@ -10,6 +10,8 @@
 //!   `deno check`, plus `deno lint` when `format.fix` is off (with fix on,
 //!   `deno lint --fix` already runs in the format step and reports).
 //! - Python: `pyright`.
+//! - Rust: `cargo clippy` on the touched file's crate, reporting only the
+//!   diagnostics in that file.
 //!
 //! Node TypeScript is not checked: `tsc` on one file ignores `tsconfig.json`
 //! and a whole-project `tsc` is too slow for an edit hook.
@@ -52,6 +54,8 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
             "pyright",
             pyright_errors(&run(&pyright, &[], path, &root, limit)?),
         )
+    } else if ext == "rs" {
+        ("clippy", clippy(path, dir, limit)?)
     } else {
         return None;
     };
@@ -65,6 +69,33 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
     )];
     push_capped(&mut out, errors, cfg.limits.max_errors);
     Some(out.join("\n"))
+}
+
+/// `cargo clippy` on the crate that holds `path`, keeping only the
+/// diagnostics about `path` itself. Cargo builds the whole crate, so a crate
+/// that takes longer than the limit is skipped.
+fn clippy(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
+    let crate_dir = dir.ancestors().find(|d| d.join("Cargo.toml").is_file())?;
+    let cargo = crate::format::which("cargo", dir)?;
+    let args: Vec<&std::ffi::OsStr> = ["clippy", "--quiet", "--message-format=short"]
+        .iter()
+        .map(|a| a.as_ref())
+        .collect();
+    let out = run_args(&cargo, &args, crate_dir, limit)?;
+    Some(clippy_issues(&out, path))
+}
+
+/// Lines of `cargo clippy --message-format=short` that point into `file`.
+/// Paths are relative to the workspace root, so a suffix match is used.
+pub fn clippy_issues(out: &str, file: &Path) -> Vec<String> {
+    out.lines()
+        .filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains(": error["))
+        .filter(|l| {
+            let rel = l.split(':').next().unwrap_or("");
+            !rel.is_empty() && file.ends_with(rel)
+        })
+        .map(String::from)
+        .collect()
 }
 
 /// The Deno project root: the nearest ancestor with `deno.json` or
@@ -84,9 +115,14 @@ pub fn deno_root(dir: &Path) -> Option<PathBuf> {
 /// Run `prog args.. file` in `dir`, killed after `limit`. `None` when it could
 /// not start or timed out; otherwise its cleaned stdout and stderr.
 fn run(prog: &Path, args: &[&str], file: &Path, dir: &Path, limit: Duration) -> Option<String> {
+    let mut all: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+    all.push(file.as_os_str());
+    run_args(prog, &all, dir, limit)
+}
+
+fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration) -> Option<String> {
     let mut child = Command::new(prog)
         .args(args)
-        .arg(file)
         .current_dir(dir)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
@@ -202,5 +238,15 @@ mod tests {
         std::fs::write(tmp.join("web").join("package.json"), "{}").unwrap();
         assert_eq!(deno_root(&sub), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clippy_issues_keep_only_the_touched_file() {
+        let out = "crates/a/src/x.rs:3:5: warning: unused variable: `y`\ncrates/a/src/z.rs:1:1: error: nope\nwarning: 1 warning emitted";
+        let got = clippy_issues(out, Path::new("/w/crates/a/src/x.rs"));
+        assert_eq!(
+            got,
+            vec!["crates/a/src/x.rs:3:5: warning: unused variable: `y`"]
+        );
     }
 }

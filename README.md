@@ -258,6 +258,9 @@ file is also checked right after the edit, and only its errors reach Claude:
 - **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
   format step already ran `deno lint --fix` and reported what it could not fix).
 - **Python:** `pyright`, errors only.
+- **Rust:** `cargo clippy` on the file's crate, only the diagnostics in that
+  file. Cargo builds the whole crate, so a crate slower than the timeout is
+  skipped.
 
 It is off by default, because a checker can take seconds per edit. A checker
 that is not installed, or that runs past `check.timeout_secs` (20 by default),
@@ -302,7 +305,7 @@ when = "edit"            # or "stop"
 exclude = ["docs/"]
 
 [check]
-enabled = false          # type check touched files (deno check/lint, pyright)
+enabled = false          # check touched files (deno check/lint, pyright, clippy)
 timeout_secs = 20        # give up on a checker that runs longer
 
 [mcp]
