@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-04
+
 ### Added
 
 - `hk prune`: audit what a project loads but never calls (MCP servers, claude.ai connectors, `.mcp.json` servers, plugins and user skills) and, with `--apply`, switch it off for that project only through the settings Claude Code's own toggles use. `--restore` undoes it; items the user switches back on are left alone from then on. Opt-in `[prune]` section (`enabled`, `auto_apply`, `sessions`, `min_sessions`, `keep`, `require`) reports or applies it at SessionStart; changes take effect in the next session. Usage counts only real calls, subagent transcripts included.
