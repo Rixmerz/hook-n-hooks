@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `hk affected`: print, or with `--run` run, the narrowest test commands covering the files changed in the working tree.
 - `hk context`: rank what filled a project's context in its newest sessions, by source.
 - `hk prune` covers every skill the sessions listed (bundled, synced, anthropic and user), hiding it from the model with `user-invocable-only` so the user can still run it as a slash command.
 

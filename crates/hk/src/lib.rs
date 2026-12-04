@@ -2,6 +2,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together.
 
+pub mod affected;
 pub mod check;
 pub mod config;
 pub mod context;

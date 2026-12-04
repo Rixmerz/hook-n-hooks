@@ -413,6 +413,16 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
 
+## Run only the tests a change touches
+
+`hk affected [DIR]` prints the narrowest test commands for the files changed
+in the working tree (against `HEAD`, untracked included), using what each
+stack offers: `cargo test -p` per changed crate, `go test` per changed
+package, `vitest related` or `jest --findRelatedTests`, `pytest --testmon`
+when installed (otherwise the changed test files and the tests that import a
+changed module), and `deno test` the same way. `--run` runs them and exits
+with the first failure's code.
+
 ## See where the context goes
 
 `hk context [DIR] [--sessions N]` reads the project's newest session
