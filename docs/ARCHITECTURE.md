@@ -226,8 +226,9 @@ found: first in `node_modules/.bin` (walking up from the file), then on `PATH`.
 | `.py`, `.pyi` | `ruff check --fix`, then `ruff format` |
 | js/ts/json/css/vue/svelte | `biome check --write` if present; otherwise `prettier --write` and `eslint --fix --format unix` |
 
-If the file changed, the context says so ("re-read before editing again"),
-because Claude's copy is now stale. Unfixed issues are listed, capped at
+If the file changed, the context names the lines that changed
+("lines 12-18 changed"), so Claude re-reads only those instead of the whole
+file; Claude Code itself already says the file changed. Unfixed issues are listed, capped at
 `max_errors`. If there is nothing to report, the hook prints nothing.
 
 ## SessionStart map

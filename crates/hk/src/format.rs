@@ -121,14 +121,12 @@ pub fn process(path: &Path, cfg: &Config, edited: &Edited) -> Option<String> {
                 "hk: not formatting {name}: {} would change {outside} line(s) outside your edit (format.only_clean)",
                 tools.join(", ")
             ));
-        } else if outside > 0 {
-            out.push(format!(
-                "hk: formatted {name} ({}), including {outside} line(s) outside your edit; re-read before editing again",
-                tools.join(", ")
-            ));
         } else {
+            // Name the lines that changed, so the model re-reads only those
+            // (Claude Code already says the file changed after the edit).
+            let (from, to) = changed_lines(&before, &after);
             out.push(format!(
-                "hk: formatted {name} ({}); re-read before editing again",
+                "hk: formatted {name} ({}): lines {from}-{to} changed",
                 tools.join(", ")
             ));
         }
@@ -138,6 +136,24 @@ pub fn process(path: &Path, cfg: &Config, edited: &Edited) -> Option<String> {
         push_capped(&mut out, issues, cfg.limits.max_errors);
     }
     (!out.is_empty()).then(|| out.join("\n"))
+}
+
+/// The 1-based line range of `after` that differs from `before`: the hull
+/// between their common first and last lines.
+pub fn changed_lines(before: &[u8], after: &[u8]) -> (usize, usize) {
+    let b = String::from_utf8_lossy(before);
+    let a = String::from_utf8_lossy(after);
+    let bl: Vec<&str> = b.lines().collect();
+    let al: Vec<&str> = a.lines().collect();
+    let head = bl.iter().zip(&al).take_while(|(x, y)| x == y).count();
+    let tail = bl[head..]
+        .iter()
+        .rev()
+        .zip(al[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let to = al.len().saturating_sub(tail).max(head + 1);
+    (head + 1, to)
 }
 
 /// How many lines the formatter changed outside the edited lines. Compares
@@ -465,5 +481,12 @@ mod tests {
         assert!(skipped(Path::new("/r/db/migrations/001.ts"), &f));
         assert!(skipped(Path::new("/r/package-lock.json"), &f));
         assert!(!skipped(Path::new("/r/src/a.ts"), &f));
+    }
+
+    #[test]
+    fn changed_lines_is_the_hull_of_the_change() {
+        assert_eq!(changed_lines(b"a\nb\nc\nd\n", b"a\nB\nC\nd\n"), (2, 3));
+        assert_eq!(changed_lines(b"a\nb\n", b"a\nx\nb\n"), (2, 2));
+        assert_eq!(changed_lines(b"a\nb\n", b"a\n"), (2, 2));
     }
 }
