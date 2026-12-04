@@ -258,6 +258,9 @@ file is also checked right after the edit, and only its errors reach Claude:
 - **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
   format step already ran `deno lint --fix` and reported what it could not fix).
 - **Python:** `pyright`, errors only.
+- **Rust:** `cargo clippy` on the file's crate, only the diagnostics in that
+  file. Cargo builds the whole crate, so a crate slower than the timeout is
+  skipped.
 
 It is off by default, because a checker can take seconds per edit. A checker
 that is not installed, or that runs past `check.timeout_secs` (20 by default),
@@ -302,7 +305,7 @@ when = "edit"            # or "stop"
 exclude = ["docs/"]
 
 [check]
-enabled = false          # type check touched files (deno check/lint, pyright)
+enabled = false          # check touched files (deno check/lint, pyright, clippy)
 timeout_secs = 20        # give up on a checker that runs longer
 
 [mcp]
@@ -409,6 +412,33 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
+
+## Find a skill or tool
+
+`hk find <what you want to do>` searches every skill (bundled, synced,
+plugin and user), plugin and MCP server on the machine, including those
+`hk prune` took out of this project, and says how to use each match here:
+the Skill tool, the SKILL.md path to read, or how to switch a server back on.
+It is what lets prune keep the listing short. Descriptions are mostly English
+and some are Spanish, so a query with words of both finds more.
+
+## Run only the tests a change touches
+
+`hk affected [DIR]` prints the narrowest test commands for the files changed
+in the working tree (against `HEAD`, untracked included), using what each
+stack offers: `cargo test -p` per changed crate, `go test` per changed
+package, `vitest related` or `jest --findRelatedTests`, `pytest --testmon`
+when installed (otherwise the changed test files and the tests that import a
+changed module), and `deno test` the same way. `--run` runs them and exits
+with the first failure's code.
+
+## See where the context goes
+
+`hk context [DIR] [--sessions N]` reads the project's newest session
+transcripts and ranks what filled the context, per session: the skill
+listing, MCP server instructions, deferred tool names, rule files, each hook's
+output and each tool's output. Sizes are characters / 4, an estimate for
+ranking sources, not for billing.
 
 ## Prune what a project never calls
 

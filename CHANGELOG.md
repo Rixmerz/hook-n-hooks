@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk find`: search every skill, plugin and MCP server on the machine, pruned ones included, and say how to use each match in the current project.
+- `hk affected`: print, or with `--run` run, the narrowest test commands covering the files changed in the working tree.
+- `hk context`: rank what filled a project's context in its newest sessions, by source.
+- `hk prune` covers every skill the sessions listed (bundled, synced, anthropic and user), listing it by name only (`name-only`): the model can still call it and the user keeps the slash command, while the description leaves the listing.
+
+- `[check]` runs `cargo clippy` on the touched file's crate after editing a Rust file and reports only that file's diagnostics.
+
+### Changed
+
+- After formatting a file, hk names the lines that changed instead of asking for a full re-read.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added

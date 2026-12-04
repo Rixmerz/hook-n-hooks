@@ -257,6 +257,49 @@ pub fn plugins(project: &Path) -> Vec<Plugin> {
         .collect()
 }
 
+/// Installed plugins by manifest name: their id and install folder.
+pub fn installed_plugins() -> BTreeMap<String, (String, PathBuf)> {
+    install_paths()
+        .into_iter()
+        .map(|(id, dir)| {
+            let manifest = read_json(&dir.join(".claude-plugin").join("plugin.json"));
+            let name = manifest
+                .as_ref()
+                .and_then(|m| m["name"].as_str())
+                .map(String::from)
+                .unwrap_or_else(|| id.split('@').next().unwrap_or(&id).to_string());
+            (name, (id, dir))
+        })
+        .collect()
+}
+
+/// Every installed plugin's manifest and id names, enabled or not: skills
+/// they prefix belong to a plugin and go on and off with it.
+pub fn plugin_names() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (id, dir) in install_paths() {
+        out.insert(id.split('@').next().unwrap_or(&id).to_string());
+        let manifest = read_json(&dir.join(".claude-plugin").join("plugin.json"));
+        if let Some(n) = manifest.as_ref().and_then(|m| m["name"].as_str()) {
+            out.insert(n.to_string());
+        }
+    }
+    out
+}
+
+/// The `skillOverrides` key for a listed skill, or `None` for a plugin's
+/// skill, which `skillOverrides` does not switch off (the plugin does).
+/// Checked against Claude Code: bundled and `anthropic-skills:x` skills take
+/// their full name; a synced skill listed as `x:x` takes `x`.
+pub fn override_key(listed: &str, plugins: &BTreeSet<String>) -> Option<String> {
+    match listed.split_once(':') {
+        None => Some(listed.to_string()),
+        Some((p, _)) if plugins.contains(p) => None,
+        Some((p, s)) if p == s => Some(s.to_string()),
+        Some(_) => Some(listed.to_string()),
+    }
+}
+
 /// The `name:` line of a SKILL.md front matter.
 fn skill_name(skill_md: &Path) -> Option<String> {
     let text = std::fs::read_to_string(skill_md).ok()?;
@@ -304,6 +347,11 @@ mod tests {
         let all: Vec<String> = mcp_servers(&cfg, "/w/p").into_iter().collect();
         assert_eq!(all, vec!["l", "u", "vendor.x Mail"]);
         assert_eq!(project_key(Path::new("/w/p/sub")), "/w/p/sub");
+        let plugins: BTreeSet<String> = ["pl".to_string()].into();
+        assert_eq!(override_key("solo", &plugins).as_deref(), Some("solo"));
+        assert_eq!(override_key("pl:x", &plugins), None);
+        assert_eq!(override_key("s:s", &plugins).as_deref(), Some("s"));
+        assert_eq!(override_key("v:x", &plugins).as_deref(), Some("v:x"));
     }
 
     #[test]

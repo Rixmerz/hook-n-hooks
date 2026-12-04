@@ -11,7 +11,7 @@
 //! sessions.
 
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -23,6 +23,9 @@ pub struct Calls {
     /// Skills, subagent types and slash commands, by full name
     /// (`po-agent:okrs`, `inacap`).
     pub named: BTreeMap<String, usize>,
+    /// Every skill the sessions listed to the model (`skill_listing`
+    /// attachments), whatever its source: bundled, synced, plugin or user.
+    pub listed_skills: BTreeSet<String>,
 }
 
 /// The server segment Claude Code builds for a server named `name`:
@@ -97,8 +100,25 @@ impl Calls {
         }
     }
 
+    fn record_listing(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(a) = v.get("attachment").filter(|a| a["type"] == "skill_listing") else {
+            return;
+        };
+        for n in a["names"].as_array().into_iter().flatten() {
+            if let Some(n) = n.as_str() {
+                self.listed_skills.insert(n.to_string());
+            }
+        }
+    }
+
     /// Read one transcript line.
     pub fn scan_line(&mut self, line: &str) {
+        if line.contains("\"skill_listing\"") {
+            self.record_listing(line);
+        }
         if line.contains("\"tool_use\"") {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 let blocks = v.pointer("/message/content").and_then(Value::as_array);
@@ -192,6 +212,8 @@ mod tests {
         assert_eq!(c.plugin_calls("pa"), 2);
         assert_eq!(c.plugin_calls("pb"), 1);
         assert_eq!(c.named_calls("my-skill"), 1);
+        c.scan_line(r#"{"attachment":{"type":"skill_listing","names":["a","p:b"]}}"#);
+        assert_eq!(c.listed_skills.len(), 2);
     }
 
     #[test]

@@ -27,6 +27,17 @@ Usage:
       List the available filters.
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
+  hk affected [DIR] [--run]
+      Print the narrowest test commands that cover the files changed in DIR's
+      repository (cargo -p, go packages, vitest related, jest
+      --findRelatedTests, pytest --testmon or importing tests, deno test);
+      --run runs them.
+  hk find <what you want to do>
+      Search every skill, plugin and MCP server on this machine, including
+      those hk prune took out of this project, and say how to use them here.
+  hk context [DIR] [--sessions N]
+      Where DIR's context went in its newest sessions: skill listing, MCP
+      instructions, rule files, each hook, each tool's output.
   hk prune [--apply | --restore] [DIR]
       Audit what DIR's sessions load and call: MCP servers, claude.ai
       connectors, .mcp.json servers, plugins and user skills. --apply switches
@@ -41,6 +52,32 @@ fn main() {
         Some("run") => run_cmd(&args[1..]),
         Some("hook") => hook_cmd(args.get(1).map(String::as_str)),
         Some("prune") => prune_cmd(&args[1..]),
+        Some("affected") => affected_cmd(&args[1..]),
+        Some("find") => {
+            let query = args[1..].join(" ");
+            if query.trim().is_empty() {
+                eprintln!("usage: hk find <what you want to do>");
+                return_code(2);
+            }
+            let dir = std::env::current_dir().unwrap_or_default();
+            print!("{}", hk::find::render(&dir, &query, 5));
+            0
+        }
+        Some("context") => {
+            let dir = args[1..]
+                .iter()
+                .find(|a| !a.starts_with("--") && a.parse::<usize>().is_err())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let n = flag(&args[1..], "--sessions")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+            let t = hk::context::tally(&dir, n);
+            println!("{}", t.render(&dir.to_string_lossy(), 25));
+            0
+        }
         Some("stats") => {
             let session = flag(&args[1..], "--session");
             let project = flag(&args[1..], "--project");
@@ -182,6 +219,41 @@ fn run_cmd(args: &[String]) -> i32 {
         stdout_only,
         argv: args[i.min(args.len())..].to_vec(),
     })
+}
+
+fn affected_cmd(args: &[String]) -> i32 {
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let root = hk::paths::project_root(&std::fs::canonicalize(&dir).unwrap_or(dir));
+    let cmds = hk::affected::commands(&root);
+    if cmds.is_empty() {
+        println!("No changed files with tests to run.");
+        return 0;
+    }
+    if !args.iter().any(|a| a == "--run") {
+        cmds.iter().for_each(|c| println!("{c}"));
+        return 0;
+    }
+    for c in &cmds {
+        eprintln!("hk affected: {c}");
+        let status = std::process::Command::new("sh")
+            .args(["-c", c])
+            .current_dir(&root)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => return s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("hk affected: {e}");
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 fn prune_cmd(args: &[String]) -> i32 {
