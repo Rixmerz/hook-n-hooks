@@ -12,7 +12,10 @@
 //! - `.mcp.json` server: `disabledMcpjsonServers` in the project's
 //!   `.claude/settings.local.json`.
 //! - Plugin: `enabledPlugins: {id: false}` in that same local file.
-//! - User skill: `skillOverrides: {name: "off"}` in that same local file.
+//! - Skill (bundled, synced, anthropic or user): `skillOverrides:
+//!   {name: "user-invocable-only"}` in that same local file. The model no
+//!   longer sees it, the user can still run it as a slash command. A
+//!   plugin's skills go with their plugin.
 //!
 //! Global settings are never edited, and nothing is uninstalled.
 //!
@@ -67,7 +70,7 @@ impl Kind {
             Kind::Mcp => "MCP servers and claude.ai connectors",
             Kind::McpJson => "Project .mcp.json servers",
             Kind::Plugin => "Plugins",
-            Kind::Skill => "User skills",
+            Kind::Skill => "Skills (bundled, synced and user)",
         }
     }
 }
@@ -97,6 +100,9 @@ const DISABLED_MCP: &str = "disabledMcpServers";
 const DISABLED_MCPJSON: &str = "disabledMcpjsonServers";
 const PLUGINS: &str = "enabledPlugins";
 const SKILLS: &str = "skillOverrides";
+/// Hidden from the model, still runnable as a slash command by the user:
+/// pruning a skill must not take `/code-review` or `/loop` away from them.
+const SKILL_HIDDEN: &str = "user-invocable-only";
 
 fn obj(v: &mut Value) -> &mut Map<String, Value> {
     if !v.is_object() {
@@ -215,7 +221,11 @@ impl Docs {
             Kind::Mcp => names(self.claude["projects"][&self.key].get(DISABLED_MCP)).contains(name),
             Kind::McpJson => names(self.local.get(DISABLED_MCPJSON)).contains(name),
             Kind::Plugin => self.local[PLUGINS][name] == Value::Bool(false),
-            Kind::Skill => self.local[SKILLS][name] == "off",
+            // "off" is a choice of the user's; hk's own value counts too.
+            Kind::Skill => matches!(
+                self.local[SKILLS][name].as_str(),
+                Some("off" | SKILL_HIDDEN)
+            ),
         }
     }
 
@@ -224,7 +234,7 @@ impl Docs {
             Kind::Mcp => set_in_list(self.entry(), DISABLED_MCP, name, off),
             Kind::McpJson => set_in_list(&mut self.local, DISABLED_MCPJSON, name, off),
             Kind::Plugin => set_in_map(&mut self.local, PLUGINS, name, Value::Bool(false), off),
-            Kind::Skill => set_in_map(&mut self.local, SKILLS, name, "off".into(), off),
+            Kind::Skill => set_in_map(&mut self.local, SKILLS, name, SKILL_HIDDEN.into(), off),
         };
         if changed && kind == Kind::Mcp {
             self.claude_dirty = true;
@@ -339,7 +349,7 @@ impl Ledger {
 }
 
 /// Every item the project loads, with its calls and current state.
-fn inventory(docs: &Docs, calls: &Calls) -> Vec<Item> {
+fn inventory(docs: &Docs, calls: &Calls, hk_off_skills: &BTreeSet<String>) -> Vec<Item> {
     let item = |kind, name: String, aliases: Vec<String>, calls| Item {
         off: docs.is_off(kind, &name),
         kind,
@@ -366,8 +376,24 @@ fn inventory(docs: &Docs, calls: &Calls) -> Vec<Item> {
         let aliases = p.aliases().iter().map(|a| a.to_string()).collect();
         out.push(item(Kind::Plugin, p.id.clone(), aliases, n));
     }
-    for s in src::user_skills() {
-        let n = calls.named_calls(&s);
+    // Skills: every one the sessions listed, plus user skills (a project
+    // with no session yet), plus those hk already switched off (they are no
+    // longer listed).
+    let plugins = src::plugin_names();
+    let mut skills: BTreeMap<String, usize> = BTreeMap::new();
+    for listed in &calls.listed_skills {
+        if let Some(key) = src::override_key(listed, &plugins) {
+            *skills.entry(key).or_default() += calls.named_calls(listed);
+        }
+    }
+    for s in src::user_skills()
+        .into_iter()
+        .chain(hk_off_skills.iter().cloned())
+    {
+        skills.entry(s).or_default();
+    }
+    for (s, listed_calls) in skills {
+        let n = listed_calls.max(calls.named_calls(&s));
         out.push(item(Kind::Skill, s, vec![], n));
     }
     out
@@ -504,7 +530,12 @@ pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
     let calls = crate::usage::scan(&src::transcripts_dir(&docs.key), opts.sessions);
     let mut ledger = Ledger::load(&docs.key);
     ledger.notice_user_choices(|k, n| docs.is_off(k, n));
-    let mut items = inventory(&docs, &calls);
+    let hk_off_skills = ledger
+        .off
+        .get(Kind::Skill.key())
+        .cloned()
+        .unwrap_or_default();
+    let mut items = inventory(&docs, &calls, &hk_off_skills);
     let ctx = Ctx {
         opts,
         ledger: &ledger,
