@@ -32,6 +32,9 @@ Usage:
       repository (cargo -p, go packages, vitest related, jest
       --findRelatedTests, pytest --testmon or importing tests, deno test);
       --run runs them.
+  hk find <what you want to do>
+      Search every skill, plugin and MCP server on this machine, including
+      those hk prune took out of this project, and say how to use them here.
   hk context [DIR] [--sessions N]
       Where DIR's context went in its newest sessions: skill listing, MCP
       instructions, rule files, each hook, each tool's output.
@@ -50,6 +53,16 @@ fn main() {
         Some("hook") => hook_cmd(args.get(1).map(String::as_str)),
         Some("prune") => prune_cmd(&args[1..]),
         Some("affected") => affected_cmd(&args[1..]),
+        Some("find") => {
+            let query = args[1..].join(" ");
+            if query.trim().is_empty() {
+                eprintln!("usage: hk find <what you want to do>");
+                return_code(2);
+            }
+            let dir = std::env::current_dir().unwrap_or_default();
+            print!("{}", hk::find::render(&dir, &query, 5));
+            0
+        }
         Some("context") => {
             let dir = args[1..]
                 .iter()

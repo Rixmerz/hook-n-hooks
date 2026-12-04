@@ -413,6 +413,15 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
 
+## Find a skill or tool
+
+`hk find <what you want to do>` searches every skill (bundled, synced,
+plugin and user), plugin and MCP server on the machine, including those
+`hk prune` took out of this project, and says how to use each match here:
+the Skill tool, the SKILL.md path to read, or how to switch a server back on.
+It is what lets prune keep the listing short. Descriptions are mostly English
+and some are Spanish, so a query with words of both finds more.
+
 ## Run only the tests a change touches
 
 `hk affected [DIR]` prints the narrowest test commands for the files changed

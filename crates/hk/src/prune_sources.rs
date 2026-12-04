@@ -257,6 +257,22 @@ pub fn plugins(project: &Path) -> Vec<Plugin> {
         .collect()
 }
 
+/// Installed plugins by manifest name: their id and install folder.
+pub fn installed_plugins() -> BTreeMap<String, (String, PathBuf)> {
+    install_paths()
+        .into_iter()
+        .map(|(id, dir)| {
+            let manifest = read_json(&dir.join(".claude-plugin").join("plugin.json"));
+            let name = manifest
+                .as_ref()
+                .and_then(|m| m["name"].as_str())
+                .map(String::from)
+                .unwrap_or_else(|| id.split('@').next().unwrap_or(&id).to_string());
+            (name, (id, dir))
+        })
+        .collect()
+}
+
 /// Every installed plugin's manifest and id names, enabled or not: skills
 /// they prefix belong to a plugin and go on and off with it.
 pub fn plugin_names() -> BTreeSet<String> {

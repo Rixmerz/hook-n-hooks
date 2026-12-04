@@ -8,6 +8,7 @@ pub mod config;
 pub mod context;
 pub mod doctor;
 pub mod filters;
+pub mod find;
 pub mod format;
 pub mod history;
 pub mod hook;

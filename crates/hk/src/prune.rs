@@ -13,9 +13,9 @@
 //!   `.claude/settings.local.json`.
 //! - Plugin: `enabledPlugins: {id: false}` in that same local file.
 //! - Skill (bundled, synced, anthropic or user): `skillOverrides:
-//!   {name: "user-invocable-only"}` in that same local file. The model no
-//!   longer sees it, the user can still run it as a slash command. A
-//!   plugin's skills go with their plugin.
+//!   {name: "name-only"}` in that same local file. The model still sees its
+//!   name and can call it, the user keeps the slash command; only the
+//!   description leaves the listing. A plugin's skills go with their plugin.
 //!
 //! Global settings are never edited, and nothing is uninstalled.
 //!
@@ -100,9 +100,11 @@ const DISABLED_MCP: &str = "disabledMcpServers";
 const DISABLED_MCPJSON: &str = "disabledMcpjsonServers";
 const PLUGINS: &str = "enabledPlugins";
 const SKILLS: &str = "skillOverrides";
-/// Hidden from the model, still runnable as a slash command by the user:
-/// pruning a skill must not take `/code-review` or `/loop` away from them.
-const SKILL_HIDDEN: &str = "user-invocable-only";
+/// Listed by name only, without its description: the model still knows the
+/// skill exists and can call it, the user keeps `/name`, and the listing
+/// loses the description, which is most of its cost. `hk find` gives the
+/// description back on demand.
+const SKILL_HIDDEN: &str = "name-only";
 
 fn obj(v: &mut Value) -> &mut Map<String, Value> {
     if !v.is_object() {
@@ -224,7 +226,7 @@ impl Docs {
             // "off" is a choice of the user's; hk's own value counts too.
             Kind::Skill => matches!(
                 self.local[SKILLS][name].as_str(),
-                Some("off" | SKILL_HIDDEN)
+                Some("off" | "user-invocable-only" | SKILL_HIDDEN)
             ),
         }
     }
