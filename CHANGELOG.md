@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- UserPromptSubmit hook: names up to three skills, plugins or MCP servers that clearly match the prompt, using `hk find`; `[suggest] enabled = false` turns it off.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
