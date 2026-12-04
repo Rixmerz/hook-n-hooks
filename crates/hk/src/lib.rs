@@ -2,6 +2,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together.
 
+pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod filters;

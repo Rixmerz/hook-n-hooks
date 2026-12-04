@@ -233,7 +233,9 @@ first line of the shortened text. Turn it off, or skip some tools, in
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
 formatter the project already has: `rustfmt`, `gofmt`, `ruff format`, `biome
 format`, or `prettierd`/`prettier` (run from the project root, so
-`.prettierignore` applies).
+`.prettierignore` applies). In a Deno project (a `deno.json` or `deno.jsonc`
+nearer than any `package.json`) it is `deno fmt` instead, and the fixer is
+`deno lint --fix`.
 
 - **Only formatters by default.** Fixers (`eslint --fix`, `ruff check --fix`,
   `biome check --write`) can change behaviour; turn them on with
@@ -247,6 +249,20 @@ format`, or `prettierd`/`prettier` (run from the project root, so
 - **Once at the end.** `format.when = "stop"` formats every touched file when
   Claude stops, instead of after each edit, so a file never changes between two
   edits.
+
+## Type checking
+
+Formatting fixes layout, not types. With `check.enabled = true`, the touched
+file is also checked right after the edit, and only its errors reach Claude:
+
+- **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
+  format step already ran `deno lint --fix` and reported what it could not fix).
+- **Python:** `pyright`, errors only.
+
+It is off by default, because a checker can take seconds per edit. A checker
+that is not installed, or that runs past `check.timeout_secs` (20 by default),
+is skipped without a word. TypeScript outside Deno is not checked: `tsc` on one
+file ignores `tsconfig.json`, and a whole-project `tsc` is too slow for an edit.
 
 ## Configuration
 
@@ -284,6 +300,10 @@ fix = false              # also run fixers
 only_clean = true        # never reformat lines outside the edit
 when = "edit"            # or "stop"
 exclude = ["docs/"]
+
+[check]
+enabled = false          # type check touched files (deno check/lint, pyright)
+timeout_secs = 20        # give up on a checker that runs longer
 
 [mcp]
 enabled = true

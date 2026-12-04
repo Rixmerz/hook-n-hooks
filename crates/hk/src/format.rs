@@ -96,6 +96,11 @@ pub fn process(path: &Path, cfg: &Config, edited: &Edited) -> Option<String> {
                 tools.push("ruff");
             }
         }
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "json" | "jsonc" | "md"
+            if crate::check::deno_root(dir).is_some() =>
+        {
+            deno(path, dir, &ext, fmt, &mut tools, &mut issues);
+        }
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "json" | "css" | "scss"
         | "vue" | "svelte" | "html" => {
             js(path, &root, &ext, fmt, &mut tools, &mut issues);
@@ -268,6 +273,35 @@ fn js(
                         .filter(|l| l.contains(':') && !l.ends_with("problems")),
                 );
             }
+        }
+    }
+}
+
+/// Deno projects: `deno fmt`, and `deno lint --fix` when fixers are on. Lint
+/// without fix only reports, so it runs in the check step instead.
+fn deno(
+    path: &Path,
+    dir: &Path,
+    ext: &str,
+    fmt: &Format,
+    tools: &mut Vec<&str>,
+    issues: &mut Vec<String>,
+) {
+    let Some(deno) = which("deno", dir) else {
+        return;
+    };
+    let p = path.as_os_str();
+    run(&deno, &["fmt".as_ref(), "--quiet".as_ref(), p], dir);
+    tools.push("deno fmt");
+    if fmt.fix && crate::check::DENO_EXTS.contains(&ext) {
+        let (ok, out) = run(
+            &deno,
+            &["lint".as_ref(), "--fix".as_ref(), "--compact".as_ref(), p],
+            dir,
+        );
+        tools.push("deno lint");
+        if !ok {
+            issues.extend(crate::check::deno_lint_issues(&out));
         }
     }
 }

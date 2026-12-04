@@ -176,6 +176,8 @@ pub fn report(cwd: &Path) -> String {
         "prettierd",
         "eslint",
         "eslint_d",
+        "deno",
+        "pyright",
     ]
     .iter()
     .filter_map(|t| crate::format::which(t, cwd).map(|_| t.to_string()))

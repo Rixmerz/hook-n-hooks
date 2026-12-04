@@ -15,6 +15,7 @@ pub struct Config {
     pub filters: BTreeMap<String, bool>,
     pub limits: Limits,
     pub format: Format,
+    pub check: Check,
     pub session_start: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
@@ -48,6 +49,26 @@ impl Default for Format {
             only_clean: true,
             when: "edit".into(),
             exclude: Vec::new(),
+        }
+    }
+}
+
+/// PostToolUse type check of touched files (see [`crate::check`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Check {
+    /// Off by default: a type checker can take seconds per edit.
+    pub enabled: bool,
+    /// A checker still running after this many seconds is killed and its
+    /// result dropped. Keep it under the 30 s timeout of the edit hook.
+    pub timeout_secs: u64,
+}
+
+impl Default for Check {
+    fn default() -> Self {
+        Check {
+            enabled: false,
+            timeout_secs: 20,
         }
     }
 }
@@ -134,6 +155,7 @@ impl Default for Config {
             filters: BTreeMap::new(),
             limits: Limits::default(),
             format: Format::default(),
+            check: Check::default(),
             session_start: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
@@ -246,6 +268,8 @@ mod tests {
         assert_eq!(c.limits.max_errors, 5);
         assert_eq!(c.limits.head, 30);
         assert!(c.format.enabled);
+        assert!(!c.check.enabled);
+        assert_eq!(c.check.timeout_secs, 20);
     }
 
     #[test]

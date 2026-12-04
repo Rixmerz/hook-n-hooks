@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Deno projects are formatted with `deno fmt` (and fixed with `deno lint --fix` when `format.fix` is on) instead of being skipped or run through prettier. A project is Deno when a `deno.json` or `deno.jsonc` is nearer to the file than any `package.json`.
+- Opt-in type check of the touched file after each edit, `[check] enabled = true`: `deno check` and `deno lint` in Deno projects, `pyright` for Python. Only errors are reported, capped by `limits.max_errors`; a missing checker or one past `check.timeout_secs` (default 20) is skipped. `hk doctor` now lists `deno` and `pyright` when found.
+
 ### Fixed
 
 - `hk stats` showed 0 for a run whose wrapped output was longer than the raw one, hiding a token loss. The loss is now subtracted: the totals and the per-filter, project and session columns are net and can be negative, the summary says how many tokens were lost when any were, and `hk stats --json` adds `tokens_lost`.

@@ -360,7 +360,7 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
 }
 
 fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Value> {
-    if !cfg.format.enabled {
+    if !cfg.format.enabled && !cfg.check.enabled {
         return None;
     }
     let ti = input.get("tool_input")?;
@@ -370,8 +370,36 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     } else {
         cwd.join(file)
     };
+    let notes = [
+        format_after_edit(input, ti, tool, &path, cfg),
+        crate::check::process(&path, cfg),
+    ];
+    let ctx: Vec<String> = notes.into_iter().flatten().collect();
+    if ctx.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": ctx.join("\n"),
+        }
+    }))
+}
+
+/// The format step of an edit; with `format.when = "stop"` it only records
+/// the file for [`stop`].
+fn format_after_edit(
+    input: &Value,
+    ti: &Value,
+    tool: &str,
+    path: &Path,
+    cfg: &Config,
+) -> Option<String> {
+    if !cfg.format.enabled {
+        return None;
+    }
     if cfg.format.when == "stop" {
-        touched::add(&session_of(input), &path);
+        touched::add(&session_of(input), path);
         return None;
     }
     let edited = match tool {
@@ -385,13 +413,7 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
         ),
         _ => crate::format::Edited::Snippets(vec![ti.get("new_string")?.as_str()?.to_string()]),
     };
-    let ctx = crate::format::process(&path, cfg, &edited)?;
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": ctx,
-        }
-    }))
+    crate::format::process(path, cfg, &edited)
 }
 
 fn session_of(input: &Value) -> String {

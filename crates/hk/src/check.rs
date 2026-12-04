@@ -1,0 +1,206 @@
+//! PostToolUse type check of one touched file (opt-in, `[check]`).
+//!
+//! Formatting only fixes layout; a type error still reaches Claude at the next
+//! build. This runs the project's checker on the touched file right after the
+//! edit and reports only the errors, capped. A checker that is not installed,
+//! fails to start or runs past `check.timeout_secs` is skipped silently: the
+//! edit hook must never block or slow Claude by more than that.
+//!
+//! - Deno projects (`deno.json`/`deno.jsonc` nearer than any `package.json`):
+//!   `deno check`, plus `deno lint` when `format.fix` is off (with fix on,
+//!   `deno lint --fix` already runs in the format step and reports).
+//! - Python: `pyright`.
+//!
+//! Node TypeScript is not checked: `tsc` on one file ignores `tsconfig.json`
+//! and a whole-project `tsc` is too slow for an edit hook.
+
+use crate::config::Config;
+use crate::text::{clean, push_capped};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// File extensions `deno check` and `deno lint` understand.
+pub const DENO_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Type check one touched file. Returns the note for Claude, if any.
+pub fn process(path: &Path, cfg: &Config) -> Option<String> {
+    if !cfg.check.enabled || !path.is_file() || crate::format::skipped(path, &cfg.format) {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let limit = Duration::from_secs(cfg.check.timeout_secs);
+    let (tool, errors) = if DENO_EXTS.contains(&ext.as_str()) {
+        let root = deno_root(dir)?;
+        let deno = crate::format::which("deno", dir)?;
+        let mut errors = deno_check_errors(&run(&deno, &["check", "--quiet"], path, &root, limit)?);
+        if !cfg.format.fix {
+            errors.extend(deno_lint_issues(&run(
+                &deno,
+                &["lint", "--compact"],
+                path,
+                &root,
+                limit,
+            )?));
+        }
+        ("deno", errors)
+    } else if ext == "py" || ext == "pyi" {
+        let pyright = crate::format::which("pyright", dir)?;
+        let root = crate::paths::project_root(dir);
+        (
+            "pyright",
+            pyright_errors(&run(&pyright, &[], path, &root, limit)?),
+        )
+    } else {
+        return None;
+    };
+    if errors.is_empty() {
+        return None;
+    }
+    let mut out = vec![format!(
+        "hk: {tool} found {} problem(s) in {}:",
+        errors.len(),
+        path.display()
+    )];
+    push_capped(&mut out, errors, cfg.limits.max_errors);
+    Some(out.join("\n"))
+}
+
+/// The Deno project root: the nearest ancestor with `deno.json` or
+/// `deno.jsonc`, unless a `package.json` is found first (a Node project).
+pub fn deno_root(dir: &Path) -> Option<PathBuf> {
+    for d in dir.ancestors() {
+        if d.join("deno.json").is_file() || d.join("deno.jsonc").is_file() {
+            return Some(d.to_path_buf());
+        }
+        if d.join("package.json").is_file() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Run `prog args.. file` in `dir`, killed after `limit`. `None` when it could
+/// not start or timed out; otherwise its cleaned stdout and stderr.
+fn run(prog: &Path, args: &[&str], file: &Path, dir: &Path, limit: Duration) -> Option<String> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .arg(file)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let o = child.wait_with_output().ok()?;
+    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&o.stderr));
+    Some(clean(&s))
+}
+
+/// `deno check` prints `TS2322 [ERROR]: message`, the source line, a caret
+/// and `    at file:///path:line:col`. Each error becomes
+/// `path:line:col: TS2322 message`.
+pub fn deno_check_errors(out: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some((code, msg)) = t.split_once(" [ERROR]: ") {
+            if let Some(p) = pending.take() {
+                errors.push(p);
+            }
+            pending = Some(format!("{code} {msg}"));
+        } else if let (Some(at), Some(p)) = (t.strip_prefix("at "), pending.as_ref()) {
+            errors.push(format!("{}: {p}", strip_file_url(at)));
+            pending = None;
+        }
+    }
+    errors.extend(pending);
+    errors
+}
+
+/// `deno lint --compact`: `file:///path: line 2, col 5 - message (rule)`.
+pub fn deno_lint_issues(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("file://") && l.contains(" - "))
+        .map(strip_file_url)
+        .collect()
+}
+
+/// pyright: `  /path/a.py:3:5 - error: message (rule)`. Warnings are dropped.
+pub fn pyright_errors(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| l.contains(" - error: "))
+        .map(|l| l.replacen(" - error: ", ": ", 1))
+        .collect()
+}
+
+fn strip_file_url(s: &str) -> String {
+    s.strip_prefix("file://").unwrap_or(s).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_deno_check() {
+        let out = "TS2322 [ERROR]: Type 'string' is not assignable to type 'number'.\n\
+                   const x: number = \"a\";\n      ^\n    at file:///p/a.ts:1:7\n\n\
+                   error: Type checking failed.\n";
+        assert_eq!(
+            deno_check_errors(out),
+            vec!["/p/a.ts:1:7: TS2322 Type 'string' is not assignable to type 'number'."]
+        );
+    }
+
+    #[test]
+    fn parses_deno_lint_compact() {
+        let out = "file:///p/a.ts: line 2, col 5 - `y` is never reassigned (prefer-const)\n\
+                   Found 1 problem\nChecked 1 file\n";
+        assert_eq!(
+            deno_lint_issues(out),
+            vec!["/p/a.ts: line 2, col 5 - `y` is never reassigned (prefer-const)"]
+        );
+    }
+
+    #[test]
+    fn parses_pyright_errors_only() {
+        let out =
+            "/p/a.py\n  /p/a.py:3:5 - error: \"x\" is not defined (reportUndefinedVariable)\n  \
+                   /p/a.py:4:1 - warning: unused (reportUnusedExpression)\n1 error, 1 warning\n";
+        assert_eq!(
+            pyright_errors(out),
+            vec!["/p/a.py:3:5: \"x\" is not defined (reportUndefinedVariable)"]
+        );
+    }
+
+    #[test]
+    fn deno_root_stops_at_package_json() {
+        let tmp = std::env::temp_dir().join(format!("hk-deno-root-{}", std::process::id()));
+        let sub = tmp.join("web").join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(tmp.join("deno.json"), "{}").unwrap();
+        assert_eq!(deno_root(&sub), Some(tmp.clone()));
+        std::fs::write(tmp.join("web").join("package.json"), "{}").unwrap();
+        assert_eq!(deno_root(&sub), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
