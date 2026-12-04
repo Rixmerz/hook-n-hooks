@@ -422,6 +422,13 @@ the Skill tool, the SKILL.md path to read, or how to switch a server back on.
 It is what lets prune keep the listing short. Descriptions are mostly English
 and some are Spanish, so a query with words of both finds more.
 
+On every prompt of four words or more, the UserPromptSubmit hook runs the
+same search and, when a skill, plugin or server clearly matches (several
+distinct words, a strong score, close to the best match), names up to three
+of them in a few lines. Common Spanish and English words and generic task
+verbs ("fix", "arregla", "optimizar") don't count. Most prompts get nothing.
+Switch it off with `[suggest] enabled = false`.
+
 ## Run only the tests a change touches
 
 `hk affected [DIR]` prints the narrowest test commands for the files changed

@@ -347,6 +347,17 @@ fn hook_cmd(event: Option<&str>) -> i32 {
                 let _ = write!(stdout, "{text}");
             }
         }
+        Some("user-prompt-submit") => {
+            let cwd = input["cwd"].as_str().map(std::path::PathBuf::from);
+            let prompt = input["prompt"].as_str().unwrap_or("");
+            if let Some(dir) = cwd.filter(|d| hk::config::Config::load(d).suggest.enabled) {
+                if let Some(text) = hk::find::suggest(&dir, prompt) {
+                    let out = serde_json::json!({"hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit", "additionalContext": text}});
+                    let _ = writeln!(stdout, "{out}");
+                }
+            }
+        }
         Some("stop") => {
             if let Some(out) = hook::stop(&input) {
                 let _ = writeln!(stdout, "{out}");

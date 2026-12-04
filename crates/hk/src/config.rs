@@ -18,6 +18,9 @@ pub struct Config {
     pub check: Check,
     pub prune: Prune,
     pub session_start: Toggle,
+    /// UserPromptSubmit: name the skills, plugins and MCP servers that
+    /// clearly match the request (see [`crate::find::suggest`]).
+    pub suggest: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
@@ -201,6 +204,7 @@ impl Default for Config {
             check: Check::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
+            suggest: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),

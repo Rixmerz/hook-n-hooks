@@ -158,6 +158,18 @@ fn fold(c: char) -> char {
     }
 }
 
+/// Common Spanish and English words: they match half the descriptions and
+/// would make every prompt look like a request for some skill.
+const STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "use", "your", "you",
+    "are", "una", "uno", "unos", "las", "los", "del", "con", "por", "para", "que", "como", "esta",
+    "este", "pero", "mas", "hay", "hace", "hacer", "haz", "todo", "toda", "sus", "son", "algo",
+    "cosas", "otra", "otras", "otro", "otros", "debe", "puede", "podem", "quier", "sobre", "cuand",
+    "donde", // Generic task verbs: every coding request has one.
+    "arreg", "corri", "mejor", "optim", "agreg", "cambi", "crea", "crear", "usar", "bug", "fix",
+    "error", "falla", "make", "build", "add", "change", "improv",
+];
+
 /// Word stems: folded, longer than 2 characters, cut to 5 so "charts" and
 /// "chart", "evaluaciones" and "evaluar" meet. Crude, but language-free.
 fn words(s: &str) -> Vec<String> {
@@ -167,7 +179,8 @@ fn words(s: &str) -> Vec<String> {
         .collect::<String>()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() > 2)
-        .map(|w| w.chars().take(5).collect())
+        .map(|w| w.chars().take(5).collect::<String>())
+        .filter(|w| !STOP.contains(&w.as_str()))
         .collect()
 }
 
@@ -274,6 +287,55 @@ pub fn render(project: &Path, query: &str, top: usize) -> String {
     out
 }
 
+/// Stems of `query` found in `e`'s name or description.
+fn hits(e: &Entry, query: &str) -> usize {
+    let doc: BTreeSet<String> = words(&e.name)
+        .into_iter()
+        .chain(words(&e.description))
+        .collect();
+    let terms: BTreeSet<String> = words(query).into_iter().collect();
+    terms.iter().filter(|t| doc.contains(*t)).count()
+}
+
+/// Minimum score and matched stems for a suggestion: below them the match is
+/// usually one common word ("code", "file") and the hint would be noise.
+const SUGGEST_SCORE: f64 = 6.0;
+const SUGGEST_HITS: usize = 2;
+
+/// A short hint for a prompt, for the UserPromptSubmit hook: up to three
+/// skills, plugins or MCP servers that clearly match it, or None. Kept small
+/// on purpose: it is paid on every prompt that triggers it.
+pub fn suggest(project: &Path, prompt: &str) -> Option<String> {
+    let p = prompt.trim();
+    if p.starts_with('<') || p.starts_with('/') || p.split_whitespace().count() < 4 {
+        return None;
+    }
+    let entries = catalog(project);
+    let ranked = rank(&entries, p, 3);
+    let best = ranked.first().map_or(0.0, |r| r.0);
+    if std::env::var_os("HK_SUGGEST_DEBUG").is_some() {
+        for (s, e) in &ranked {
+            eprintln!("{s:.1} hits={} {}", hits(e, p), e.name);
+        }
+    }
+    let lines: Vec<String> = ranked
+        .into_iter()
+        .filter(|(s, e)| *s >= SUGGEST_SCORE && *s >= best * 0.6 && hits(e, p) >= SUGGEST_HITS)
+        .map(|(_, e)| {
+            let desc: String = e.description.chars().take(90).collect();
+            let how = how(e, project);
+            let how = how.split("; or read").next().unwrap_or(&how);
+            format!("- {} {}: {how} ({desc})", e.kind, e.name)
+        })
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "hk find: these may fit this request; use one only if it does (`hk find <words>` for more):\n{}",
+            lines.join("\n")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +359,7 @@ mod tests {
             description: d.into(),
             file: None,
         };
+        assert!(words("arregla el bug").is_empty());
         let entries = vec![
             e("slides-maker", "make a deck"),
             e("chart-maker", "draw charts and slides"),
