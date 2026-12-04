@@ -13,6 +13,7 @@ pub mod logcmd;
 pub mod mcp;
 pub mod paths;
 pub mod permissions;
+pub mod prune;
 pub mod redact;
 pub mod repomap;
 pub mod run;

@@ -409,3 +409,21 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
+
+## Prune unused MCP servers
+
+Every MCP server costs context in every session, called or not. `hk prune`
+counts the `mcp__<server>__*` calls in the project's newest session
+transcripts and lists the servers it never called. `hk prune --apply`
+disables them for that project only (in `~/.claude.json`), and
+`hk prune --restore` re-enables what hk disabled. Only servers configured in
+`~/.claude.json` are covered; plugin servers and claude.ai connectors are not.
+
+```toml
+[prune]
+enabled = true       # report unused servers at SessionStart
+auto_apply = false   # also disable them; they unload in the next session
+sessions = 10        # newest sessions audited
+min_sessions = 5     # fewer sessions than this: never disable
+keep = []            # servers never disabled
+```

@@ -27,6 +27,9 @@ Usage:
       List the available filters.
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
+  hk prune [--apply | --restore] [DIR]
+      Audit the MCP servers DIR's sessions call; --apply disables the unused
+      ones for that project only, --restore re-enables what hk disabled.
   hk version
 ";
 
@@ -35,6 +38,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("run") => run_cmd(&args[1..]),
         Some("hook") => hook_cmd(args.get(1).map(String::as_str)),
+        Some("prune") => prune_cmd(&args[1..]),
         Some("stats") => {
             let session = flag(&args[1..], "--session");
             let project = flag(&args[1..], "--project");
@@ -176,6 +180,53 @@ fn run_cmd(args: &[String]) -> i32 {
         stdout_only,
         argv: args[i.min(args.len())..].to_vec(),
     })
+}
+
+fn prune_cmd(args: &[String]) -> i32 {
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let opts = hk::config::Config::load(&dir).prune.opts();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let result = if has("--restore") {
+        hk::prune::restore(&dir).map(|back| {
+            if back.is_empty() {
+                "Nothing to restore.".to_string()
+            } else {
+                format!("Re-enabled from the next session on: {}", back.join(", "))
+            }
+        })
+    } else if has("--apply") {
+        hk::prune::apply(&dir, &opts).map(|(audit, done)| {
+            let tail = if done.is_empty() {
+                "Nothing to disable.".to_string()
+            } else {
+                format!(
+                    "Disabled for this project from the next session on: {}\nUndo: hk prune --restore",
+                    done.join(", ")
+                )
+            };
+            format!("{}{tail}", audit.render(&opts))
+        })
+    } else {
+        hk::prune::run_audit(&dir, &opts)
+            .map(|a| a.render(&opts))
+            .ok_or_else(|| format!("{} is not a known Claude Code project", dir.display()))
+    };
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("hk prune: {e}");
+            1
+        }
+    }
 }
 
 /// Exit right away (used where `return` cannot reach `main`'s value).

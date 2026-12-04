@@ -16,6 +16,7 @@ pub struct Config {
     pub limits: Limits,
     pub format: Format,
     pub check: Check,
+    pub prune: Prune,
     pub session_start: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
@@ -69,6 +70,43 @@ impl Default for Check {
         Check {
             enabled: false,
             timeout_secs: 20,
+        }
+    }
+}
+
+/// SessionStart audit of MCP servers this project never calls (see
+/// [`crate::prune`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Prune {
+    /// Off by default: report unused servers at SessionStart.
+    pub enabled: bool,
+    /// Also disable them for this project, not only report them.
+    pub auto_apply: bool,
+    pub sessions: usize,
+    pub min_sessions: usize,
+    /// Servers never disabled.
+    pub keep: Vec<String>,
+}
+
+impl Default for Prune {
+    fn default() -> Self {
+        Prune {
+            enabled: false,
+            auto_apply: false,
+            sessions: 10,
+            min_sessions: 5,
+            keep: Vec::new(),
+        }
+    }
+}
+
+impl Prune {
+    pub fn opts(&self) -> crate::prune::Opts {
+        crate::prune::Opts {
+            sessions: self.sessions,
+            min_sessions: self.min_sessions,
+            keep: self.keep.clone(),
         }
     }
 }
@@ -156,6 +194,7 @@ impl Default for Config {
             limits: Limits::default(),
             format: Format::default(),
             check: Check::default(),
+            prune: Prune::default(),
             session_start: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),

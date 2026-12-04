@@ -603,11 +603,47 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push_str(&n);
         notes.push('\n');
     }
+    if let Some(n) = prune_note(&cwd, &cfg, input) {
+        notes.push_str(&n);
+        notes.push('\n');
+    }
     if !cfg.session_start.enabled {
         return (!notes.is_empty()).then_some(notes);
     }
     let short = input.get("source").and_then(Value::as_str) == Some("compact");
     Some(crate::repomap::render_with(&cwd, short) + &notes)
+}
+
+/// One line about MCP servers this project never calls, or `None`. Runs
+/// only on a fresh start: after a compaction or a resume the session already
+/// loaded its servers.
+fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
+    if !cfg.prune.enabled || input.get("source").and_then(Value::as_str) != Some("startup") {
+        return None;
+    }
+    let opts = cfg.prune.opts();
+    if cfg.prune.auto_apply {
+        return match crate::prune::apply(cwd, &opts) {
+            Ok((_, done)) if !done.is_empty() => Some(format!(
+                "hk prune: disabled MCP servers unused in the last {} sessions here: {}. They load again from the next session on; undo with `hk prune --restore`.",
+                opts.sessions,
+                done.join(", ")
+            )),
+            Ok(_) => None,
+            Err(e) => {
+                crate::doctor::record_error("prune", &e);
+                None
+            }
+        };
+    }
+    let unused = crate::prune::run_audit(cwd, &opts)?.unused(&opts);
+    (!unused.is_empty()).then(|| {
+        format!(
+            "hk prune: MCP servers unused in the last {} sessions here: {}. Tell the user; `hk prune --apply` disables them for this project from the next session on.",
+            opts.sessions,
+            unused.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]
