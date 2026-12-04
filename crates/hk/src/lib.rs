@@ -2,6 +2,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together.
 
+pub mod check;
 pub mod config;
 pub mod doctor;
 pub mod filters;
@@ -12,6 +13,8 @@ pub mod logcmd;
 pub mod mcp;
 pub mod paths;
 pub mod permissions;
+pub mod prune;
+pub mod prune_sources;
 pub mod redact;
 pub mod repomap;
 pub mod run;
@@ -20,3 +23,4 @@ pub mod shell;
 pub mod stack;
 pub mod stats;
 pub mod text;
+pub mod usage;

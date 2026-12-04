@@ -15,6 +15,8 @@ pub struct Config {
     pub filters: BTreeMap<String, bool>,
     pub limits: Limits,
     pub format: Format,
+    pub check: Check,
+    pub prune: Prune,
     pub session_start: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
@@ -48,6 +50,68 @@ impl Default for Format {
             only_clean: true,
             when: "edit".into(),
             exclude: Vec::new(),
+        }
+    }
+}
+
+/// PostToolUse type check of touched files (see [`crate::check`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Check {
+    /// Off by default: a type checker can take seconds per edit.
+    pub enabled: bool,
+    /// A checker still running after this many seconds is killed and its
+    /// result dropped. Keep it under the 30 s timeout of the edit hook.
+    pub timeout_secs: u64,
+}
+
+impl Default for Check {
+    fn default() -> Self {
+        Check {
+            enabled: false,
+            timeout_secs: 20,
+        }
+    }
+}
+
+/// SessionStart audit of MCP servers this project never calls (see
+/// [`crate::prune`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Prune {
+    /// Off by default: report unused servers at SessionStart.
+    pub enabled: bool,
+    /// Also disable them for this project, not only report them.
+    pub auto_apply: bool,
+    pub sessions: usize,
+    pub min_sessions: usize,
+    /// Servers and plugins never disabled.
+    pub keep: Vec<String>,
+    /// Plugin id or name -> marker file in the project root. The plugin is
+    /// on only where that file exists, e.g. `po-agent = "product-context.md"`.
+    pub require: BTreeMap<String, String>,
+}
+
+impl Default for Prune {
+    fn default() -> Self {
+        Prune {
+            enabled: false,
+            auto_apply: false,
+            sessions: 10,
+            min_sessions: 5,
+            keep: Vec::new(),
+            require: BTreeMap::new(),
+        }
+    }
+}
+
+impl Prune {
+    pub fn opts(&self) -> crate::prune::Opts {
+        crate::prune::Opts {
+            sessions: self.sessions,
+            min_sessions: self.min_sessions,
+            keep: self.keep.clone(),
+            require: self.require.clone(),
         }
     }
 }
@@ -134,6 +198,8 @@ impl Default for Config {
             filters: BTreeMap::new(),
             limits: Limits::default(),
             format: Format::default(),
+            check: Check::default(),
+            prune: Prune::default(),
             session_start: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
@@ -246,6 +312,8 @@ mod tests {
         assert_eq!(c.limits.max_errors, 5);
         assert_eq!(c.limits.head, 30);
         assert!(c.format.enabled);
+        assert!(!c.check.enabled);
+        assert_eq!(c.check.timeout_secs, 20);
     }
 
     #[test]

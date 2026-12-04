@@ -360,7 +360,7 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
 }
 
 fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Value> {
-    if !cfg.format.enabled {
+    if !cfg.format.enabled && !cfg.check.enabled {
         return None;
     }
     let ti = input.get("tool_input")?;
@@ -370,8 +370,36 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     } else {
         cwd.join(file)
     };
+    let notes = [
+        format_after_edit(input, ti, tool, &path, cfg),
+        crate::check::process(&path, cfg),
+    ];
+    let ctx: Vec<String> = notes.into_iter().flatten().collect();
+    if ctx.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": ctx.join("\n"),
+        }
+    }))
+}
+
+/// The format step of an edit; with `format.when = "stop"` it only records
+/// the file for [`stop`].
+fn format_after_edit(
+    input: &Value,
+    ti: &Value,
+    tool: &str,
+    path: &Path,
+    cfg: &Config,
+) -> Option<String> {
+    if !cfg.format.enabled {
+        return None;
+    }
     if cfg.format.when == "stop" {
-        touched::add(&session_of(input), &path);
+        touched::add(&session_of(input), path);
         return None;
     }
     let edited = match tool {
@@ -385,13 +413,7 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
         ),
         _ => crate::format::Edited::Snippets(vec![ti.get("new_string")?.as_str()?.to_string()]),
     };
-    let ctx = crate::format::process(&path, cfg, &edited)?;
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": ctx,
-        }
-    }))
+    crate::format::process(path, cfg, &edited)
 }
 
 fn session_of(input: &Value) -> String {
@@ -581,11 +603,49 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push_str(&n);
         notes.push('\n');
     }
+    if let Some(n) = prune_note(&cwd, &cfg, input) {
+        notes.push_str(&n);
+        notes.push('\n');
+    }
     if !cfg.session_start.enabled {
         return (!notes.is_empty()).then_some(notes);
     }
     let short = input.get("source").and_then(Value::as_str) == Some("compact");
     Some(crate::repomap::render_with(&cwd, short) + &notes)
+}
+
+/// One line about what this project loads but never calls, or `None`.
+/// Runs only on a fresh start: after a compaction or a resume the session
+/// has already loaded everything.
+fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
+    if !cfg.prune.enabled || input.get("source").and_then(Value::as_str) != Some("startup") {
+        return None;
+    }
+    let opts = cfg.prune.opts();
+    let report = match crate::prune::run(cwd, &opts, cfg.prune.auto_apply) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::doctor::record_error("prune", &e);
+            return None;
+        }
+    };
+    if cfg.prune.auto_apply {
+        let changes = report.changes();
+        return (!changes.is_empty()).then(|| {
+            format!(
+                "hk prune (calls in the last {} sessions here) {changes}. Takes effect in the next session; undo with `hk prune --restore`. Tell the user in one line.",
+                report.sessions
+            )
+        });
+    }
+    let off = report.would_switch_off();
+    (!off.is_empty()).then(|| {
+        format!(
+            "hk prune: never called in the last {} sessions here: {}. Tell the user; `hk prune --apply` switches them off for this project from the next session on.",
+            report.sessions,
+            off.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]

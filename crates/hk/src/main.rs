@@ -27,6 +27,11 @@ Usage:
       List the available filters.
   hk map [DIR]
       Print the SessionStart repo map for DIR (default: current directory).
+  hk prune [--apply | --restore] [DIR]
+      Audit what DIR's sessions load and call: MCP servers, claude.ai
+      connectors, .mcp.json servers, plugins and user skills. --apply switches
+      off what is never called, for that project only; --restore switches
+      back on what hk switched off.
   hk version
 ";
 
@@ -35,6 +40,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("run") => run_cmd(&args[1..]),
         Some("hook") => hook_cmd(args.get(1).map(String::as_str)),
+        Some("prune") => prune_cmd(&args[1..]),
         Some("stats") => {
             let session = flag(&args[1..], "--session");
             let project = flag(&args[1..], "--project");
@@ -176,6 +182,54 @@ fn run_cmd(args: &[String]) -> i32 {
         stdout_only,
         argv: args[i.min(args.len())..].to_vec(),
     })
+}
+
+fn prune_cmd(args: &[String]) -> i32 {
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let opts = hk::config::Config::load(&dir).prune.opts();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let result = if has("--restore") {
+        hk::prune::restore(&dir).map(|back| {
+            if back.is_empty() {
+                "Nothing to restore.".to_string()
+            } else {
+                format!(
+                    "Switched back on from the next session: {}",
+                    back.join(", ")
+                )
+            }
+        })
+    } else {
+        let write = has("--apply");
+        hk::prune::run(&dir, &opts, write).map(|r| {
+            let mut text = r.render();
+            let changes = r.changes();
+            if write && changes.is_empty() {
+                text.push_str("Nothing to change.");
+            } else if write {
+                text.push_str(&format!(
+                    "{changes}\nTakes effect in the next session. Undo: hk prune --restore"
+                ));
+            }
+            text
+        })
+    };
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("hk prune: {e}");
+            1
+        }
+    }
 }
 
 /// Exit right away (used where `return` cannot reach `main`'s value).

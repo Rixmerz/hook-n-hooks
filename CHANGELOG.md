@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk prune`: audit what a project loads but never calls (MCP servers, claude.ai connectors, `.mcp.json` servers, plugins and user skills) and, with `--apply`, switch it off for that project only through the settings Claude Code's own toggles use. `--restore` undoes it; items the user switches back on are left alone from then on. Opt-in `[prune]` section (`enabled`, `auto_apply`, `sessions`, `min_sessions`, `keep`, `require`) reports or applies it at SessionStart; changes take effect in the next session. Usage counts only real calls, subagent transcripts included.
+
+- Deno projects are formatted with `deno fmt` (and fixed with `deno lint --fix` when `format.fix` is on) instead of being skipped or run through prettier. A project is Deno when a `deno.json` or `deno.jsonc` is nearer to the file than any `package.json`.
+- Opt-in type check of the touched file after each edit, `[check] enabled = true`: `deno check` and `deno lint` in Deno projects, `pyright` for Python. Only errors are reported, capped by `limits.max_errors`; a missing checker or one past `check.timeout_secs` (default 20) is skipped. `hk doctor` now lists `deno` and `pyright` when found.
+
 ### Fixed
 
 - `hk stats` showed 0 for a run whose wrapped output was longer than the raw one, hiding a token loss. The loss is now subtracted: the totals and the per-filter, project and session columns are net and can be negative, the summary says how many tokens were lost when any were, and `hk stats --json` adds `tokens_lost`.

@@ -233,7 +233,9 @@ first line of the shortened text. Turn it off, or skip some tools, in
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
 formatter the project already has: `rustfmt`, `gofmt`, `ruff format`, `biome
 format`, or `prettierd`/`prettier` (run from the project root, so
-`.prettierignore` applies).
+`.prettierignore` applies). In a Deno project (a `deno.json` or `deno.jsonc`
+nearer than any `package.json`) it is `deno fmt` instead, and the fixer is
+`deno lint --fix`.
 
 - **Only formatters by default.** Fixers (`eslint --fix`, `ruff check --fix`,
   `biome check --write`) can change behaviour; turn them on with
@@ -247,6 +249,20 @@ format`, or `prettierd`/`prettier` (run from the project root, so
 - **Once at the end.** `format.when = "stop"` formats every touched file when
   Claude stops, instead of after each edit, so a file never changes between two
   edits.
+
+## Type checking
+
+Formatting fixes layout, not types. With `check.enabled = true`, the touched
+file is also checked right after the edit, and only its errors reach Claude:
+
+- **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
+  format step already ran `deno lint --fix` and reported what it could not fix).
+- **Python:** `pyright`, errors only.
+
+It is off by default, because a checker can take seconds per edit. A checker
+that is not installed, or that runs past `check.timeout_secs` (20 by default),
+is skipped without a word. TypeScript outside Deno is not checked: `tsc` on one
+file ignores `tsconfig.json`, and a whole-project `tsc` is too slow for an edit.
 
 ## Configuration
 
@@ -284,6 +300,10 @@ fix = false              # also run fixers
 only_clean = true        # never reformat lines outside the edit
 when = "edit"            # or "stop"
 exclude = ["docs/"]
+
+[check]
+enabled = false          # type check touched files (deno check/lint, pyright)
+timeout_secs = 20        # give up on a checker that runs longer
 
 [mcp]
 enabled = true
@@ -389,3 +409,38 @@ hk capture <log> <tool> <case>              # log -> anonymised test fixture
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
+
+## Prune what a project never calls
+
+Every MCP server, claude.ai connector, plugin and user skill costs context in
+every session, called or not. `hk prune` counts the real calls of the
+project's newest sessions (assistant `tool_use` blocks, skills, subagents and
+slash commands, subagent transcripts included; tools that were merely
+available do not count) and lists what was never called. `hk prune --apply`
+switches those off for that project only, with the same settings Claude
+Code's own toggles use:
+
+| Kind | Switched off in |
+|---|---|
+| MCP server, claude.ai connector | `disabledMcpServers`, project entry of `~/.claude.json` |
+| `.mcp.json` server | `disabledMcpjsonServers`, `.claude/settings.local.json` |
+| Plugin with skills, agents, commands or MCP | `enabledPlugins`, `.claude/settings.local.json` |
+| User skill (`~/.claude/skills`) | `skillOverrides`, `.claude/settings.local.json` |
+
+Global settings are never edited and nothing is uninstalled. Hook-only and
+LSP plugins cost no context and are left alone. `hk prune --restore` switches
+back on what hk switched off. If you switch something back on yourself
+(`/mcp enable`, `/plugin`, `/skills`), hk notices and leaves it on in that
+project from then on. Changes take effect in the next session.
+
+```toml
+[prune]
+enabled = true       # report at SessionStart (fresh starts only)
+auto_apply = false   # also switch them off
+sessions = 10        # newest sessions audited
+min_sessions = 5     # fewer sessions than this: nothing goes off for lack of use
+keep = []            # names never switched off (server, plugin or skill)
+
+[prune.require]      # name -> file: on only where the file exists
+po-agent = "product-context.md"
+```
