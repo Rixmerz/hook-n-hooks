@@ -173,6 +173,7 @@ struct Docs {
     claude: Value,
     local_path: PathBuf,
     local: Value,
+    local_state: src::LocalFile,
     claude_dirty: bool,
     local_dirty: bool,
 }
@@ -184,11 +185,11 @@ impl Docs {
             .ok_or_else(|| format!("cannot read {}", claude_path.display()))?;
         // A project Claude Code has not listed yet (print mode does not list
         // one) gets its entry created on first write.
-        let key = src::project_key(&claude, project)
-            .unwrap_or_else(|| project.to_string_lossy().into_owned());
+        let key = src::project_key(project);
         let project = PathBuf::from(&key);
         let local_path = project.join(".claude").join("settings.local.json");
         let local = read_json(&local_path).unwrap_or_else(|| Value::Object(Map::new()));
+        let local_state = src::local_file_state(&project);
         Ok(Docs {
             key,
             project,
@@ -196,6 +197,7 @@ impl Docs {
             claude,
             local_path,
             local,
+            local_state,
             claude_dirty: false,
             local_dirty: false,
         })
@@ -237,6 +239,9 @@ impl Docs {
             write_json(&self.claude_path, &self.claude)?;
         }
         if self.local_dirty {
+            if self.local_state == src::LocalFile::Exposed {
+                src::exclude_local_file(&self.project)?;
+            }
             if let Some(dir) = self.local_path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
@@ -377,6 +382,9 @@ struct Ctx<'a> {
     ledger: &'a Ledger,
     project: &'a Path,
     sessions: usize,
+    /// False when the local settings file is committed: only `~/.claude.json`
+    /// items can change then.
+    local_ok: bool,
 }
 
 /// Decide what hk wants for `item`.
@@ -386,6 +394,9 @@ fn decide(item: &Item, ctx: &Ctx) -> (Want, &'static str) {
     }
     if in_set(&ctx.ledger.kept, item.kind, &item.name) {
         return (Want::Leave, "switched back on by you");
+    }
+    if item.kind != Kind::Mcp && !ctx.local_ok {
+        return (Want::Leave, "settings.local.json is committed here");
     }
     let rule = ctx
         .opts
@@ -499,6 +510,7 @@ pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
         ledger: &ledger,
         project: &docs.project,
         sessions: calls.sessions,
+        local_ok: docs.local_state != src::LocalFile::Tracked,
     };
     for i in items.iter_mut() {
         (i.want, i.reason) = decide(i, &ctx);
@@ -559,6 +571,7 @@ mod tests {
             ledger,
             project: Path::new("/nonexistent-hk-project"),
             sessions,
+            local_ok: true,
         }
     }
 

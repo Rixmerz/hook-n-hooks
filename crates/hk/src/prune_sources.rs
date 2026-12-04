@@ -58,15 +58,75 @@ pub fn transcripts_dir(project_key: &str) -> PathBuf {
         .join(encode_project(project_key))
 }
 
-/// The key of `project` in `~/.claude.json`'s `projects`: the exact path if
-/// present, else its closest listed ancestor.
-pub fn project_key(cfg: &Value, project: &Path) -> Option<String> {
-    let projects = cfg.get("projects")?.as_object()?;
-    project
-        .ancestors()
-        .filter_map(|p| p.to_str())
-        .find(|p| projects.contains_key(*p))
-        .map(String::from)
+/// The key of `project` in `~/.claude.json`'s `projects`: its exact path.
+/// Claude Code keys projects, and names transcript folders, by the exact
+/// launch folder; a subfolder is a project of its own, never its parent.
+pub fn project_key(project: &Path) -> String {
+    project.to_string_lossy().into_owned()
+}
+
+/// What git says about the project's local settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFile {
+    /// Not in a repository, or ignored: safe to write.
+    Private,
+    /// In a repository and not ignored yet: write it after excluding it.
+    Exposed,
+    /// Committed: Claude Code ignores some of its keys, and an edit would
+    /// show up as a change to commit. hk leaves it alone.
+    Tracked,
+}
+
+fn git(project: &Path, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+}
+
+pub const LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+
+pub fn local_file_state(project: &Path) -> LocalFile {
+    let in_repo =
+        git(project, &["rev-parse", "--is-inside-work-tree"]).is_some_and(|o| o.status.success());
+    if !in_repo {
+        return LocalFile::Private;
+    }
+    if git(project, &["ls-files", "--error-unmatch", LOCAL_SETTINGS])
+        .is_some_and(|o| o.status.success())
+    {
+        return LocalFile::Tracked;
+    }
+    let ignored =
+        git(project, &["check-ignore", "-q", LOCAL_SETTINGS]).is_some_and(|o| o.status.success());
+    if ignored {
+        LocalFile::Private
+    } else {
+        LocalFile::Exposed
+    }
+}
+
+/// Add the local settings file to the repository's `.git/info/exclude`,
+/// which is never committed, so `git add -A` cannot pick it up.
+pub fn exclude_local_file(project: &Path) -> Result<(), String> {
+    let out = git(project, &["rev-parse", "--git-path", "info/exclude"])
+        .filter(|o| o.status.success())
+        .ok_or("cannot find the repository's info/exclude")?;
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let path = project.join(rel);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("/{LOCAL_SETTINGS}\n"));
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Keys of an object, or strings of an array.
@@ -243,9 +303,23 @@ mod tests {
         });
         let all: Vec<String> = mcp_servers(&cfg, "/w/p").into_iter().collect();
         assert_eq!(all, vec!["l", "u", "vendor.x Mail"]);
-        assert_eq!(
-            project_key(&cfg, Path::new("/w/p/sub")).as_deref(),
-            Some("/w/p")
-        );
+        assert_eq!(project_key(Path::new("/w/p/sub")), "/w/p/sub");
+    }
+
+    #[test]
+    fn local_settings_get_excluded_in_a_repo_that_does_not_ignore_them() {
+        let dir = std::env::temp_dir().join(format!("hk-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git(&dir, args).is_some_and(|o| o.status.success());
+        if !run(&["init", "-q"]) {
+            return; // no git on this machine: nothing to check
+        }
+        // Ignore the user's global excludes, which may already list the file.
+        assert!(run(&["config", "core.excludesFile", "/dev/null"]));
+        assert_eq!(local_file_state(&dir), LocalFile::Exposed);
+        exclude_local_file(&dir).unwrap();
+        assert_eq!(local_file_state(&dir), LocalFile::Private);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
