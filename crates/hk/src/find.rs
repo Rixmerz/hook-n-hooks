@@ -270,9 +270,25 @@ fn how(e: &Entry, project: &Path) -> String {
     }
 }
 
+/// The best `top` entries for `query`: by meaning when the local embedding
+/// model answers, else by word overlap.
+fn best<'a>(entries: &'a [Entry], query: &str, top: usize) -> Vec<(f64, &'a Entry)> {
+    let model = crate::semantic::model();
+    if let Some(r) =
+        crate::semantic::index(&model, entries).and_then(|idx| crate::semantic::rank(&idx, query))
+    {
+        return r
+            .into_iter()
+            .take(top)
+            .map(|(i, c, _)| (f64::from(c), &entries[i]))
+            .collect();
+    }
+    rank(entries, query, top)
+}
+
 pub fn render(project: &Path, query: &str, top: usize) -> String {
     let entries = catalog(project);
-    let ranked = rank(&entries, query, top);
+    let ranked = best(&entries, query, top);
     if ranked.is_empty() {
         return format!("No skill, plugin or MCP server matches \"{query}\".");
     }
@@ -287,21 +303,6 @@ pub fn render(project: &Path, query: &str, top: usize) -> String {
     out
 }
 
-/// Stems of `query` found in `e`'s name or description.
-fn hits(e: &Entry, query: &str) -> usize {
-    let doc: BTreeSet<String> = words(&e.name)
-        .into_iter()
-        .chain(words(&e.description))
-        .collect();
-    let terms: BTreeSet<String> = words(query).into_iter().collect();
-    terms.iter().filter(|t| doc.contains(*t)).count()
-}
-
-/// Minimum score and matched stems for a suggestion: below them the match is
-/// usually one common word ("code", "file") and the hint would be noise.
-const SUGGEST_SCORE: f64 = 6.0;
-const SUGGEST_HITS: usize = 2;
-
 /// A short hint for a prompt, for the UserPromptSubmit hook: up to three
 /// skills, plugins or MCP servers that clearly match it, or None. Kept small
 /// on purpose: it is paid on every prompt that triggers it.
@@ -311,17 +312,25 @@ pub fn suggest(project: &Path, prompt: &str) -> Option<String> {
         return None;
     }
     let entries = catalog(project);
-    let ranked = rank(&entries, p, 3);
-    let best = ranked.first().map_or(0.0, |r| r.0);
+    let idx = crate::semantic::index(&crate::semantic::model(), &entries)?;
+    let ranked = crate::semantic::rank(&idx, p)?;
+    let mut by_z = ranked.clone();
+    by_z.sort_by(|a, b| b.2.total_cmp(&a.2));
     if std::env::var_os("HK_SUGGEST_DEBUG").is_some() {
-        for (s, e) in &ranked {
-            eprintln!("{s:.1} hits={} {}", hits(e, p), e.name);
+        for (i, c, z) in by_z.iter().take(3) {
+            eprintln!(
+                "z={z:.2} cos={c:.3} thr={:.2} {}",
+                idx.threshold(),
+                idx.name(*i)
+            );
         }
     }
-    let lines: Vec<String> = ranked
+    let lines: Vec<String> = by_z
         .into_iter()
-        .filter(|(s, e)| *s >= SUGGEST_SCORE && *s >= best * 0.6 && hits(e, p) >= SUGGEST_HITS)
-        .map(|(_, e)| {
+        .take(2)
+        .filter(|(_, _, z)| *z > idx.threshold())
+        .map(|(i, _, _)| {
+            let e = &entries[i];
             let desc: String = e.description.chars().take(90).collect();
             let how = how(e, project);
             let how = how.split("; or read").next().unwrap_or(&how);
