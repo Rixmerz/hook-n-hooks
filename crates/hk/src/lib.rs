@@ -14,6 +14,7 @@ pub mod history;
 pub mod hook;
 pub mod logcmd;
 pub mod mcp;
+pub mod memory;
 pub mod paths;
 pub mod permissions;
 pub mod prune;

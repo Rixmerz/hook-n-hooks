@@ -91,7 +91,7 @@ impl Filter for Git {
 
 /// Skip git's global options (`-C dir`, `-c k=v`, `--no-pager`...) and return
 /// the subcommand and its arguments.
-fn subcommand(args: &[String]) -> Option<(&str, &[String])> {
+pub(super) fn subcommand(args: &[String]) -> Option<(&str, &[String])> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();

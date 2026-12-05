@@ -35,6 +35,10 @@ Usage:
   hk find <what you want to do>
       Search every skill, plugin and MCP server on this machine, including
       those hk prune took out of this project, and say how to use them here.
+  hk memory
+      Audit the auto-memory folders: index lines to missing files, notes
+      the index does not list, notes untouched for 90+ days, and feedback
+      notes that state a standing rule. A report; it edits nothing.
   hk context [DIR] [--sessions N]
       Where DIR's context went in its newest sessions: skill listing, MCP
       instructions, rule files, each hook, each tool's output.
@@ -61,6 +65,14 @@ fn main() {
             }
             let dir = std::env::current_dir().unwrap_or_default();
             print!("{}", hk::find::render(&dir, &query, 5));
+            0
+        }
+        Some("memory") => {
+            let audits: Vec<hk::memory::Audit> = hk::memory::dirs()
+                .iter()
+                .map(|d| hk::memory::audit(d, std::time::SystemTime::now()))
+                .collect();
+            print!("{}", hk::memory::render(&audits));
             0
         }
         Some("context") => {

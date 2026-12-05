@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `git_list` filter for long `git status`, `git ls-files` and `git grep` output: status grouped by state and directory, files per top-level directory, grep matches per file. On real outputs from this machine: status 14,204 -> 1,211 characters, grep 27,575 -> 3,885, ls-files 6,638 -> 1,200.
+- `hk memory`: audit the auto-memory folders for index lines to missing files, unlisted notes, notes older than 90 days, and feedback notes that state a standing rule.
+
+### Changed
+
+- The `listing` filter now covers a plain `ls` as well as `ls -R`; a long flat listing keeps its first and last entries (4,654 -> 648 characters on a real 120-line `ls`).
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

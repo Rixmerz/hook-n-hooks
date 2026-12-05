@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn leaves_other_commands_alone() {
-        assert_eq!(pre("ls -la"), None);
+        assert_eq!(pre("echo hi"), None);
         assert_eq!(pre("npm install left-pad"), None); // deny rule must keep working
         assert_eq!(pre("npx vitest"), None); // watch mode
         assert_eq!(
@@ -749,8 +749,8 @@ mod tests {
             Some("'/opt/hk/hk' run --filter cargo_test --session abc-123 --piped --stdout-only -- cargo test | tail -5")
         );
         assert_eq!(
-            pre("cargo build && cargo test; ls").as_deref(),
-            Some("'/opt/hk/hk' run --filter build --session abc-123 -- cargo build && '/opt/hk/hk' run --filter cargo_test --session abc-123 -- cargo test; ls")
+            pre("cargo build && cargo test; echo done").as_deref(),
+            Some("'/opt/hk/hk' run --filter build --session abc-123 -- cargo build && '/opt/hk/hk' run --filter cargo_test --session abc-123 -- cargo test; echo done")
         );
         assert_eq!(pre("cargo test # hk:raw"), None);
         assert_eq!(pre("HK_RAW=1 cargo test"), None);

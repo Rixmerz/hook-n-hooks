@@ -41,7 +41,8 @@ The Bash filters:
 | `angular` | `ng build`, `ng test --watch=false` | `✓ ng build ok: N warning(s); Initial total …` or `✓ Executed N of N SUCCESS` | `file:line:col: TS…/NG…` errors, budget warnings first, failing Karma specs |
 | `json` | `curl … https://…`, `gh api`, `kubectl get -o json`, `aws`/`gcloud`/`az` with JSON output | unchanged if short | the same JSON shape: every key, 3 items per array with the total, long strings cut |
 | `table` | `psql -c`, `mysql -e`, `sqlite3 db query`, `kubectl get`, `docker ps`/`images` | unchanged if short | header, first rows, row count |
-| `listing` | `find`, `ls -R`, `tree`, `du` | unchanged if short | counts per directory, first entries, heavy-dir hint; `du`: largest first |
+| `git_list` | `git status`, `git ls-files`, `git grep` | unchanged if short | status grouped by state and directory; files counted per top-level directory; grep matches counted per file, then the first matches |
+| `listing` | `find`, `ls`, `tree`, `du` | unchanged if short | counts per directory, first entries, heavy-dir hint; flat `ls`: first and last entries; `du`: largest first |
 | `script` | `npm/pnpm/yarn/bun run <s>`, `npm test`, `make`, `just`, `task` when the script could not be resolved | picked from the output signature | same |
 | `generic` | fallback, or commands listed in `rewrite.generic_commands` or `[limits.commands]` | output unchanged if short | head 30 + tail 30 lines |
 
@@ -447,6 +448,15 @@ package, `vitest related` or `jest --findRelatedTests`, `pytest --testmon`
 when installed (otherwise the changed test files and the tests that import a
 changed module), and `deno test` the same way. `--run` runs them and exits
 with the first failure's code.
+
+## Audit the auto-memory
+
+`hk memory` reads every `~/.claude/projects/*/memory` folder and reports index
+lines that point to missing files, notes the index does not list (so they are
+never recalled), notes not modified in over 90 days, and feedback notes that
+state a standing rule ("always", "never", "siempre", "nunca"). A rule works
+better in CLAUDE.md, which loads in every folder, than in a note that has to be
+opened. The command only reports; it changes nothing.
 
 ## See where the context goes
 

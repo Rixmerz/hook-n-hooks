@@ -20,6 +20,7 @@ pub mod docker;
 pub mod dotnet;
 pub mod generic;
 pub mod git;
+pub mod git_list;
 pub mod go_test;
 pub mod install;
 pub mod js_test;
@@ -152,6 +153,7 @@ pub fn registry() -> &'static [&'static dyn Filter] {
         &lint::Lint,
         &install::Install,
         &git::Git,
+        &git_list::GitList,
         &docker::Docker,
         &logs::Logs,
         &listing::Listing,
@@ -231,7 +233,9 @@ mod tests {
         assert_eq!(name("deno test"), Some("deno_bun_test"));
         assert_eq!(name("npx tsc --noEmit"), Some("build"));
         assert_eq!(name("pnpm install"), Some("install"));
-        assert_eq!(name("ls -la"), None);
+        assert_eq!(name("ls -la"), Some("listing"));
+        assert_eq!(name("git status"), Some("git_list"));
+        assert_eq!(name("echo hi"), None);
         let no_pytest = |n: &str| n != "pytest";
         assert!(find(&cmd("pytest"), &no_pytest).is_none());
     }
