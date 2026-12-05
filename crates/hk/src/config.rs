@@ -21,6 +21,9 @@ pub struct Config {
     /// UserPromptSubmit: name the skills, plugins and MCP servers that
     /// clearly match the request (see [`crate::find::suggest`]).
     pub suggest: Toggle,
+    /// SessionStart: warn when Claude Code's temp dir is nearly full or
+    /// cannot be written (see [`crate::tmpguard`]).
+    pub tmp_guard: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
@@ -205,6 +208,7 @@ impl Default for Config {
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },
+            tmp_guard: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),
