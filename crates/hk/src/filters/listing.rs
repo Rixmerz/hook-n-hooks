@@ -1,9 +1,10 @@
-//! Large listings: `find`, `ls -R`, `tree`, `du`.
+//! Large listings: `find`, `ls`, `tree`, `du`.
 //!
 //! Short listings pass through. Long ones become counts per top-level
 //! directory, the first entries, and a hint about heavy directories
 //! (`node_modules`, `target`, `.git`...) that are usually worth excluding.
-//! `du` keeps the largest entries instead. Scripted forms (`find -exec`,
+//! `du` keeps the largest entries instead. A flat `ls` of one directory has
+//! no subdirectories to count: it keeps the first and last entries. Scripted forms (`find -exec`,
 //! `-print0`, `-printf`, `tree -J`, `du -0`) are never wrapped.
 
 use super::{Cmd, Filter};
@@ -41,10 +42,7 @@ impl Filter for Listing {
                 "-exec", "-execdir", "-ok", "-okdir", "-delete", "-print0", "-printf", "-fprint",
                 "-fprint0", "-fprintf", "-fls", "-ls",
             ]),
-            "ls" => cmd.args.iter().any(|a| {
-                a == "--recursive"
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))
-            }),
+            "ls" => !has(&["--zero"]),
             "tree" => !has(&["-J", "-X", "--json", "--xml"]),
             "du" => !has(&["-0", "--null"]),
             _ => false,
@@ -67,6 +65,9 @@ impl Filter for Listing {
         }
         if lines.iter().any(|l| l.ends_with(':') && !l.contains(' ')) && output.contains("\n\n") {
             return Some(ls_r(&lines, limits));
+        }
+        if lines.iter().all(|l| !l.contains('/')) {
+            return Some(flat(&lines, limits));
         }
         Some(paths(&lines, limits))
     }
@@ -137,7 +138,20 @@ fn render_counts(out: &mut Vec<String>, counts: &BTreeMap<String, usize>, cap: u
     }
 }
 
-fn paths(lines: &[&str], limits: &Limits) -> String {
+/// One directory's entries (`ls`, `ls -l`): first and last, with the count.
+fn flat(lines: &[&str], limits: &Limits) -> String {
+    let (head, tail) = (limits.head, limits.tail.min(10));
+    let mut out = vec![format!(
+        "[hk] {} entries; the first {head} and last {tail}:",
+        lines.len()
+    )];
+    out.extend(lines[..head].iter().map(|s| s.to_string()));
+    out.push(format!("[hk] ... {} more ...", lines.len() - head - tail));
+    out.extend(lines[lines.len() - tail..].iter().map(|s| s.to_string()));
+    out.join("\n")
+}
+
+pub(crate) fn paths(lines: &[&str], limits: &Limits) -> String {
     let counts = by_bucket(lines);
     let mut out = vec![format!("[hk] {} entries", lines.len())];
     out.extend(heavy_hint(&counts));
@@ -282,10 +296,20 @@ mod tests {
         assert!(detect("ls -laR src"));
         assert!(detect("tree -L 3"));
         assert!(detect("du -h ."));
-        assert!(!detect("ls -la"));
+        assert!(detect("ls -la"));
+        assert!(!detect("ls --zero"));
         assert!(!detect("find . -name x -delete"));
         assert!(!detect("find . -print0"));
         assert!(!detect("tree -J"));
+    }
+
+    #[test]
+    fn keeps_the_ends_of_a_flat_listing() {
+        let s: String = (0..200).map(|i| format!("file{i}.txt\n")).collect();
+        let out = Listing.filter(&s, 0, &Limits::default()).unwrap();
+        assert!(out.starts_with("[hk] 200 entries"));
+        assert!(out.contains("file0.txt") && out.contains("file199.txt"));
+        assert!(!out.contains("file100.txt"));
     }
 
     #[test]
