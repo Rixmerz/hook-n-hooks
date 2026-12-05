@@ -47,6 +47,11 @@ Usage:
       connectors, .mcp.json servers, plugins and user skills. --apply switches
       off what is never called, for that project only; --restore switches
       back on what hk switched off.
+  hk tmp clean [--dry-run] [--hours N] [--session ID]
+      Delete files older than N hours (default 3) under Claude Code's temp
+      dir (/tmp/claude-<uid> or $CLAUDE_CODE_TMPDIR), skipping the current
+      session's files ($CLAUDE_SESSION_ID or --session), and print the bytes
+      freed. Never touches anything outside that dir.
   hk version
 ";
 
@@ -142,6 +147,7 @@ fn main() {
             println!("{}", hk::filters::generic::NAME);
             0
         }
+        Some("tmp") => tmp_cmd(&args[1..]),
         Some("map") => {
             let dir = args
                 .get(1)
@@ -191,6 +197,48 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn tmp_cmd(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) != Some("clean") {
+        eprintln!("usage: hk tmp clean [--dry-run] [--hours N] [--session ID]");
+        return 2;
+    }
+    let hours = match flag(args, "--hours").map(|h| h.parse::<u64>()) {
+        None => hk::tmpguard::DEFAULT_HOURS,
+        Some(Ok(h)) => h,
+        Some(Err(_)) => {
+            eprintln!("hk tmp clean: --hours takes a whole number");
+            return 2;
+        }
+    };
+    let session = flag(args, "--session").or_else(|| std::env::var("CLAUDE_SESSION_ID").ok());
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let dir = hk::tmpguard::claude_tmp_dir();
+    if !dir.is_dir() {
+        println!("{} does not exist; nothing to clean", dir.display());
+        return 0;
+    }
+    let c = hk::tmpguard::clean(
+        &dir,
+        std::time::Duration::from_secs(hours.saturating_mul(3600)),
+        session.as_deref(),
+        dry,
+    );
+    let verb = if dry { "would delete" } else { "deleted" };
+    println!(
+        "{verb} {} files older than {hours} h under {} ({} freed{}){}",
+        c.files,
+        dir.display(),
+        hk::tmpguard::human(c.bytes),
+        if dry { " if run" } else { "" },
+        if c.failed > 0 {
+            format!("; {} could not be deleted", c.failed)
+        } else {
+            String::new()
+        }
+    );
+    0
 }
 
 fn run_cmd(args: &[String]) -> i32 {

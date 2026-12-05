@@ -28,4 +28,5 @@ pub mod shell;
 pub mod stack;
 pub mod stats;
 pub mod text;
+pub mod tmpguard;
 pub mod usage;
