@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-06
+
 ### Added
 
 - `hk disk`: how full the home file system is and the caches under it that rebuild themselves (`CACHEDIR.TAG` folders plus well-known package caches), largest first; deletes nothing. SessionStart adds a one-line notice when that file system is 90% full or more. Toggle with `[disk_guard] enabled`.
