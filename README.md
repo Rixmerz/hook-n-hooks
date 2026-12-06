@@ -439,6 +439,26 @@ without the model the hook stays quiet. The index is cached in hk's data
 folder and rebuilt daily or when a skill changes (about 4 seconds). Turn the
 hook off with `[suggest] enabled = false`.
 
+## Temp-space guard
+
+Claude Code writes every Bash command's output under `/tmp/claude-<uid>` (or
+`$CLAUDE_CODE_TMPDIR`). When that space hits a quota (`EDQUOT`, "Disk quota
+exceeded") or fills up, command output is lost and background agents can
+crash, even when `df` shows the file system far from full.
+
+On SessionStart, hk checks the file system holding that directory (`df`) and
+writes a small test file. If the file system is 80% full or more, or the
+write fails, it adds a one-line warning naming the directory, its size and the
+clean command. When the write fails it also deletes, by itself, files older
+than 24 hours from other sessions and says how much it freed.
+
+`hk tmp clean [--dry-run] [--hours N] [--session ID]` deletes files older than
+N hours (default 3) under that directory only, skips the current session's
+files (`--session` or `$CLAUDE_SESSION_ID`; without one the selection is by
+age only), removes directories left empty and prints the bytes freed. Symlinks
+are never followed. Turn the SessionStart check off with
+`[tmp_guard] enabled = false`.
+
 ## Run only the tests a change touches
 
 `hk affected [DIR]` prints the narrowest test commands for the files changed
