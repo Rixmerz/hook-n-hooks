@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-06
+
 ### Added
 
 - Temp-space guard: SessionStart warns when Claude Code's temp dir (`/tmp/claude-<uid>` or `$CLAUDE_CODE_TMPDIR`) is on a file system 80% full or more, or a test write fails (for example `EDQUOT`); on a failed write it deletes files older than 24 h from other sessions. Toggle with `[tmp_guard] enabled`.
