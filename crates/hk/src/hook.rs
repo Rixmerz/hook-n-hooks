@@ -610,6 +610,12 @@ pub fn session_start(input: &Value) -> Option<String> {
             notes.push('\n');
         }
     }
+    if cfg.disk_guard.enabled {
+        if let Some(n) = crate::disk::session_note() {
+            notes.push_str(&n);
+            notes.push('\n');
+        }
+    }
     if let Some(n) = prune_note(&cwd, &cfg, input) {
         notes.push_str(&n);
         notes.push('\n');

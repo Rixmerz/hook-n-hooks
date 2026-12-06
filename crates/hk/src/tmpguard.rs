@@ -17,8 +17,19 @@ pub const WARN_PERCENT: u64 = 80;
 pub const DEFAULT_HOURS: u64 = 3;
 /// Age used by the automatic clean on SessionStart (only when a write fails).
 pub const AUTO_HOURS: u64 = 24;
+/// A group of files (a session's folder) with any file this recent is live
+/// and never cleaned, whatever the age of its other files.
+pub const LIVE_MINUTES: u64 = 60;
 /// Bytes written by the test write.
 const PROBE_BYTES: usize = 64 * 1024;
+
+/// The current Claude Code session id, from the environment Claude Code
+/// gives every Bash command.
+pub fn current_session() -> Option<String> {
+    ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
 
 /// Claude Code's temp directory for this user.
 pub fn claude_tmp_dir() -> PathBuf {
@@ -154,8 +165,17 @@ pub fn scan(root: &Path) -> Vec<Entry> {
     out
 }
 
-/// The files `hk tmp clean` deletes: older than `max_age`, and not under a
-/// path component equal to the current session id (when one is known).
+/// The folder a file belongs to for the live check: its first two path
+/// components (`<project>/<session>` or `s/<id>`), or the file itself at the top.
+fn group(rel: &Path) -> PathBuf {
+    rel.components().take(2).collect()
+}
+
+/// The files `hk tmp clean` deletes: older than `max_age`, not under a path
+/// component equal to the current session id (when one is known), and not in
+/// a live group: one where any file changed in the last [`LIVE_MINUTES`].
+/// The live check protects running sessions whose id is unknown, such as
+/// another terminal's session or a scratchpad folder.
 pub fn select<'a>(
     entries: &'a [Entry],
     now: SystemTime,
@@ -163,6 +183,15 @@ pub fn select<'a>(
     session: Option<&str>,
 ) -> Vec<&'a Entry> {
     let session = session.filter(|s| !s.is_empty());
+    let live_window = Duration::from_secs(LIVE_MINUTES * 60);
+    let live: std::collections::HashSet<PathBuf> = entries
+        .iter()
+        .filter(|e| {
+            now.duration_since(e.modified)
+                .map_or(true, |age| age < live_window)
+        })
+        .map(|e| group(&e.rel))
+        .collect();
     entries
         .iter()
         .filter(|e| {
@@ -176,6 +205,7 @@ pub fn select<'a>(
                 .all(|c| matches!(c, Component::Normal(_)))
         })
         .filter(|e| session.is_none_or(|s| !e.rel.components().any(|c| c.as_os_str() == s)))
+        .filter(|e| !live.contains(&group(&e.rel)))
         .collect()
 }
 
@@ -247,8 +277,8 @@ pub fn dir_size(root: &Path) -> u64 {
 }
 
 /// SessionStart check: a short note when the temp space is nearly full or
-/// a test write fails, `None` when all is well. When the write fails it
-/// first deletes files older than [`AUTO_HOURS`] from other sessions.
+/// a test write fails, `None` when all is well. In both cases it first
+/// deletes files older than [`AUTO_HOURS`] from other, idle sessions.
 pub fn session_note(session: Option<&str>) -> Option<String> {
     let dir = claude_tmp_dir();
     if !dir.is_dir() {
@@ -279,14 +309,14 @@ pub fn session_note(session: Option<&str>) -> Option<String> {
             "hk tmp guard: Claude's temp dir {shown} holds {size}{fs_note}."
         ),
     };
-    if write_err.is_some() {
+    {
         let c = clean(&dir, Duration::from_secs(AUTO_HOURS * 3600), session, false);
         note.push_str(&format!(
-            " Deleted {} files older than {AUTO_HOURS} h from other sessions ({}).",
+            " Deleted {} files older than {AUTO_HOURS} h from other, idle sessions ({}).",
             c.files,
             human(c.bytes)
         ));
-        if write_test(&dir).is_err() {
+        if write_err.is_some() && write_test(&dir).is_err() {
             note.push_str(" Writes still fail.");
         }
     }
@@ -315,7 +345,7 @@ mod tests {
     #[test]
     fn selects_only_old_files() {
         let now = SystemTime::now();
-        let es = vec![entry("p/a/old", 5, now), entry("p/a/new", 1, now)];
+        let es = vec![entry("p/a/old", 5, now), entry("p/b/new", 2, now)];
         let got = select(&es, now, Duration::from_secs(3 * 3600), None);
         assert_eq!(names(got), ["p/a/old"]);
     }
@@ -330,6 +360,18 @@ mod tests {
         ];
         let got = select(&es, now, Duration::from_secs(3600), Some("sess-1"));
         assert_eq!(names(got), ["proj/sess-2/tasks/out", "proj/sess-10/x"]);
+    }
+
+    #[test]
+    fn skips_live_groups() {
+        let now = SystemTime::now();
+        let es = vec![
+            entry("proj/running/old", 30, now),
+            entry("proj/running/fresh", 0, now),
+            entry("s/idle/old", 30, now),
+        ];
+        let got = select(&es, now, Duration::from_secs(3600), None);
+        assert_eq!(names(got), ["s/idle/old"]);
     }
 
     #[test]
@@ -377,6 +419,16 @@ mod tests {
         fs::create_dir_all(root.join("p/other")).unwrap();
         fs::write(root.join("p/mine/a"), "x").unwrap();
         fs::write(root.join("p/other/b"), "xy").unwrap();
+        // Age both files past the live window, so only the session rule applies.
+        let old = SystemTime::now() - Duration::from_secs(2 * 3600);
+        for f in ["p/mine/a", "p/other/b"] {
+            fs::File::options()
+                .write(true)
+                .open(root.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
         let dry = clean(&root, Duration::ZERO, Some("mine"), true);
         assert_eq!((dry.files, dry.bytes), (1, 2));
         assert!(root.join("p/other/b").exists());
@@ -384,7 +436,7 @@ mod tests {
         assert_eq!(c.files, 1);
         assert!(root.join("p/mine/a").exists());
         assert!(!root.join("p/other").exists());
-        let c = clean(&root, Duration::from_secs(3600), None, false);
+        let c = clean(&root, Duration::from_secs(3 * 3600), None, false);
         assert_eq!(c.files, 0);
         let _ = fs::remove_dir_all(&root);
     }

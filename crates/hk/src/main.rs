@@ -50,8 +50,13 @@ Usage:
   hk tmp clean [--dry-run] [--hours N] [--session ID]
       Delete files older than N hours (default 3) under Claude Code's temp
       dir (/tmp/claude-<uid> or $CLAUDE_CODE_TMPDIR), skipping the current
-      session's files ($CLAUDE_SESSION_ID or --session), and print the bytes
+      session's files ($CLAUDE_CODE_SESSION_ID or --session) and any session
+      folder written in the last hour, and print the bytes
       freed. Never touches anything outside that dir.
+  hk disk
+      How full the home file system is, and the caches under it that rebuild
+      themselves (CACHEDIR.TAG folders such as Cargo's target, plus uv, pip,
+      npm, pnpm, Gradle and pacman caches), largest first. Deletes nothing.
   hk version
 ";
 
@@ -148,6 +153,10 @@ fn main() {
             0
         }
         Some("tmp") => tmp_cmd(&args[1..]),
+        Some("disk") => {
+            print!("{}", hk::disk::report(20));
+            0
+        }
         Some("map") => {
             let dir = args
                 .get(1)
@@ -212,7 +221,7 @@ fn tmp_cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let session = flag(args, "--session").or_else(|| std::env::var("CLAUDE_SESSION_ID").ok());
+    let session = flag(args, "--session").or_else(hk::tmpguard::current_session);
     let dry = args.iter().any(|a| a == "--dry-run");
     let dir = hk::tmpguard::claude_tmp_dir();
     if !dir.is_dir() {
