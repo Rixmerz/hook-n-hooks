@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk disk`: how full the home file system is and the caches under it that rebuild themselves (`CACHEDIR.TAG` folders plus well-known package caches), largest first; deletes nothing. SessionStart adds a one-line notice when that file system is 90% full or more. Toggle with `[disk_guard] enabled`.
+
+### Changed
+
+- The temp-space guard now also cleans files older than 24 h from other, idle sessions when the temp dir's file system is 80% full or more, not only after a failed write.
+
+### Fixed
+
+- `hk tmp clean` read the current session from `$CLAUDE_SESSION_ID`, which Claude Code does not set, so it could delete the running session's files; it now reads `$CLAUDE_CODE_SESSION_ID` and also skips every session folder written in the last hour.
+
 ## [1.7.0] - 2026-12-06
 
 ### Added

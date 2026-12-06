@@ -449,15 +449,26 @@ crash, even when `df` shows the file system far from full.
 On SessionStart, hk checks the file system holding that directory (`df`) and
 writes a small test file. If the file system is 80% full or more, or the
 write fails, it adds a one-line warning naming the directory, its size and the
-clean command. When the write fails it also deletes, by itself, files older
-than 24 hours from other sessions and says how much it freed.
+clean command, and first deletes, by itself, files older than 24 hours from
+other, idle sessions and says how much it freed.
 
 `hk tmp clean [--dry-run] [--hours N] [--session ID]` deletes files older than
 N hours (default 3) under that directory only, skips the current session's
-files (`--session` or `$CLAUDE_SESSION_ID`; without one the selection is by
-age only), removes directories left empty and prints the bytes freed. Symlinks
-are never followed. Turn the SessionStart check off with
-`[tmp_guard] enabled = false`.
+files (`--session` or `$CLAUDE_CODE_SESSION_ID`), skips every session folder
+(`<project>/<session>` or `s/<id>`) with any file written in the last hour, so
+running sessions keep their output even when their id is unknown, removes
+directories left empty and prints the bytes freed. Symlinks are never
+followed. Turn the SessionStart check off with `[tmp_guard] enabled = false`.
+
+### Disk guard
+
+On SessionStart, when the file system holding your home directory is 90% full
+or more, hk adds a one-line notice with the free space. `hk disk` prints how
+full it is and the caches under it that rebuild themselves, largest first:
+folders tagged with a `CACHEDIR.TAG` (Cargo's `target`, uv's `.venv` and cache,
+pip and others) plus well-known package caches that may not tag themselves
+(npm, pnpm, Gradle, Cargo registry, Go, Playwright, pacman). Neither deletes
+anything. Turn the notice off with `[disk_guard] enabled = false`.
 
 ## Run only the tests a change touches
 

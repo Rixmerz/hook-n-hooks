@@ -24,6 +24,9 @@ pub struct Config {
     /// SessionStart: warn when Claude Code's temp dir is nearly full or
     /// cannot be written (see [`crate::tmpguard`]).
     pub tmp_guard: Toggle,
+    /// SessionStart: mention a home file system 90% full or more (see
+    /// [`crate::disk`]).
+    pub disk_guard: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
@@ -209,6 +212,7 @@ impl Default for Config {
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },
             tmp_guard: Toggle { enabled: true },
+            disk_guard: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),
