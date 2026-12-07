@@ -16,6 +16,7 @@ pub struct Config {
     pub limits: Limits,
     pub format: Format,
     pub check: Check,
+    pub verify: Verify,
     pub prune: Prune,
     pub session_start: Toggle,
     /// UserPromptSubmit: name the skills, plugins and MCP servers that
@@ -79,6 +80,33 @@ impl Default for Check {
         Check {
             enabled: false,
             timeout_secs: 20,
+        }
+    }
+}
+
+/// Stop-time run of the tests that cover the changes (see [`crate::verify`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Verify {
+    /// Off by default: it is the one hook that can send a stop back.
+    pub enabled: bool,
+    /// Command lines to run instead of the ones `hk affected` works out,
+    /// e.g. `["npm run typecheck", "npm test"]`.
+    pub commands: Vec<String>,
+    /// All commands together must end within this many seconds; past it the
+    /// stop goes through unchecked. Keep it under the Stop hook's timeout.
+    pub timeout_secs: u64,
+    /// A stop is sent back at most this many times in a row.
+    pub max_blocks: u32,
+}
+
+impl Default for Verify {
+    fn default() -> Self {
+        Verify {
+            enabled: false,
+            commands: Vec::new(),
+            timeout_secs: 240,
+            max_blocks: 2,
         }
     }
 }
@@ -208,6 +236,7 @@ impl Default for Config {
             limits: Limits::default(),
             format: Format::default(),
             check: Check::default(),
+            verify: Verify::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },
@@ -326,6 +355,8 @@ mod tests {
         assert!(c.format.enabled);
         assert!(!c.check.enabled);
         assert_eq!(c.check.timeout_secs, 20);
+        assert!(!c.verify.enabled);
+        assert_eq!((c.verify.timeout_secs, c.verify.max_blocks), (240, 2));
     }
 
     #[test]

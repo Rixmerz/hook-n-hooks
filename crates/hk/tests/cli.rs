@@ -296,3 +296,158 @@ fn session_start_names_stack_per_folder_when_root_has_none() {
     assert!(out.contains("backend/: rust"), "{out}");
     assert!(out.contains("web/: deno"), "{out}");
 }
+
+/// A throwaway git repository whose check passes when `state.txt` says `ok`.
+#[cfg(unix)]
+fn verify_repo(name: &str, toml: &str) -> std::path::PathBuf {
+    let repo = data_dir(name).join("repo");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude/hk.toml"), toml).unwrap();
+    std::fs::write(
+        repo.join("check.sh"),
+        "grep -q ok state.txt || { echo 'FAILED: state is not ok'; exit 3; }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("state.txt"), "ok\n").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+            .args(["commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    repo
+}
+
+#[cfg(unix)]
+fn stop_hook(repo: &std::path::Path) -> serde_json::Value {
+    let mut child = Command::new(HK)
+        .args(["hook", "stop"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"session_id": "v", "cwd": repo});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_sends_failing_tests_back_and_then_lets_go() {
+    let name = "verify-block";
+    let repo = verify_repo(
+        name,
+        "[verify]\nenabled = true\ncommands = [\"sh check.sh\"]\nmax_blocks = 2\n",
+    );
+    // A clean tree: nothing to check.
+    assert!(stop_hook(&repo).is_null());
+
+    // A passing change: silence.
+    std::fs::write(repo.join("state.txt"), "ok, still\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+
+    // A failing change: the stop is sent back with the failure.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("$ sh check.sh"), "{reason}");
+    assert!(reason.contains("FAILED: state is not ok"), "{reason}");
+
+    // The next session is told the tree was left red.
+    let start = Command::new(HK)
+        .args(["hook", "session-start"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"session_id": "w", "cwd": repo, "source": "startup"});
+    start
+        .stdin
+        .as_ref()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = start.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[hk] verify: `sh check.sh` was failing"),
+        "{text}"
+    );
+
+    // Stopping again without touching anything goes through, with a notice.
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("still fail"));
+
+    // Fixed: silence again.
+    std::fs::write(repo.join("state.txt"), "ok now\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_gives_up_after_max_blocks_and_on_timeout() {
+    let name = "verify-limits";
+    let repo = verify_repo(
+        name,
+        "[verify]\nenabled = true\ncommands = [\"sh check.sh\"]\nmax_blocks = 1\n",
+    );
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+    // A second failing attempt in the same turn is one too many.
+    std::fs::write(repo.join("state.txt"), "bad again\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("still fails"));
+
+    // A check that outlives the limit never holds the stop back.
+    std::fs::write(
+        repo.join(".claude/hk.toml"),
+        "[verify]\nenabled = true\ncommands = [\"sleep 30\"]\ntimeout_secs = 1\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let v = stop_hook(&repo);
+    assert!(started.elapsed().as_secs() < 10);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("not checked"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_is_silent_when_verify_is_off() {
+    let name = "verify-off";
+    let repo = verify_repo(name, "");
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

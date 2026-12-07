@@ -425,21 +425,34 @@ fn session_of(input: &Value) -> String {
     )
 }
 
-/// Stop: with `format.when = "stop"`, format every file touched this turn.
-pub fn stop(input: &Value) -> Option<Value> {
+/// Stop: with `format.when = "stop"`, format every file touched this turn;
+/// then, with `verify.enabled`, run the tests that cover the changes and
+/// send a failure back (see [`crate::verify`]).
+pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     let cwd = cwd_of(input);
     let cfg = Config::load(&cwd);
-    if !cfg.format.enabled || cfg.format.when != "stop" {
-        return None;
-    }
     let session = session_of(input);
     let mut notes = Vec::new();
-    for p in touched::take(&session) {
-        if let Some(n) = crate::format::process(&p, &cfg, &crate::format::Edited::Whole) {
-            notes.push(n);
+    if cfg.format.enabled && cfg.format.when == "stop" {
+        for p in touched::take(&session) {
+            if let Some(n) = crate::format::process(&p, &cfg, &crate::format::Edited::Whole) {
+                notes.push(n);
+            }
         }
     }
-    (!notes.is_empty()).then(|| json!({ "systemMessage": notes.join("\n") }))
+    let root = crate::paths::project_root(&cwd);
+    let mut out = hk
+        .and_then(|hk| crate::verify::stop(&root, &session, &cfg, hk))
+        .unwrap_or_else(|| json!({}));
+    if let Some(m) = out.get("systemMessage").and_then(Value::as_str) {
+        notes.push(m.to_string());
+    }
+    if !notes.is_empty() {
+        out["systemMessage"] = json!(notes.join("\n"));
+    }
+    out.as_object()
+        .is_some_and(|o| !o.is_empty())
+        .then_some(out)
 }
 
 /// Files edited since the last Stop, per session (for `format.when = "stop"`).
@@ -612,6 +625,12 @@ pub fn session_start(input: &Value) -> Option<String> {
     }
     if cfg.disk_guard.enabled {
         if let Some(n) = crate::disk::session_note() {
+            notes.push_str(&n);
+            notes.push('\n');
+        }
+    }
+    if cfg.verify.enabled {
+        if let Some(n) = crate::verify::session_note(&crate::paths::project_root(&cwd)) {
             notes.push_str(&n);
             notes.push('\n');
         }
