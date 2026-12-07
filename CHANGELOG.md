@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Type check of touched TypeScript files outside Deno (`[check]`): `tsc --noEmit` on the project of the nearest `tsconfig.json`, incremental, with the build info in hk's data folder; only the errors in the touched file are reported.
 - `hk why FILE[:LINE[-LINE]]`: the commits behind a file or a range of its lines, with their message bodies and without trailers.
 - The repo map shows the start of the message body of each of the last 3 commits that has one.
+- Verify: a changed source file that no test covers is at least compiled (`tsc --noEmit`, `node --check`, `deno check`, a Python parse), and a passing check then says once which files no test covers, so a silent pass always means tests ran.
 - `hk verify [DIR]` runs the Stop-time check by hand; `hk verify --stats` counts how the Stop-time checks ended (passed, sent back, gave up, not checked).
 - After a compaction, SessionStart adds the files the session edited and how its last test run ended, with its log.
 - The repo map asks for one commit per request, with what was asked for and why in the body (`[commits] intent = false` turns it off).

@@ -203,13 +203,41 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The commands to run: `verify.commands`, else those of `hk affected`.
-fn commands(root: &Path, cfg: &Config) -> Vec<String> {
-    if cfg.verify.commands.is_empty() {
-        crate::affected::commands(root)
-    } else {
-        cfg.verify.commands.clone()
+/// The commands to run: `verify.commands`, else the tests of `hk affected`
+/// plus, for changed files no test covers, a command that proves they
+/// compile. Also returns those untested files (none with `verify.commands`,
+/// where the user said what checks the project).
+fn commands(root: &Path, cfg: &Config) -> (Vec<String>, Vec<String>) {
+    if !cfg.verify.commands.is_empty() {
+        return (cfg.verify.commands.clone(), Vec::new());
     }
+    let plan = crate::affected::plan(root);
+    let mut cmds = plan.tests;
+    cmds.extend(plan.checks);
+    (cmds, plan.untested)
+}
+
+/// The notice for changed source files that no test covers. Passing with
+/// nothing said would read as "tested".
+fn untested_note(untested: &[String], compiled: bool) -> Option<String> {
+    if untested.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = untested.iter().take(5).map(String::as_str).collect();
+    let more = untested.len().saturating_sub(5);
+    let extra = format!("+{more} more");
+    if more > 0 {
+        names.push(&extra);
+    }
+    Some(format!(
+        "hk verify: no test covers {}{}",
+        names.join(", "),
+        if compiled {
+            "; only checked that they compile"
+        } else {
+            "; nothing checked them"
+        }
+    ))
 }
 
 /// A failed command with its exit code and compacted output.
@@ -265,18 +293,19 @@ pub fn stats() -> String {
             .filter(|l| l.ends_with(&format!(" {k}")))
             .count()
     };
-    let (pass, back, gave, unchecked) = (
+    let (pass, untested, back, gave, unchecked) = (
         count("pass"),
+        count("untested"),
         count("sent-back"),
         count("gave-up"),
         count("unchecked"),
     );
-    let total = pass + back + gave + unchecked;
+    let total = pass + untested + back + gave + unchecked;
     if total == 0 {
         return "No Stop-time checks recorded yet.".into();
     }
     format!(
-        "Stop-time checks: {total}\n  passed:      {pass}\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"
+        "Stop-time checks: {total}\n  passed:      {pass}\n  untested:    {untested}  (passed, but no test covers some changed file)\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"
     )
 }
 
@@ -289,9 +318,12 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
         println!("No changed files to check.");
         return 0;
     }
-    let cmds = commands(root, cfg);
+    let (cmds, untested) = commands(root, cfg);
+    if let Some(n) = untested_note(&untested, !cmds.is_empty()) {
+        println!("{n}");
+    }
     if cmds.is_empty() {
-        println!("No test command covers the changed files (set `verify.commands`).");
+        println!("No command checks the changed files (set `verify.commands`).");
         return 0;
     }
     let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg);
@@ -320,10 +352,11 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if files.is_empty() {
         return None;
     }
-    let cmds = commands(root, cfg);
-    if cmds.is_empty() {
+    let (cmds, untested) = commands(root, cfg);
+    if cmds.is_empty() && untested.is_empty() {
         return None;
     }
+    let note = untested_note(&untested, !cmds.is_empty());
     let fp = fingerprint(&files, &cmds);
     let last = load(session).unwrap_or_default();
     if last.fingerprint == fp {
@@ -354,8 +387,8 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         );
         if unknown.is_empty() {
             remember(root, None);
-            tally("pass");
-            return None;
+            tally(if note.is_some() { "untested" } else { "pass" });
+            return note.map(|n| json!({ "systemMessage": n }));
         }
         tally("unchecked");
         return Some(json!({

@@ -285,6 +285,10 @@ tests that cover the files changed in the working tree: the commands of
 the full log is saved.
 
 - **They pass:** nothing is said.
+- **No test covers a changed file:** hk runs the cheapest command that proves
+  it compiles instead (`tsc --noEmit`, `node --check`, `deno check`, a Python
+  parse) and, when that passes, tells you once which files no test covers. A
+  silent pass always means tests ran.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them.
 - **Bounded:** a stop is sent back at most `verify.max_blocks` times in a row

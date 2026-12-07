@@ -551,3 +551,35 @@ fn why_reads_the_commit_behind_a_line() {
     assert_eq!(why("missing.txt").0, Some(1));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn stop_checks_that_untested_files_compile_and_says_so() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let repo = verify_repo("verify-untested", "");
+    // A Python file no test covers, with a syntax error: sent back.
+    std::fs::write(repo.join("tool.py"), "def f(:\n    pass\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("ast.parse") && reason.contains(" tool.py"),
+        "{reason}"
+    );
+    assert!(!repo.join("__pycache__").exists());
+    assert!(reason.contains("SyntaxError"), "{reason}");
+
+    // Fixed: the stop goes through, and the user is told nothing tests it.
+    std::fs::write(repo.join("tool.py"), "def f():\n    pass\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    let msg = v["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("no test covers tool.py"), "{msg}");
+    assert!(msg.contains("only checked that they compile"), "{msg}");
+
+    // The same tree again: already judged, nothing said.
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
