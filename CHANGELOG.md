@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Type check of touched TypeScript files outside Deno (`[check]`): `tsc --noEmit` on the project of the nearest `tsconfig.json`, incremental, with the build info in hk's data folder; only the errors in the touched file are reported.
 - `hk why FILE[:LINE[-LINE]]`: the commits behind a file or a range of its lines, with their message bodies and without trailers.
 - The repo map shows the start of the message body of each of the last 3 commits that has one.
+- `hk verify [DIR]` runs the Stop-time check by hand; `hk verify --stats` counts how the Stop-time checks ended (passed, sent back, gave up, not checked).
+- After a compaction, SessionStart adds the files the session edited and how its last test run ended, with its log.
+- `[commits] intent = true`: the repo map asks for one commit per request, with what was asked for and why in the body.
+
+### Fixed
+
+- The edit-time type check read a checker's output only after it exited, so one that printed more than a pipe holds blocked until the time limit and was dropped; the output is now read while waiting.
 
 ### Changed
 

@@ -25,6 +25,7 @@ pub mod repomap;
 pub mod run;
 pub mod scripts;
 pub mod semantic;
+pub mod session;
 pub mod shell;
 pub mod stack;
 pub mod stats;

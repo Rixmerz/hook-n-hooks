@@ -360,9 +360,6 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
 }
 
 fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Value> {
-    if !cfg.format.enabled && !cfg.check.enabled {
-        return None;
-    }
     let ti = input.get("tool_input")?;
     let file = ti.get("file_path")?.as_str()?;
     let path = if Path::new(file).is_absolute() {
@@ -370,6 +367,12 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     } else {
         cwd.join(file)
     };
+    if cfg.session_start.enabled {
+        crate::session::note_edit(&session_of(input), &path);
+    }
+    if !cfg.format.enabled && !cfg.check.enabled {
+        return None;
+    }
     let notes = [
         format_after_edit(input, ti, tool, &path, cfg),
         crate::check::process(&path, cfg),
@@ -643,7 +646,20 @@ pub fn session_start(input: &Value) -> Option<String> {
         return (!notes.is_empty()).then_some(notes);
     }
     let short = input.get("source").and_then(Value::as_str) == Some("compact");
-    Some(crate::repomap::render_with(&cwd, short) + &notes)
+    let root = crate::paths::project_root(&cwd);
+    if short {
+        // The summary may have lost what the session did; hk saw it go by.
+        if let Some(n) = crate::session::resume_note(&session_of(input), &root) {
+            notes.push_str(&n);
+        }
+    } else {
+        crate::session::prune();
+    }
+    let mut map = crate::repomap::render_with(&cwd, short);
+    if cfg.commits.intent && root.join(".git").exists() {
+        map.push_str(crate::repomap::COMMIT_INTENT);
+    }
+    Some(map + &notes)
 }
 
 /// One line about what this project loads but never calls, or `None`.

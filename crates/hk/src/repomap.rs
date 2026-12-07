@@ -38,6 +38,10 @@ const SOURCE_DIRS: &[&str] = &["src", "lib", "app", "tests", "test", "spec", "pk
 
 /// Hard cap on the injected text (Claude Code caps hook context at 10,000 chars).
 const MAX_CHARS: usize = 4000;
+/// `[commits] intent = true`: the standing request that makes the `why:`
+/// lines and `hk why` worth reading in the next session.
+pub const COMMIT_INTENT: &str =
+    "commits: one per request; in the body, say what was asked for and why\n";
 /// Characters of a commit body shown per commit.
 const BODY_CHARS: usize = 240;
 

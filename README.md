@@ -299,6 +299,12 @@ the full log is saved.
 It is off by default because it is the one hook that changes what Claude does
 rather than what it reads.
 
+`hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
+not checked). `hk verify --stats` counts what the Stop-time checks found; the
+number to watch is `sent back`, the turns that would have ended on failing
+tests. If it stays at zero for your projects, the check is not earning its
+time.
+
 ## Configuration
 
 `hk` works without configuration. Settings come from two optional files, the
@@ -346,6 +352,9 @@ commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", 
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
 
+[commits]
+intent = false           # SessionStart: ask for the request and its reason in commit bodies
+
 [mcp]
 enabled = true
 max_chars = 8000
@@ -371,7 +380,13 @@ GitHub workflows); and a 2-level tree. Dot directories that the root
 and `src/`, `tests/` and friends list up to 40 entries. A folder that only
 groups repositories gets one line per repository instead: branch, stack, test
 and build commands. After a compaction only the short version (git, stack, CI)
-is injected.
+is injected, followed by what hk saw the session do and the summary may have
+lost: the files it edited, and how its last test run ended, with its log.
+
+With `[commits] intent = true` the map ends with one line asking for one
+commit per request, with what was asked for and why in the body. That is what
+the `why:` lines and [`hk why`](#why-a-line-is-the-way-it-is) show the next
+session.
 
 ## Stats
 

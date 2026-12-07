@@ -32,6 +32,11 @@ Usage:
       repository (cargo -p, go packages, vitest related, jest
       --findRelatedTests, pytest --testmon or importing tests, deno test);
       --run runs them.
+  hk verify [DIR] [--stats]
+      Run now what the Stop hook runs with `[verify] enabled = true`: the
+      tests that cover the changed files (or `verify.commands`). Exit code 0
+      when they pass, 1 when they fail, 2 when they could not be checked.
+      --stats prints what the Stop-time checks have found so far.
   hk why <FILE[:LINE[-LINE]]>
       The commits behind a file, or behind a range of its lines, with what
       their messages say: the reason a line is the way it is.
@@ -71,6 +76,7 @@ fn main() {
         Some("prune") => prune_cmd(&args[1..]),
         Some("affected") => affected_cmd(&args[1..]),
         Some("why") => why_cmd(&args[1..]),
+        Some("verify") => verify_cmd(&args[1..]),
         Some("find") => {
             let query = args[1..].join(" ");
             if query.trim().is_empty() {
@@ -327,6 +333,25 @@ fn affected_cmd(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn verify_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--stats") {
+        println!("{}", hk::verify::stats());
+        return 0;
+    }
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let root = hk::paths::project_root(&std::fs::canonicalize(&dir).unwrap_or(dir));
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("hk verify: cannot find the hk binary");
+        return 2;
+    };
+    hk::verify::run_now(&root, &hk::config::Config::load(&root), &exe)
 }
 
 fn why_cmd(args: &[String]) -> i32 {

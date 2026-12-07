@@ -192,6 +192,19 @@ fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration)
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Read both pipes while waiting: a checker that prints more than a pipe
+    // holds would otherwise block on write and look like a timeout.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -204,10 +217,9 @@ fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration)
             }
         }
     }
-    let o = child.wait_with_output().ok()?;
-    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-    s.push_str(&String::from_utf8_lossy(&o.stderr));
-    Some(clean(&s))
+    let mut bytes = out.join().ok()?;
+    bytes.extend(err.join().ok()?);
+    Some(clean(&String::from_utf8_lossy(&bytes)))
 }
 
 /// `deno check` prints `TS2322 [ERROR]: message`, the source line, a caret
@@ -311,6 +323,26 @@ mod tests {
             tsc_errors(out, Path::new("/p"), Path::new("/p/src/b.ts")),
             vec!["/p/src/b.ts:2:7: TS2322 Type 'number' is not assignable to type 'string'."]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_output_is_read_not_timed_out() {
+        // 200 KB on stdout: more than a pipe holds.
+        let args: Vec<&std::ffi::OsStr> = [
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' x; echo; echo done",
+        ]
+        .iter()
+        .map(|a| a.as_ref())
+        .collect();
+        let out = run_args(
+            Path::new("/bin/sh"),
+            &args,
+            Path::new("/"),
+            Duration::from_secs(10),
+        );
+        assert!(out.is_some_and(|o| o.trim_end().ends_with("done")));
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub struct Config {
     pub format: Format,
     pub check: Check,
     pub verify: Verify,
+    pub commits: Commits,
     pub prune: Prune,
     pub session_start: Toggle,
     /// UserPromptSubmit: name the skills, plugins and MCP servers that
@@ -109,6 +110,16 @@ impl Default for Verify {
             max_blocks: 2,
         }
     }
+}
+
+/// How Claude is asked to write commits.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Commits {
+    /// SessionStart: ask for one commit per request, with what was asked
+    /// for and why in the body. Off by default: a project may have its own
+    /// commit rules.
+    pub intent: bool,
 }
 
 /// SessionStart audit of MCP servers this project never calls (see
@@ -237,6 +248,7 @@ impl Default for Config {
             format: Format::default(),
             check: Check::default(),
             verify: Verify::default(),
+            commits: Commits::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },

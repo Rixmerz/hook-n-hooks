@@ -203,6 +203,114 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// The commands to run: `verify.commands`, else those of `hk affected`.
+fn commands(root: &Path, cfg: &Config) -> Vec<String> {
+    if cfg.verify.commands.is_empty() {
+        crate::affected::commands(root)
+    } else {
+        cfg.verify.commands.clone()
+    }
+}
+
+/// A failed command with its exit code and compacted output.
+type Failure = (String, i32, String);
+
+/// Run the commands in order, stopping at the first failure. Returns it,
+/// and the commands whose result is not known.
+fn run_all(
+    hk: &Path,
+    cmds: &[String],
+    root: &Path,
+    session: &str,
+    cfg: &Config,
+) -> (Option<Failure>, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
+    let mut unknown = Vec::new();
+    for cmd in cmds {
+        match run_one(hk, cmd, root, session, deadline) {
+            Ran::Pass => {}
+            Ran::Unknown(why) => unknown.push(why),
+            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text)), unknown),
+        }
+    }
+    (None, unknown)
+}
+
+fn tally_file() -> PathBuf {
+    crate::paths::data_dir().join("verify").join("tally.txt")
+}
+
+/// One line per Stop-time check: `<unix time> <outcome>`.
+fn tally(outcome: &str) {
+    use std::io::Write;
+    let f = tally_file();
+    if let Some(d) = f.parent() {
+        let _ = crate::paths::create_private_dir(d);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f)
+    {
+        let _ = writeln!(f, "{} {outcome}", crate::paths::now());
+    }
+}
+
+/// `hk verify --stats`: what the Stop-time checks found so far. The number
+/// that matters is `sent back`: turns that would have ended on failing tests.
+pub fn stats() -> String {
+    let text = std::fs::read_to_string(tally_file()).unwrap_or_default();
+    let count = |k: &str| {
+        text.lines()
+            .filter(|l| l.ends_with(&format!(" {k}")))
+            .count()
+    };
+    let (pass, back, gave, unchecked) = (
+        count("pass"),
+        count("sent-back"),
+        count("gave-up"),
+        count("unchecked"),
+    );
+    let total = pass + back + gave + unchecked;
+    if total == 0 {
+        return "No Stop-time checks recorded yet (set `[verify] enabled = true`).".into();
+    }
+    format!(
+        "Stop-time checks: {total}\n  passed:      {pass}\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"
+    )
+}
+
+/// `hk verify [DIR]`: run the check now, whatever `verify.enabled` says and
+/// whether or not this tree was checked before. Prints the result and
+/// returns the exit code: 0 passed or nothing to check, 1 failed, 2 not
+/// checked.
+pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
+    if crate::affected::changed_files(root).is_empty() {
+        println!("No changed files to check.");
+        return 0;
+    }
+    let cmds = commands(root, cfg);
+    if cmds.is_empty() {
+        println!("No test command covers the changed files (set `verify.commands`).");
+        return 0;
+    }
+    let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg);
+    for u in &unknown {
+        println!("not checked: {u}");
+    }
+    match failure {
+        Some((cmd, _, text)) => {
+            println!("$ {cmd}\n{text}");
+            1
+        }
+        None if unknown.is_empty() => {
+            println!("✓ {}", cmds.join(" && "));
+            0
+        }
+        None => 2,
+    }
+}
+
 /// The Stop hook's verification step. Returns the JSON to print, if any.
 pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value> {
     if !cfg.verify.enabled {
@@ -212,11 +320,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if files.is_empty() {
         return None;
     }
-    let cmds = if cfg.verify.commands.is_empty() {
-        crate::affected::commands(root)
-    } else {
-        cfg.verify.commands.clone()
-    };
+    let cmds = commands(root, cfg);
     if cmds.is_empty() {
         return None;
     }
@@ -235,19 +339,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
-    let mut unknown = Vec::new();
-    let mut failure: Option<(String, i32, String)> = None;
-    for cmd in &cmds {
-        match run_one(hk, cmd, root, session, deadline) {
-            Ran::Pass => {}
-            Ran::Unknown(why) => unknown.push(why),
-            Ran::Fail(code, text) => {
-                failure = Some((cmd.clone(), code, text));
-                break;
-            }
-        }
-    }
+    let (failure, unknown) = run_all(hk, &cmds, root, session, cfg);
     // Formatters and test runners may have touched files: judge what is
     // there now, so the next stop does not run the same check again.
     let fp = fingerprint(&crate::affected::changed_files(root), &cmds);
@@ -262,8 +354,10 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         );
         if unknown.is_empty() {
             remember(root, None);
+            tally("pass");
             return None;
         }
+        tally("unchecked");
         return Some(json!({
             "systemMessage": format!("hk verify: not checked: {}", unknown.join("; "))
         }));
@@ -279,6 +373,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
             blocks: if give_up { 0 } else { blocks },
         },
     );
+    tally(if give_up { "gave-up" } else { "sent-back" });
     if give_up {
         return Some(json!({
             "systemMessage": format!(

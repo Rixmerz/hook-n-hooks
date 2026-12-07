@@ -409,6 +409,16 @@ fn stop_sends_failing_tests_back_and_then_lets_go() {
     // Fixed: silence again.
     std::fs::write(repo.join("state.txt"), "ok now\n").unwrap();
     assert!(stop_hook(&repo).is_null());
+
+    // The tally counts what the checks found: 2 passes, 1 stop sent back.
+    let stats = Command::new(HK)
+        .args(["verify", "--stats"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("Stop-time checks: 3"), "{stats}");
+    assert!(stats.contains("sent back:   1"), "{stats}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
@@ -449,5 +459,95 @@ fn stop_is_silent_when_verify_is_off() {
     let repo = verify_repo(name, "");
     std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
     assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> String {
+    let mut child = Command::new(HK)
+        .args(["hook", event])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_gets_back_what_the_session_did() {
+    let repo = verify_repo("session-memory", "[commits]\nintent = true\n");
+    let data = repo.parent().unwrap().join("data");
+    let edit = serde_json::json!({
+        "session_id": "m", "cwd": repo, "tool_name": "Edit",
+        "tool_input": {"file_path": repo.join("state.txt"), "old_string": "a", "new_string": "b"},
+    });
+    hook_in(&repo, "post-tool-use", edit);
+    // A failing test run of the same session, through `hk run`.
+    let test = "echo 'test result: FAILED. 1 passed; 2 failed; 0 ignored'; exit 101";
+    let run = Command::new(HK)
+        .args(["run", "--filter", "cargo_test", "--session", "m", "--"])
+        .args(["sh", "-c", test])
+        .env("HK_DATA_DIR", &data)
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(101));
+
+    let start = |source: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "m", "cwd": repo, "source": source}),
+        )
+    };
+    let fresh = start("startup");
+    assert!(!fresh.contains("edited in this session"), "{fresh}");
+    assert!(fresh.contains("commits: one per request"), "{fresh}");
+    assert!(fresh.contains("hk why FILE:LINE"), "{fresh}");
+
+    let after = start("compact");
+    assert!(
+        after.contains("[hk] edited in this session: state.txt"),
+        "{after}"
+    );
+    assert!(after.contains("[hk] last test run: `sh -c"), "{after}");
+    assert!(after.contains("2 failed"), "{after}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn why_reads_the_commit_behind_a_line() {
+    let repo = verify_repo("why", "");
+    let why = |target: &str| {
+        let out = Command::new(HK)
+            .args(["why", target])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, text) = why("state.txt:1");
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains(" init") && text.contains("[1 line(s)]"),
+        "{text}"
+    );
+    assert!(why("state.txt").1.contains(" init"));
+    assert_eq!(why("missing.txt").0, Some(1));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }

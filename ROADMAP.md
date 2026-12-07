@@ -7,8 +7,17 @@
   file again.
 - **Large-file outline.** When a Read targets a very large file, offer an outline
   (symbols plus line ranges) first.
-- **PreCompact summaries.** Keep a compact, structured summary of the session
-  (decisions, files touched, failing tests) so less is lost at compaction.
+- **PreCompact summaries.** Files touched and the last test run are restored
+  after a compaction since v1.9. Decisions are not: they live in the
+  conversation, which hk does not read.
+
+## Done in v1.9
+
+- Verify before stopping: the tests of the changes run at Stop and a failure
+  is sent back (`[verify]`, opt-in); `hk verify`, `hk verify --stats`.
+- Type check of touched TypeScript files outside Deno (incremental `tsc`).
+- Commit intent: bodies in the repo map, `hk why`, `[commits] intent`.
+- Edited files and the last test run restored after a compaction.
 
 ## Done in v1.1
 
