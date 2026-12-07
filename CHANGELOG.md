@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-07
+
 ### Added
 
 - Verify before stopping (`[verify]`, off by default): the Stop hook runs the tests that cover the working tree's changes (`hk affected`, or `verify.commands`) through `hk run` and, when they fail, sends the failures back so the turn goes on. Bounded by `verify.max_blocks` (2) and `verify.timeout_secs` (240); a check that cannot run never holds a stop back. The next SessionStart says when the tree was left failing.
