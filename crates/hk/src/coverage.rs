@@ -75,11 +75,14 @@ fn has_pytest_cov(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// A vitest needs a coverage provider installed next to it; jest has its own.
+/// A vitest needs a coverage provider it can resolve; jest has its own.
 fn can_measure_js(root: &Path, cmd: &str) -> bool {
     if cmd.starts_with("npx vitest ") {
-        let nm = root.join("node_modules/@vitest");
-        nm.join("coverage-v8").is_dir() || nm.join("coverage-istanbul").is_dir()
+        // Node resolves upwards, so a monorepo may hoist it to a parent.
+        root.ancestors().any(|d| {
+            let nm = d.join("node_modules/@vitest");
+            nm.join("coverage-v8").is_dir() || nm.join("coverage-istanbul").is_dir()
+        })
     } else {
         cmd.starts_with("npx jest ")
     }
