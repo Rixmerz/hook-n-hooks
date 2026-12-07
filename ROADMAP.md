@@ -14,7 +14,7 @@
 ## Done in v1.9
 
 - Verify before stopping: the tests of the changes run at Stop and a failure
-  is sent back (`[verify]`, opt-in); `hk verify`, `hk verify --stats`.
+  is sent back (`[verify]`); `hk verify`, `hk verify --stats`.
 - Type check of touched TypeScript files outside Deno (incremental `tsc`).
 - Commit intent: bodies in the repo map, `hk why`, `[commits] intent`.
 - Edited files and the last test run restored after a compaction.

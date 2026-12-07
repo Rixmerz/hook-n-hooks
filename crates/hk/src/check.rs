@@ -1,4 +1,4 @@
-//! PostToolUse type check of one touched file (opt-in, `[check]`).
+//! PostToolUse type check of one touched file (`[check]`).
 //!
 //! Formatting only fixes layout; a type error still reaches Claude at the next
 //! build. This runs the project's checker on the touched file right after the

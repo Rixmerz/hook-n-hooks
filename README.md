@@ -5,8 +5,8 @@ backed by one small Rust binary, `hk`. It cuts the tokens Claude spends reading
 test runs, build errors and package installs. It formats the files Claude edits,
 and it gives Claude a compact map of the repository at session start. It does
 not block any tool call: blocking and safety are what Claude Code's own
-permission modes are for. The one thing it can hold back, and only if you turn
-it on, is a turn that would end with failing tests.
+permission modes are for. The one thing it holds back is a turn that would end
+with failing tests, at most twice in a row, and you can turn that off.
 
 Nothing is hidden without a trace. Whenever output is compacted, the first line
 Claude sees is the path to the full log on your disk. A short output that needs
@@ -20,7 +20,7 @@ stats stay on your machine.
 | **PreToolUse (Bash)** | Rewrites a known command to `hk run -- <cmd>`. `hk run` runs it, saves the full log and prints a compact result. The exit code is kept exactly. |
 | **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome or prettier/eslint, if installed. It reports only the issues it could not fix. |
 | **SessionStart** | Adds a repo map: a 2-level tree, the detected stack, and the resolved build/test/lint commands. |
-| **Stop** (opt-in) | Runs the tests that cover the turn's changes and, if they fail, sends the failures back so the turn goes on. See [Verify before stopping](#verify-before-stopping). |
+| **Stop** | Runs the tests that cover the turn's changes and, if they fail, sends the failures back so the turn goes on. See [Verify before stopping](#verify-before-stopping). |
 
 The Bash filters:
 
@@ -255,8 +255,8 @@ nearer than any `package.json`) it is `deno fmt` instead, and the fixer is
 
 ## Type checking
 
-Formatting fixes layout, not types. With `check.enabled = true`, the touched
-file is also checked right after the edit, and only its errors reach Claude:
+Formatting fixes layout, not types, so the touched file is also checked right
+after the edit, and only its errors reach Claude:
 
 - **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
   format step already ran `deno lint --fix` and reported what it could not fix).
@@ -272,13 +272,13 @@ file is also checked right after the edit, and only its errors reach Claude:
   so only the first run pays for the whole project. A solution-style
   `tsconfig.json` (`"files": []` plus `references`) checks nothing.
 
-It is off by default, because a checker can take seconds per edit. A checker
-that is not installed, or that runs past `check.timeout_secs` (20 by default),
-is skipped without a word.
+It is on without any configuration. A checker that is not installed, or that
+runs past `check.timeout_secs` (20 by default), is skipped without a word. If
+a checker is too slow for a project, set `check.enabled = false` there.
 
 ## Verify before stopping
 
-With `verify.enabled = true`, when Claude is about to end its turn hk runs the
+When Claude is about to end its turn, hk runs the
 tests that cover the files changed in the working tree: the commands of
 [`hk affected`](#run-only-the-tests-a-change-touches), or the ones you list in
 `verify.commands`. Each runs through `hk run`, so the output is compacted and
@@ -296,8 +296,10 @@ the full log is saved.
   the stop back; the notice says it was not checked. Nothing runs when the
   working tree has no changes, or when those changes were already checked.
 
-It is off by default because it is the one hook that changes what Claude does
-rather than what it reads.
+It is on without any configuration, so no project needs an `hk.toml` to get
+it. It is the one hook that changes what Claude does rather than what it
+reads; `verify.enabled = false`, in a project's `.claude/hk.toml` or for every
+project in `~/.config/hk/hk.toml`, turns it off.
 
 `hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
 not checked). `hk verify --stats` counts what the Stop-time checks found; the
@@ -343,17 +345,17 @@ when = "edit"            # or "stop"
 exclude = ["docs/"]
 
 [check]
-enabled = false          # check touched files (deno check/lint, pyright, clippy, tsc)
+enabled = true           # check touched files (deno check/lint, pyright, clippy, tsc)
 timeout_secs = 20        # give up on a checker that runs longer
 
 [verify]
-enabled = false          # at Stop, run the tests of the changes; send failures back
+enabled = true           # at Stop, run the tests of the changes; send failures back
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
 
 [commits]
-intent = false           # SessionStart: ask for the request and its reason in commit bodies
+intent = true            # SessionStart: ask for the request and its reason in commit bodies
 
 [mcp]
 enabled = true
@@ -383,10 +385,10 @@ and build commands. After a compaction only the short version (git, stack, CI)
 is injected, followed by what hk saw the session do and the summary may have
 lost: the files it edited, and how its last test run ended, with its log.
 
-With `[commits] intent = true` the map ends with one line asking for one
-commit per request, with what was asked for and why in the body. That is what
-the `why:` lines and [`hk why`](#why-a-line-is-the-way-it-is) show the next
-session.
+The map ends with one line asking for one commit per request, with what was
+asked for and why in the body. That is what the `why:` lines and
+[`hk why`](#why-a-line-is-the-way-it-is) show the next session. A project with
+its own commit rules turns the line off with `[commits] intent = false`.
 
 ## Stats
 

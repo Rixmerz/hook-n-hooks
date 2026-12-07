@@ -11,13 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Verify before stopping (`[verify]`, off by default): the Stop hook runs the tests that cover the working tree's changes (`hk affected`, or `verify.commands`) through `hk run` and, when they fail, sends the failures back so the turn goes on. Bounded by `verify.max_blocks` (2) and `verify.timeout_secs` (240); a check that cannot run never holds a stop back. The next SessionStart says when the tree was left failing.
+- Verify before stopping (`[verify]`, on by default; `enabled = false` turns it off): the Stop hook runs the tests that cover the working tree's changes (`hk affected`, or `verify.commands`) through `hk run` and, when they fail, sends the failures back so the turn goes on. Bounded by `verify.max_blocks` (2) and `verify.timeout_secs` (240); a check that cannot run never holds a stop back. The next SessionStart says when the tree was left failing.
 - Type check of touched TypeScript files outside Deno (`[check]`): `tsc --noEmit` on the project of the nearest `tsconfig.json`, incremental, with the build info in hk's data folder; only the errors in the touched file are reported.
 - `hk why FILE[:LINE[-LINE]]`: the commits behind a file or a range of its lines, with their message bodies and without trailers.
 - The repo map shows the start of the message body of each of the last 3 commits that has one.
 - `hk verify [DIR]` runs the Stop-time check by hand; `hk verify --stats` counts how the Stop-time checks ended (passed, sent back, gave up, not checked).
 - After a compaction, SessionStart adds the files the session edited and how its last test run ended, with its log.
-- `[commits] intent = true`: the repo map asks for one commit per request, with what was asked for and why in the body.
+- The repo map asks for one commit per request, with what was asked for and why in the body (`[commits] intent = false` turns it off).
 
 ### Fixed
 
@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The edit-time type check (`[check]`) is on by default, so a project needs no `hk.toml` to get it; `enabled = false` turns it off.
 - The Stop hook's timeout is 300 s (was 60 s), to leave room for the verify step.
 
 ## [1.8.0] - 2026-12-06

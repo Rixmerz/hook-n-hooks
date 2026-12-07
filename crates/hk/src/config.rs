@@ -69,7 +69,8 @@ impl Default for Format {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Check {
-    /// Off by default: a type checker can take seconds per edit.
+    /// On by default: an error caught at the edit costs less than one found
+    /// ten edits later. A checker that is missing or slow is skipped.
     pub enabled: bool,
     /// A checker still running after this many seconds is killed and its
     /// result dropped. Keep it under the 30 s timeout of the edit hook.
@@ -79,7 +80,7 @@ pub struct Check {
 impl Default for Check {
     fn default() -> Self {
         Check {
-            enabled: false,
+            enabled: true,
             timeout_secs: 20,
         }
     }
@@ -89,7 +90,8 @@ impl Default for Check {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Verify {
-    /// Off by default: it is the one hook that can send a stop back.
+    /// On by default. It is the one hook that can send a stop back, so it
+    /// is bounded by `max_blocks` and `timeout_secs`.
     pub enabled: bool,
     /// Command lines to run instead of the ones `hk affected` works out,
     /// e.g. `["npm run typecheck", "npm test"]`.
@@ -104,7 +106,7 @@ pub struct Verify {
 impl Default for Verify {
     fn default() -> Self {
         Verify {
-            enabled: false,
+            enabled: true,
             commands: Vec::new(),
             timeout_secs: 240,
             max_blocks: 2,
@@ -113,13 +115,19 @@ impl Default for Verify {
 }
 
 /// How Claude is asked to write commits.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Commits {
     /// SessionStart: ask for one commit per request, with what was asked
-    /// for and why in the body. Off by default: a project may have its own
-    /// commit rules.
+    /// for and why in the body. Turn it off in a project whose own commit
+    /// rules say otherwise.
     pub intent: bool,
+}
+
+impl Default for Commits {
+    fn default() -> Self {
+        Commits { intent: true }
+    }
 }
 
 /// SessionStart audit of MCP servers this project never calls (see
@@ -365,9 +373,9 @@ mod tests {
         assert_eq!(c.limits.max_errors, 5);
         assert_eq!(c.limits.head, 30);
         assert!(c.format.enabled);
-        assert!(!c.check.enabled);
+        assert!(c.check.enabled);
         assert_eq!(c.check.timeout_secs, 20);
-        assert!(!c.verify.enabled);
+        assert!(c.verify.enabled && c.commits.intent);
         assert_eq!((c.verify.timeout_secs, c.verify.max_blocks), (240, 2));
     }
 

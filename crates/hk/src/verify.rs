@@ -1,9 +1,9 @@
-//! Stop-time verification (opt-in, `[verify]`): when Claude stops, run the
+//! Stop-time verification (`[verify]`): when Claude stops, run the
 //! tests that cover what changed and, if they fail, send the failures back
 //! so the turn goes on instead of ending on broken code.
 //!
-//! This is the one place where hk holds Claude back, so it is off by default
-//! and bounded on every side:
+//! This is the one place where hk holds Claude back, so it is bounded on
+//! every side:
 //!
 //! - Nothing runs when the working tree has no changes, or when the changes
 //!   are the ones the last check already judged.
@@ -273,7 +273,7 @@ pub fn stats() -> String {
     );
     let total = pass + back + gave + unchecked;
     if total == 0 {
-        return "No Stop-time checks recorded yet (set `[verify] enabled = true`).".into();
+        return "No Stop-time checks recorded yet.".into();
     }
     format!(
         "Stop-time checks: {total}\n  passed:      {pass}\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"

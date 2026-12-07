@@ -33,7 +33,7 @@ Usage:
       --findRelatedTests, pytest --testmon or importing tests, deno test);
       --run runs them.
   hk verify [DIR] [--stats]
-      Run now what the Stop hook runs with `[verify] enabled = true`: the
+      Run now what the Stop hook runs: the
       tests that cover the changed files (or `verify.commands`). Exit code 0
       when they pass, 1 when they fail, 2 when they could not be checked.
       --stats prints what the Stop-time checks have found so far.

@@ -456,7 +456,7 @@ fn stop_gives_up_after_max_blocks_and_on_timeout() {
 #[test]
 fn stop_is_silent_when_verify_is_off() {
     let name = "verify-off";
-    let repo = verify_repo(name, "");
+    let repo = verify_repo(name, "[verify]\nenabled = false\n");
     std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
     assert!(stop_hook(&repo).is_null());
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -486,7 +486,7 @@ fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> Str
 #[cfg(unix)]
 #[test]
 fn compaction_gets_back_what_the_session_did() {
-    let repo = verify_repo("session-memory", "[commits]\nintent = true\n");
+    let repo = verify_repo("session-memory", "");
     let data = repo.parent().unwrap().join("data");
     let edit = serde_json::json!({
         "session_id": "m", "cwd": repo, "tool_name": "Edit",
