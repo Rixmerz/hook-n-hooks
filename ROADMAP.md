@@ -11,6 +11,11 @@
   last requests are restored after a compaction. Decisions are not: they live
   in the conversation, which hk does not read.
 
+- **Coverage of changed lines beyond Python.** `verify.coverage` reads
+  pytest-cov's report; `crates/hk/src/coverage.rs` keeps the diff parsing and
+  range printing language-neutral so another language adds a `prepare` and an
+  `uncovered` branch.
+
 ## Done in v1.9
 
 - Verify before stopping: the tests of the changes run at Stop and a failure

@@ -291,6 +291,18 @@ the full log is saved.
   silent pass always means tests ran.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them.
+- **Changed lines no test executes (opt-in, Python):** with
+  `verify.coverage = true`, `verify.commands` empty, a pytest command in the
+  plan and `pytest-cov` installed, hk runs that pytest with coverage
+  (`--cov`, never combined with `--testmon`: it runs the selected test files,
+  or the whole suite when none was selected). If the tests pass but some
+  changed lines of a non-test `.py` file were executed by no test, the stop is
+  sent back once with those lines (`src/a.py:12-18, 40`), so the missing test
+  gets written, under the same `max_blocks` bound as a failure. It makes the
+  test run slower. Anything that goes wrong (no `pytest-cov`, unreadable
+  report, git failing) leaves the check as it is without it. The coverage
+  data stays in hk's data folder and is deleted; nothing is written in the
+  project.
 - **Bounded:** a stop is sent back at most `verify.max_blocks` times in a row
   (2 by default). If Claude stops again without having changed a file, the
   stop goes through. Either way you get a one-line notice that the tests still
@@ -308,7 +320,7 @@ project in `~/.config/hk/hk.toml`, turns it off.
 `hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
 not checked). `hk verify --stats` counts what the Stop-time checks found; the
 number to watch is `sent back`, the turns that would have ended on failing
-tests. If it stays at zero for your projects, the check is not earning its
+tests (`uncovered` counts the passes that named lines no test executes). If it stays at zero for your projects, the check is not earning its
 time.
 
 ## Configuration
@@ -357,6 +369,7 @@ enabled = true           # at Stop, run the tests of the changes; send failures 
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
+coverage = false         # Python: name changed lines no test executes (pytest-cov; slower run)
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies

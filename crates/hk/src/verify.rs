@@ -10,6 +10,8 @@
 //! - A stop is sent back at most `verify.max_blocks` times in a row. After
 //!   that, or when Claude stops again without touching a file, the stop goes
 //!   through and the user is told the tests still fail.
+//! - With `verify.coverage`, passing Python tests that execute none of some
+//!   changed lines are sent back the same way (see [`crate::coverage`]).
 //! - A command that cannot start or runs past `verify.timeout_secs` never
 //!   holds a stop back: it is reported and the stop goes through.
 //!
@@ -29,6 +31,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 struct State {
     fingerprint: u64,
     passed: bool,
+    /// The tests passed but ran none of some changed lines (`verify.coverage`).
+    /// Then `passed` is false: the tree is judged, not clean.
+    uncovered: bool,
     /// Stops sent back in a row.
     blocks: u32,
 }
@@ -42,9 +47,12 @@ fn state_file(session: &str) -> PathBuf {
 fn load(session: &str) -> Option<State> {
     let s = std::fs::read_to_string(state_file(session)).ok()?;
     let mut it = s.split_whitespace();
+    let fingerprint = it.next()?.parse().ok()?;
+    let verdict = it.next()?;
     Some(State {
-        fingerprint: it.next()?.parse().ok()?,
-        passed: it.next()? == "pass",
+        fingerprint,
+        passed: verdict == "pass",
+        uncovered: verdict == "uncovered",
         blocks: it.next()?.parse().ok()?,
     })
 }
@@ -54,7 +62,11 @@ fn save(session: &str, st: &State) {
     if let Some(d) = f.parent() {
         let _ = crate::paths::create_private_dir(d);
     }
-    let verdict = if st.passed { "pass" } else { "fail" };
+    let verdict = match (st.passed, st.uncovered) {
+        (true, _) => "pass",
+        (false, true) => "uncovered",
+        (false, false) => "fail",
+    };
     let _ = std::fs::write(f, format!("{} {verdict} {}", st.fingerprint, st.blocks));
 }
 
@@ -130,7 +142,14 @@ enum Ran {
 }
 
 /// Run one command line through `hk run` in `root`, killed at `deadline`.
-fn run_one(hk: &Path, cmd: &str, root: &Path, session: &str, deadline: Instant) -> Ran {
+fn run_one(
+    hk: &Path,
+    cmd: &str,
+    root: &Path,
+    session: &str,
+    deadline: Instant,
+    env: &[(String, String)],
+) -> Ran {
     // `hk run` takes an argv; a line it cannot split goes through the shell.
     let argv = crate::shell::split_words(cmd)
         .filter(|w| !w.is_empty() && !cmd.contains(['|', '&', ';', '<', '>', '$', '`']))
@@ -154,6 +173,7 @@ fn run_one(hk: &Path, cmd: &str, root: &Path, session: &str, deadline: Instant) 
         .current_dir(root)
         .env("NO_COLOR", "1")
         .env("CI", "1")
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -251,11 +271,12 @@ fn run_all(
     root: &Path,
     session: &str,
     cfg: &Config,
+    env: &[(String, String)],
 ) -> (Option<Failure>, Vec<String>) {
     let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
     let mut unknown = Vec::new();
     for cmd in cmds {
-        match run_one(hk, cmd, root, session, deadline) {
+        match run_one(hk, cmd, root, session, deadline, env) {
             Ran::Pass => {}
             Ran::Unknown(why) => unknown.push(why),
             Ran::Fail(code, text) => return (Some((cmd.clone(), code, text)), unknown),
@@ -293,19 +314,20 @@ pub fn stats() -> String {
             .filter(|l| l.ends_with(&format!(" {k}")))
             .count()
     };
-    let (pass, untested, back, gave, unchecked) = (
+    let (pass, untested, back, gave, unchecked, uncovered) = (
         count("pass"),
         count("untested"),
         count("sent-back"),
         count("gave-up"),
         count("unchecked"),
+        count("uncovered"),
     );
-    let total = pass + untested + back + gave + unchecked;
+    let total = pass + untested + back + gave + unchecked + uncovered;
     if total == 0 {
         return "No Stop-time checks recorded yet.".into();
     }
     format!(
-        "Stop-time checks: {total}\n  passed:      {pass}\n  untested:    {untested}  (passed, but no test covers some changed file)\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"
+        "Stop-time checks: {total}\n  passed:      {pass}\n  untested:    {untested}  (passed, but no test covers some changed file)\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)\n  uncovered:   {uncovered}  (tests passed, but no test executes some changed lines; `verify.coverage`)"
     )
 }
 
@@ -326,7 +348,7 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
         println!("No command checks the changed files (set `verify.commands`).");
         return 0;
     }
-    let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg);
+    let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg, &[]);
     for u in &unknown {
         println!("not checked: {u}");
     }
@@ -352,9 +374,19 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if files.is_empty() {
         return None;
     }
-    let (cmds, untested) = commands(root, cfg);
+    let (mut cmds, untested) = commands(root, cfg);
     if cmds.is_empty() && untested.is_empty() {
         return None;
+    }
+    // Opt-in: measure which changed lines the tests execute. Anything that
+    // stops it from working leaves the commands as they are.
+    let cov = if cfg.verify.coverage && cfg.verify.commands.is_empty() {
+        crate::coverage::prepare(root, &cmds, &files, session)
+    } else {
+        None
+    };
+    if let Some(c) = &cov {
+        cmds = c.cmds.clone();
     }
     let note = untested_note(&untested, !cmds.is_empty());
     let fp = fingerprint(&files, &cmds);
@@ -365,6 +397,12 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         if last.passed {
             return None;
         }
+        if last.uncovered {
+            save(session, &State { blocks: 0, ..last });
+            return Some(json!({
+                "systemMessage": "hk verify: no test executes some of this turn's changed lines (see the last stop)."
+            }));
+        }
         // The turn ends here, so the next one starts its own count.
         save(session, &State { blocks: 0, ..last });
         return Some(
@@ -372,16 +410,30 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         );
     }
 
-    let (failure, unknown) = run_all(hk, &cmds, root, session, cfg);
+    let env = cov.as_ref().map(|c| c.env()).unwrap_or_default();
+    let (failure, unknown) = run_all(hk, &cmds, root, session, cfg, &env);
     // Formatters and test runners may have touched files: judge what is
     // there now, so the next stop does not run the same check again.
     let fp = fingerprint(&crate::affected::changed_files(root), &cmds);
     let Some((cmd, code, text)) = failure else {
+        let missed = match (&cov, unknown.is_empty()) {
+            (Some(c), true) => crate::coverage::uncovered(root, &files, c),
+            _ => None,
+        }
+        .filter(|m| !m.is_empty());
+        if let Some(c) = &cov {
+            c.clean();
+        }
+        if let Some(missed) = missed {
+            remember(root, None);
+            return Some(uncovered_stop(session, fp, &last, cfg, &missed));
+        }
         save(
             session,
             &State {
                 fingerprint: fp,
                 passed: true,
+                uncovered: false,
                 blocks: 0,
             },
         );
@@ -395,6 +447,9 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
             "systemMessage": format!("hk verify: not checked: {}", unknown.join("; "))
         }));
     };
+    if let Some(c) = &cov {
+        c.clean();
+    }
     remember(root, Some(&cmd));
     let blocks = last.blocks + 1;
     let give_up = blocks > cfg.verify.max_blocks;
@@ -403,6 +458,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         &State {
             fingerprint: fp,
             passed: false,
+            uncovered: false,
             blocks: if give_up { 0 } else { blocks },
         },
     );
@@ -423,6 +479,44 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
              $ {cmd}\n{text}"
         ),
     }))
+}
+
+/// The tests passed but ran none of `missed`: sent back like a failure, with
+/// the same bound on how often, and judged once like any other tree.
+fn uncovered_stop(
+    session: &str,
+    fp: u64,
+    last: &State,
+    cfg: &Config,
+    missed: &crate::coverage::Lines,
+) -> Value {
+    let blocks = last.blocks + 1;
+    let give_up = blocks > cfg.verify.max_blocks;
+    save(
+        session,
+        &State {
+            fingerprint: fp,
+            passed: false,
+            uncovered: true,
+            blocks: if give_up { 0 } else { blocks },
+        },
+    );
+    tally("uncovered");
+    let lines = crate::coverage::describe(missed);
+    if give_up {
+        return json!({
+            "systemMessage": format!(
+                "hk verify: the tests pass, but no test executes these changed lines: {lines}. Letting the turn end."
+            )
+        });
+    }
+    json!({
+        "decision": "block",
+        "reason": format!(
+            "hk verify: the tests pass, but no test executes these changed lines: {lines}. \
+             Add a test that covers them, or say why they need none."
+        ),
+    })
 }
 
 #[cfg(test)]

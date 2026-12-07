@@ -659,3 +659,74 @@ fn repo_map_says_how_to_start_the_app() {
     assert!(out.contains("test=`"), "{out}");
     assert!(!out.contains("run=`"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn stop_names_changed_lines_no_test_executes() {
+    // Needs pytest and pytest-cov; where they are missing there is nothing to test.
+    let has = |m: &str| {
+        Command::new("python3")
+            .args(["-c", &format!("import {m}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has("pytest") || !has("pytest_cov") {
+        return;
+    }
+    let repo = verify_repo("verify-coverage", "[verify]\ncoverage = true\n");
+    let data = repo.parent().unwrap().join("data");
+    std::fs::write(
+        repo.join("calc.py"),
+        "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n",
+    )
+    .unwrap();
+    let test = "from calc import add, sub\n\n\ndef test_add():\n    assert add(1, 2) == 3\n";
+    std::fs::write(repo.join("test_calc.py"), test).unwrap();
+
+    // The tests pass, but nothing runs `sub`: sent back with the exact lines.
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("no test executes these changed lines: calc.py:6"),
+        "{reason}"
+    );
+    assert!(reason.contains("Add a test that covers them"), "{reason}");
+
+    // Nothing is left in the project, nor in the data folder.
+    assert!(!repo.join(".coverage").exists());
+    let left: Vec<_> = std::fs::read_dir(data.join("verify"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("cov"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // The same tree again is already judged: the stop goes through, said once.
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("no test executes"),
+        "{v}"
+    );
+
+    // The missing test is written: silent pass.
+    let both = format!("{test}\n\ndef test_sub():\n    assert sub(3, 1) == 2\n");
+    std::fs::write(repo.join("test_calc.py"), both).unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.is_null(), "{v}");
+    assert!(!repo.join(".coverage").exists());
+
+    let stats = Command::new(HK)
+        .args(["verify", "--stats"])
+        .env("HK_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("uncovered:   1"), "{stats}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

@@ -6,6 +6,7 @@ pub mod affected;
 pub mod check;
 pub mod config;
 pub mod context;
+pub mod coverage;
 pub mod disk;
 pub mod doctor;
 pub mod filters;
