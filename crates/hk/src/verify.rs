@@ -18,6 +18,12 @@
 //! The commands are `verify.commands` when set, else those of
 //! [`crate::affected`]. Each runs through `hk run`, so its full log is saved
 //! and its output is compacted like any other test run.
+//!
+//! `verify.also` adds project-specific checks that run after those commands
+//! (even when none applies to the change), without coverage. Exit 1 means the
+//! check failed and is sent back like a test failure; any other non-zero exit
+//! or a command that cannot start means it could not run, which is reported
+//! and never holds the stop back.
 
 use crate::config::Config;
 use serde_json::{json, Value};
@@ -141,6 +147,16 @@ enum Ran {
     Unknown(String),
 }
 
+/// How an `also` command's result counts: only exit 1 is a failed check. Any
+/// other code (2 is what such tools use for "could not run") is not a verdict.
+fn also_verdict(r: Ran, cmd: &str) -> Ran {
+    match r {
+        Ran::Fail(1, text) => Ran::Fail(1, text),
+        Ran::Fail(code, _) => Ran::Unknown(format!("`{cmd}` could not run (exit {code})")),
+        other => other,
+    }
+}
+
 /// Run one command line through `hk run` in `root`, killed at `deadline`.
 fn run_one(
     hk: &Path,
@@ -260,11 +276,13 @@ fn untested_note(untested: &[String], compiled: bool) -> Option<String> {
     ))
 }
 
-/// A failed command with its exit code and compacted output.
-type Failure = (String, i32, String);
+/// A failed command with its exit code and compacted output, and whether it
+/// is a `verify.also` check rather than a test command.
+type Failure = (String, i32, String, bool);
 
-/// Run the commands in order, stopping at the first failure. Returns it,
-/// and the commands whose result is not known.
+/// Run the commands in order, stopping at the first failure, then, if none
+/// failed, the `verify.also` checks (without `env`). Returns the failure,
+/// and the commands whose result is not known. All share one time budget.
 fn run_all(
     hk: &Path,
     cmds: &[String],
@@ -279,10 +297,24 @@ fn run_all(
         match run_one(hk, cmd, root, session, deadline, env) {
             Ran::Pass => {}
             Ran::Unknown(why) => unknown.push(why),
-            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text)), unknown),
+            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text, false)), unknown),
+        }
+    }
+    for cmd in &cfg.verify.also {
+        match also_verdict(run_one(hk, cmd, root, session, deadline, &[]), cmd) {
+            Ran::Pass => {}
+            Ran::Unknown(why) => unknown.push(why),
+            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text, true)), unknown),
         }
     }
     (None, unknown)
+}
+
+/// Everything that decides what a check runs, for the fingerprint.
+fn all_commands(cmds: &[String], cfg: &Config) -> Vec<String> {
+    let mut all = cmds.to_vec();
+    all.extend(cfg.verify.also.iter().cloned());
+    all
 }
 
 fn tally_file() -> PathBuf {
@@ -344,7 +376,7 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
     if let Some(n) = untested_note(&untested, !cmds.is_empty()) {
         println!("{n}");
     }
-    if cmds.is_empty() {
+    if cmds.is_empty() && cfg.verify.also.is_empty() {
         println!("No command checks the changed files (set `verify.commands`).");
         return 0;
     }
@@ -353,12 +385,12 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
         println!("not checked: {u}");
     }
     match failure {
-        Some((cmd, _, text)) => {
+        Some((cmd, _, text, _)) => {
             println!("$ {cmd}\n{text}");
             1
         }
         None if unknown.is_empty() => {
-            println!("✓ {}", cmds.join(" && "));
+            println!("✓ {}", all_commands(&cmds, cfg).join(" && "));
             0
         }
         None => 2,
@@ -375,7 +407,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         return None;
     }
     let (mut cmds, untested) = commands(root, cfg);
-    if cmds.is_empty() && untested.is_empty() {
+    if cmds.is_empty() && untested.is_empty() && cfg.verify.also.is_empty() {
         return None;
     }
     // Opt-in: measure which changed lines the tests execute. Anything that
@@ -389,7 +421,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         cmds = c.cmds.clone();
     }
     let note = untested_note(&untested, !cmds.is_empty());
-    let fp = fingerprint(&files, &cmds);
+    let fp = fingerprint(&files, &all_commands(&cmds, cfg));
     let last = load(session).unwrap_or_default();
     if last.fingerprint == fp {
         // Judged already. A failure Claude did not act on is the user's to
@@ -405,8 +437,13 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         }
         // The turn ends here, so the next one starts its own count.
         save(session, &State { blocks: 0, ..last });
+        let what = if cfg.verify.also.is_empty() {
+            "tests"
+        } else {
+            "checks"
+        };
         return Some(
-            json!({ "systemMessage": "hk verify: the tests of this turn's changes still fail." }),
+            json!({ "systemMessage": format!("hk verify: the {what} of this turn's changes still fail.") }),
         );
     }
 
@@ -414,8 +451,11 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     let (failure, unknown) = run_all(hk, &cmds, root, session, cfg, &env);
     // Formatters and test runners may have touched files: judge what is
     // there now, so the next stop does not run the same check again.
-    let fp = fingerprint(&crate::affected::changed_files(root), &cmds);
-    let Some((cmd, code, text)) = failure else {
+    let fp = fingerprint(
+        &crate::affected::changed_files(root),
+        &all_commands(&cmds, cfg),
+    );
+    let Some((cmd, code, text, is_also)) = failure else {
         let missed = match (&cov, unknown.is_empty()) {
             (Some(c), true) => crate::coverage::uncovered(root, &files, c),
             _ => None,
@@ -471,13 +511,16 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
             )
         }));
     }
+    let what = if is_also {
+        "a check configured in `verify.also` fails after this turn's changes. Fix the cause, or \
+         say plainly why it cannot pass yet; do not weaken the check to get past this."
+    } else {
+        "the tests covering this turn's changes fail. Fix the cause, or say \
+         plainly why they cannot pass yet; do not weaken or skip a test to get past this."
+    };
     Some(json!({
         "decision": "block",
-        "reason": format!(
-            "hk verify: the tests covering this turn's changes fail. Fix the cause, or say \
-             plainly why they cannot pass yet; do not weaken or skip a test to get past this.\n\
-             $ {cmd}\n{text}"
-        ),
+        "reason": format!("hk verify: {what}\n$ {cmd}\n{text}"),
     }))
 }
 
@@ -537,6 +580,24 @@ mod tests {
         std::fs::write(&f, "longer").unwrap();
         assert_ne!(a, fingerprint(&[f], &cmds));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn also_fails_only_on_exit_one() {
+        assert!(matches!(also_verdict(Ran::Pass, "c"), Ran::Pass));
+        assert!(matches!(
+            also_verdict(Ran::Fail(1, "out".into()), "c"),
+            Ran::Fail(1, t) if t == "out"
+        ));
+        for code in [2, 3, 126, 255] {
+            assert!(
+                matches!(also_verdict(Ran::Fail(code, "x".into()), "c"), Ran::Unknown(w) if w.contains(&format!("exit {code}")))
+            );
+        }
+        assert!(matches!(
+            also_verdict(Ran::Unknown("u".into()), "c"),
+            Ran::Unknown(w) if w == "u"
+        ));
     }
 
     #[test]

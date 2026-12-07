@@ -96,6 +96,10 @@ pub struct Verify {
     /// Command lines to run instead of the ones `hk affected` works out,
     /// e.g. `["npm run typecheck", "npm test"]`.
     pub commands: Vec<String>,
+    /// Extra command lines run after the tests passed (or when none applies),
+    /// without coverage. Exit 1 sends the stop back; any other failure to run
+    /// is reported and never blocks.
+    pub also: Vec<String>,
     /// All commands together must end within this many seconds; past it the
     /// stop goes through unchecked. Keep it under the Stop hook's timeout.
     pub timeout_secs: u64,
@@ -113,6 +117,7 @@ impl Default for Verify {
         Verify {
             enabled: true,
             commands: Vec::new(),
+            also: Vec::new(),
             timeout_secs: 240,
             max_blocks: 2,
             coverage: false,
