@@ -730,3 +730,90 @@ fn stop_names_changed_lines_no_test_executes() {
     assert!(stats.contains("uncovered:   1"), "{stats}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// The coverage flow for a JS/TS runner: the first stop names the unrun
+/// changed line, the second says it once more, adding the test passes.
+/// `HK_TEST_JS_MODULES` must name a `node_modules` folder holding the runner
+/// (and `@vitest/coverage-v8` for vitest); without it there is nothing to test.
+#[cfg(unix)]
+fn js_coverage_flow(name: &str, pkg: &str, src: (&str, &str, u32), test: (&str, &str, &str)) {
+    let Some(modules) = std::env::var_os("HK_TEST_JS_MODULES").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if !modules.is_dir() {
+        return;
+    }
+    let repo = verify_repo(name, "[verify]\ncoverage = true\n");
+    let data = repo.parent().unwrap().join("data");
+    std::os::unix::fs::symlink(&modules, repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    std::fs::write(repo.join("package.json"), pkg).unwrap();
+    std::fs::write(repo.join(src.0), src.1).unwrap();
+    let (test_name, first, both) = test;
+    std::fs::write(repo.join(test_name), first).unwrap();
+
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!(
+            "no test executes these changed lines: {}:6",
+            src.0
+        )),
+        "{reason}"
+    );
+
+    // Nothing is left in the project (no coverage folder), nor in the data folder.
+    assert!(!repo.join("coverage").exists());
+    let left: Vec<_> = std::fs::read_dir(data.join("verify"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("cov"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    std::fs::write(repo.join(test_name), both).unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.is_null(), "{v}");
+    assert!(!repo.join("coverage").exists());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_names_changed_lines_no_vitest_test_executes() {
+    js_coverage_flow(
+        "verify-coverage-vitest",
+        "{\"devDependencies\":{\"vitest\":\"*\"}}\n",
+        (
+            "calc.ts",
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n\nexport function sub(a: number, b: number) {\n  return a - b;\n}\n",
+            6,
+        ),
+        (
+            "calc.test.ts",
+            "import { test, expect } from 'vitest';\nimport { add } from './calc';\ntest('add', () => { expect(add(1, 2)).toBe(3); });\n",
+            "import { test, expect } from 'vitest';\nimport { add, sub } from './calc';\ntest('add', () => { expect(add(1, 2)).toBe(3); });\ntest('sub', () => { expect(sub(3, 1)).toBe(2); });\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_names_changed_lines_no_jest_test_executes() {
+    js_coverage_flow(
+        "verify-coverage-jest",
+        "{\"devDependencies\":{\"jest\":\"*\"},\"jest\":{\"coverageThreshold\":{\"global\":{\"lines\":100}}}}\n",
+        (
+            "calc.js",
+            "exports.add = (a, b) => {\n  return a + b;\n};\nexports.sub = (a, b) => {\n  return a - b;\n};\n",
+            5,
+        ),
+        (
+            "calc.test.js",
+            "const { add } = require('./calc');\ntest('add', () => expect(add(1, 2)).toBe(3));\n",
+            "const { add, sub } = require('./calc');\ntest('add', () => expect(add(1, 2)).toBe(3));\ntest('sub', () => expect(sub(3, 1)).toBe(2));\n",
+        ),
+    );
+}

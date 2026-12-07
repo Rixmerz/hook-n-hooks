@@ -89,6 +89,17 @@ is waiting for the user. Commands run through `hk run` in their own process
 group, with their output in a file, so a time limit can end the whole tree of
 processes and nothing blocks on a full pipe.
 
+With `verify.coverage` (`coverage.rs`), `prepare` rewrites the pytest,
+vitest and jest commands of the plan to also write a report into hk's data
+folder: coverage.py JSON for pytest-cov, Istanbul `coverage-final.json` for
+vitest (needs `@vitest/coverage-v8` or `-istanbul`) and jest, with project
+coverage thresholds set to zero so measuring cannot fail a passing run. When
+the tests pass, `uncovered` intersects the changed lines (`git diff -U0
+HEAD`, every line of an untracked file) of non-test source files with the
+lines the report says never ran; a file absent from the report is skipped.
+A project with both languages is measured for both. The reports are deleted
+afterwards and any failure leaves the stop as it would be without coverage.
+
 ### Input
 
 - Common fields: `session_id`, `transcript_path`, `cwd`, `permission_mode`,

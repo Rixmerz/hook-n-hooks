@@ -10,7 +10,7 @@
 //! - A stop is sent back at most `verify.max_blocks` times in a row. After
 //!   that, or when Claude stops again without touching a file, the stop goes
 //!   through and the user is told the tests still fail.
-//! - With `verify.coverage`, passing Python tests that execute none of some
+//! - With `verify.coverage`, passing Python, vitest or jest tests that execute none of some
 //!   changed lines are sent back the same way (see [`crate::coverage`]).
 //! - A command that cannot start or runs past `verify.timeout_secs` never
 //!   holds a stop back: it is reported and the stop goes through.
