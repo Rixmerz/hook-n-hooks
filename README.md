@@ -387,7 +387,10 @@ and `src/`, `tests/` and friends list up to 40 entries. A folder that only
 groups repositories gets one line per repository instead: branch, stack, test
 and build commands. After a compaction only the short version (git, stack, CI)
 is injected, followed by what hk saw the session do and the summary may have
-lost: the files it edited, and how its last test run ended, with its log.
+lost: the files it edited, how its last test run ended, with its log, and what
+the user asked (the last 8 prompts, each cut to 600 characters, secrets masked;
+slash commands and prompts under 4 characters are skipped). They are kept
+privately in hk's data folder for a week, only while `[session_start]` is on.
 
 The map ends with one line asking for one commit per request, with what was
 asked for and why in the body. That is what the `why:` lines and

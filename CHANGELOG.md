@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- After a compaction, SessionStart also hands back what the user asked in the session: the last 8 prompts, oldest first, each cut to 600 characters and with secrets masked. Slash commands and prompts under 4 characters are not kept. Recorded at UserPromptSubmit whether or not `[suggest]` is on, under `[session_start]`.
+
 ## [1.9.0] - 2026-12-07
 
 ### Added

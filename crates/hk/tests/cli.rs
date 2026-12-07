@@ -583,3 +583,55 @@ fn stop_checks_that_untested_files_compile_and_says_so() {
     assert!(stop_hook(&repo).is_null());
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn compaction_gets_back_what_the_user_asked() {
+    let repo = verify_repo("session-prompts", "");
+    let data = repo.parent().unwrap().join("data");
+    let say = |p: &str| {
+        hook_in(
+            &repo,
+            "user-prompt-submit",
+            serde_json::json!({"session_id": "p", "cwd": repo, "prompt": p}),
+        )
+    };
+    say("add a retry to the uploader\nand keep the api_key=abcd1234efgh5678 out of logs");
+    say("/compact");
+    say("ok");
+    say("now write the docs");
+    // Recorded privately, with the secret masked.
+    let f = data.join("session/p.prompts");
+    let raw = std::fs::read_to_string(&f).unwrap();
+    assert!(!raw.contains("abcd1234efgh5678"), "{raw}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(f.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+    let start = |source: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "p", "cwd": repo, "source": source}),
+        )
+    };
+    let fresh = start("startup");
+    assert!(!fresh.contains("what the user asked"), "{fresh}");
+    let after = start("compact");
+    assert!(
+        after.contains("[hk] what the user asked in this session (verbatim, cut):"),
+        "{after}"
+    );
+    let a = after.find("add a retry to the uploader and keep").unwrap();
+    let b = after.find("  - now write the docs").unwrap();
+    assert!(a < b, "{after}");
+    assert!(
+        !after.contains("/compact") && !after.contains("  - ok"),
+        "{after}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

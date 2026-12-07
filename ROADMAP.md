@@ -7,9 +7,9 @@
   file again.
 - **Large-file outline.** When a Read targets a very large file, offer an outline
   (symbols plus line ranges) first.
-- **PreCompact summaries.** Files touched and the last test run are restored
-  after a compaction since v1.9. Decisions are not: they live in the
-  conversation, which hk does not read.
+- **PreCompact summaries.** Files touched, the last test run and the user's
+  last requests are restored after a compaction. Decisions are not: they live
+  in the conversation, which hk does not read.
 
 ## Done in v1.9
 
