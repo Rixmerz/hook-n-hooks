@@ -428,6 +428,17 @@ fn session_of(input: &Value) -> String {
     )
 }
 
+/// UserPromptSubmit: remember what the user asked, for the note after a
+/// compaction. Independent of `[suggest]`.
+pub fn note_prompt(input: &Value) {
+    if !Config::load(&cwd_of(input)).session_start.enabled {
+        return;
+    }
+    if let Some(p) = input.get("prompt").and_then(Value::as_str) {
+        crate::session::note_prompt(&session_of(input), p);
+    }
+}
+
 /// Stop: with `format.when = "stop"`, format every file touched this turn;
 /// then, with `verify.enabled`, run the tests that cover the changes and
 /// send a failure back (see [`crate::verify`]).

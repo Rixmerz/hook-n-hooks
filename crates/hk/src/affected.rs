@@ -144,7 +144,7 @@ fn js(files: &[PathBuf], root: &Path) -> Option<String> {
     }
 }
 
-fn is_test_file(p: &Path) -> bool {
+pub(crate) fn is_test_file(p: &Path) -> bool {
     let s = stem(p);
     s.starts_with("test_")
         || s.ends_with("_test")
@@ -228,6 +228,17 @@ fn has_testmon(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// The pytest files `hk affected` would run for the changes: the changed
+/// test files and those that import a changed module, relative to `root`.
+pub fn pytest_selection(files: &[PathBuf], root: &Path) -> Vec<String> {
+    rel(
+        &tests_by_name(files, root, &["py"])
+            .iter()
+            .collect::<Vec<_>>(),
+        root,
+    )
+}
+
 fn python(files: &[PathBuf], root: &Path) -> Option<String> {
     if !files.iter().any(|f| ext(f) == "py") {
         return None;
@@ -284,7 +295,7 @@ fn rel(files: &[&PathBuf], root: &Path) -> Vec<String> {
 }
 
 /// Paths go into a shell line: quote the ones that need it.
-fn quoted(paths: &[String]) -> String {
+pub(crate) fn quoted(paths: &[String]) -> String {
     paths
         .iter()
         .map(|p| {

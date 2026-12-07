@@ -464,6 +464,7 @@ fn hook_cmd(event: Option<&str>) -> i32 {
             }
         }
         Some("user-prompt-submit") => {
+            hook::note_prompt(&input);
             let cwd = input["cwd"].as_str().map(std::path::PathBuf::from);
             let prompt = input["prompt"].as_str().unwrap_or("");
             if let Some(dir) = cwd.filter(|d| hk::config::Config::load(d).suggest.enabled) {

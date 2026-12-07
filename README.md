@@ -291,6 +291,18 @@ the full log is saved.
   silent pass always means tests ran.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them.
+- **Changed lines no test executes (opt-in, Python):** with
+  `verify.coverage = true`, `verify.commands` empty, a pytest command in the
+  plan and `pytest-cov` installed, hk runs that pytest with coverage
+  (`--cov`, never combined with `--testmon`: it runs the selected test files,
+  or the whole suite when none was selected). If the tests pass but some
+  changed lines of a non-test `.py` file were executed by no test, the stop is
+  sent back once with those lines (`src/a.py:12-18, 40`), so the missing test
+  gets written, under the same `max_blocks` bound as a failure. It makes the
+  test run slower. Anything that goes wrong (no `pytest-cov`, unreadable
+  report, git failing) leaves the check as it is without it. The coverage
+  data stays in hk's data folder and is deleted; nothing is written in the
+  project.
 - **Bounded:** a stop is sent back at most `verify.max_blocks` times in a row
   (2 by default). If Claude stops again without having changed a file, the
   stop goes through. Either way you get a one-line notice that the tests still
@@ -308,7 +320,7 @@ project in `~/.config/hk/hk.toml`, turns it off.
 `hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
 not checked). `hk verify --stats` counts what the Stop-time checks found; the
 number to watch is `sent back`, the turns that would have ended on failing
-tests. If it stays at zero for your projects, the check is not earning its
+tests (`uncovered` counts the passes that named lines no test executes). If it stays at zero for your projects, the check is not earning its
 time.
 
 ## Configuration
@@ -357,6 +369,7 @@ enabled = true           # at Stop, run the tests of the changes; send failures 
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
+coverage = false         # Python: name changed lines no test executes (pytest-cov; slower run)
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies
@@ -380,14 +393,21 @@ At session start hk injects: the git branch, how far it is ahead of or behind
 its upstream, uncommitted files and the last 3 commits, each with the start of
 its message body when it has one, since that is where the reason for a change
 is written (and, in a linked worktree, which checkout it belongs to); the stack and its build/test/lint
-commands; what CI really runs (`bitbucket-pipelines.yml`, `.gitlab-ci.yml`,
+commands, plus `run=` when the manifest makes the command that starts the app
+certain (`scripts.dev`, else `scripts.start`, with the project's package
+manager; `cargo run` for a root package with a `src/main.rs` or a `[[bin]]`;
+`python manage.py runserver` when `manage.py` exists; `deno task dev`), and
+nothing when it does not; what CI really runs (`bitbucket-pipelines.yml`, `.gitlab-ci.yml`,
 GitHub workflows); and a 2-level tree. Dot directories that the root
 `.gitignore` lists (tool state) and SQLite or lock side files are left out,
 and `src/`, `tests/` and friends list up to 40 entries. A folder that only
 groups repositories gets one line per repository instead: branch, stack, test
 and build commands. After a compaction only the short version (git, stack, CI)
 is injected, followed by what hk saw the session do and the summary may have
-lost: the files it edited, and how its last test run ended, with its log.
+lost: the files it edited, how its last test run ended, with its log, and what
+the user asked (the last 8 prompts, each cut to 600 characters, secrets masked;
+slash commands and prompts under 4 characters are skipped). They are kept
+privately in hk's data folder for a week, only while `[session_start]` is on.
 
 The map ends with one line asking for one commit per request, with what was
 asked for and why in the body. That is what the `why:` lines and

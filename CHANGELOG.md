@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `[verify] coverage = true` (off by default; it makes the test run slower): after Python tests pass, the Stop hook says which changed lines no test executes (pytest-cov, with the report and data file in hk's data folder, none in the project) and sends the stop back once, under `max_blocks`, so the missing test gets written. Counted as `uncovered` in `hk verify --stats`. Anything that fails leaves the check as it was.
+- The repo map shows `run=` next to build/test/lint when the command that starts the app is certain: `scripts.dev` (else `scripts.start`) with the project's package manager, `cargo run` for a root package with a binary, `python manage.py runserver` for Django, `deno task dev`. Nothing is printed when unsure.
+- After a compaction, SessionStart also hands back what the user asked in the session: the last 8 prompts, oldest first, each cut to 600 characters and with secrets masked. Slash commands and prompts under 4 characters are not kept. Recorded at UserPromptSubmit whether or not `[suggest]` is on, under `[session_start]`.
+
 ## [1.9.0] - 2026-12-07
 
 ### Added

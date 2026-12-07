@@ -3,14 +3,20 @@
 //! ended. After a compaction the summary Claude is left with may have lost
 //! both, and they are facts hk already saw go by.
 //!
-//! Two small files per session under `<data>/session/`, deleted after a
-//! week.
+//! Small files per session under `<data>/session/`: edited files, last test
+//! run and the user's last requests (`.prompts`). `prune` deletes whatever
+//! was not written to for a week, whatever its extension.
 
 use std::path::{Path, PathBuf};
 
 const KEEP_SECS: u64 = 7 * 86_400;
 /// Edited files named in the note before `+N more`.
 const MAX_FILES: usize = 12;
+/// Requests kept per session, and the characters kept of each.
+const MAX_PROMPTS: usize = 8;
+const PROMPT_CHARS: usize = 600;
+/// Shorter prompts ("ok", "go") carry no intent.
+const MIN_PROMPT_CHARS: usize = 4;
 
 fn dir() -> PathBuf {
     crate::paths::data_dir().join("session")
@@ -37,6 +43,51 @@ pub fn note_edit(session: &str, path: &Path) {
         list.push('\n');
         write(&f, &list);
     }
+}
+
+/// One prompt as a single masked line cut to [`PROMPT_CHARS`], or `None` for
+/// one that carries no intent: very short, or a slash command. Secrets are
+/// masked per line before the cut, so a cut cannot leave half of one.
+fn prompt_record(prompt: &str) -> Option<String> {
+    let t = prompt.trim();
+    if t.chars().count() < MIN_PROMPT_CHARS || t.starts_with('/') {
+        return None;
+    }
+    let masked: Vec<String> = t
+        .lines()
+        .map(|l| crate::redact::line(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let one = masked.join(" ");
+    Some(if one.chars().count() > PROMPT_CHARS {
+        let mut cut: String = one.chars().take(PROMPT_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        one
+    })
+}
+
+/// `records` (one per line) with `new` appended, keeping the last
+/// [`MAX_PROMPTS`].
+fn push_record(records: &str, new: &str) -> String {
+    let mut all: Vec<&str> = records.lines().filter(|l| !l.is_empty()).collect();
+    all.push(new);
+    let from = all.len().saturating_sub(MAX_PROMPTS);
+    let mut out = all[from..].join("\n");
+    out.push('\n');
+    out
+}
+
+/// Record what the user asked in `session`, so it can be handed back after
+/// a compaction.
+pub fn note_prompt(session: &str, prompt: &str) {
+    let Some(rec) = prompt_record(prompt) else {
+        return;
+    };
+    let f = file(session, "prompts");
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    write(&f, &push_record(&old, &rec));
 }
 
 /// Record a test run: its command, the first line of its summary and, when
@@ -84,6 +135,15 @@ pub fn resume_note(session: &str, root: &Path) -> Option<String> {
             out.push('\n');
         }
     }
+    if let Ok(t) = std::fs::read_to_string(file(session, "prompts")) {
+        let asked: Vec<&str> = t.lines().filter(|l| !l.is_empty()).collect();
+        if !asked.is_empty() {
+            out.push_str("[hk] what the user asked in this session (verbatim, cut):\n");
+            for a in asked {
+                out.push_str(&format!("  - {a}\n"));
+            }
+        }
+    }
     (!out.is_empty()).then_some(out)
 }
 
@@ -103,5 +163,49 @@ pub fn prune() {
         if old {
             let _ = std::fs::remove_file(e.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_short_prompts_and_slash_commands() {
+        assert_eq!(prompt_record("ok"), None);
+        assert_eq!(prompt_record("  go "), None);
+        assert_eq!(prompt_record("/compact now please"), None);
+        assert_eq!(prompt_record("fix the login"), Some("fix the login".into()));
+    }
+
+    #[test]
+    fn collapses_lines_and_masks_secrets_before_cutting() {
+        let r = prompt_record("deploy it\n\nwith password=hunter2hunter2\nthen test").unwrap();
+        assert!(!r.contains('\n') && !r.contains("hunter2"), "{r}");
+        assert!(
+            r.starts_with("deploy it with ") && r.ends_with("then test"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn cuts_long_prompts() {
+        let r = prompt_record(&"x".repeat(2000)).unwrap();
+        assert_eq!(r.chars().count(), PROMPT_CHARS);
+        assert!(r.ends_with('…'));
+        let multi = prompt_record(&"é".repeat(700)).unwrap();
+        assert_eq!(multi.chars().count(), PROMPT_CHARS);
+    }
+
+    #[test]
+    fn keeps_the_last_eight_oldest_first() {
+        let mut recs = String::new();
+        for i in 0..11 {
+            recs = push_record(&recs, &format!("request {i}"));
+        }
+        let lines: Vec<&str> = recs.lines().collect();
+        assert_eq!(lines.len(), MAX_PROMPTS);
+        assert_eq!(lines[0], "request 3");
+        assert_eq!(lines[7], "request 10");
     }
 }

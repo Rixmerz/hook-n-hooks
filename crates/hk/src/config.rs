@@ -101,6 +101,10 @@ pub struct Verify {
     pub timeout_secs: u64,
     /// A stop is sent back at most this many times in a row.
     pub max_blocks: u32,
+    /// Off by default. After passing Python tests, say which changed lines
+    /// no test executes (needs `pytest-cov`). It makes the test run slower:
+    /// pytest then runs with coverage and without `--testmon`.
+    pub coverage: bool,
 }
 
 impl Default for Verify {
@@ -110,6 +114,7 @@ impl Default for Verify {
             commands: Vec::new(),
             timeout_secs: 240,
             max_blocks: 2,
+            coverage: false,
         }
     }
 }

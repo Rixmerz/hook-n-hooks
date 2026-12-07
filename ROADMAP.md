@@ -7,9 +7,14 @@
   file again.
 - **Large-file outline.** When a Read targets a very large file, offer an outline
   (symbols plus line ranges) first.
-- **PreCompact summaries.** Files touched and the last test run are restored
-  after a compaction since v1.9. Decisions are not: they live in the
-  conversation, which hk does not read.
+- **PreCompact summaries.** Files touched, the last test run and the user's
+  last requests are restored after a compaction. Decisions are not: they live
+  in the conversation, which hk does not read.
+
+- **Coverage of changed lines beyond Python.** `verify.coverage` reads
+  pytest-cov's report; `crates/hk/src/coverage.rs` keeps the diff parsing and
+  range printing language-neutral so another language adds a `prepare` and an
+  `uncovered` branch.
 
 ## Done in v1.9
 

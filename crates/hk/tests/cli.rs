@@ -583,3 +583,150 @@ fn stop_checks_that_untested_files_compile_and_says_so() {
     assert!(stop_hook(&repo).is_null());
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn compaction_gets_back_what_the_user_asked() {
+    let repo = verify_repo("session-prompts", "");
+    let data = repo.parent().unwrap().join("data");
+    let say = |p: &str| {
+        hook_in(
+            &repo,
+            "user-prompt-submit",
+            serde_json::json!({"session_id": "p", "cwd": repo, "prompt": p}),
+        )
+    };
+    say("add a retry to the uploader\nand keep the api_key=abcd1234efgh5678 out of logs");
+    say("/compact");
+    say("ok");
+    say("now write the docs");
+    // Recorded privately, with the secret masked.
+    let f = data.join("session/p.prompts");
+    let raw = std::fs::read_to_string(&f).unwrap();
+    assert!(!raw.contains("abcd1234efgh5678"), "{raw}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(f.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+    let start = |source: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "p", "cwd": repo, "source": source}),
+        )
+    };
+    let fresh = start("startup");
+    assert!(!fresh.contains("what the user asked"), "{fresh}");
+    let after = start("compact");
+    assert!(
+        after.contains("[hk] what the user asked in this session (verbatim, cut):"),
+        "{after}"
+    );
+    let a = after.find("add a retry to the uploader and keep").unwrap();
+    let b = after.find("  - now write the docs").unwrap();
+    assert!(a < b, "{after}");
+    assert!(
+        !after.contains("/compact") && !after.contains("  - ok"),
+        "{after}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[test]
+fn repo_map_says_how_to_start_the_app() {
+    let root = std::env::temp_dir().join(format!("hk-run-cmd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"dev":"vite","test":"vitest"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    let cwd = root.to_string_lossy().replace('\\', "\\\\");
+    let (code, out) = hook("session-start", &format!(r#"{{"cwd":"{cwd}"}}"#));
+    assert_eq!(code, 0);
+    assert!(out.contains("run=`pnpm run dev`"), "{out}");
+
+    // No dev or start script: nothing is guessed.
+    std::fs::write(root.join("package.json"), r#"{"scripts":{"test":"x"}}"#).unwrap();
+    let (_, out) = hook("session-start", &format!(r#"{{"cwd":"{cwd}"}}"#));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(out.contains("test=`"), "{out}");
+    assert!(!out.contains("run=`"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_names_changed_lines_no_test_executes() {
+    // Needs pytest and pytest-cov; where they are missing there is nothing to test.
+    let has = |m: &str| {
+        Command::new("python3")
+            .args(["-c", &format!("import {m}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has("pytest") || !has("pytest_cov") {
+        return;
+    }
+    let repo = verify_repo("verify-coverage", "[verify]\ncoverage = true\n");
+    let data = repo.parent().unwrap().join("data");
+    std::fs::write(
+        repo.join("calc.py"),
+        "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n",
+    )
+    .unwrap();
+    let test = "from calc import add, sub\n\n\ndef test_add():\n    assert add(1, 2) == 3\n";
+    std::fs::write(repo.join("test_calc.py"), test).unwrap();
+
+    // The tests pass, but nothing runs `sub`: sent back with the exact lines.
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("no test executes these changed lines: calc.py:6"),
+        "{reason}"
+    );
+    assert!(reason.contains("Add a test that covers them"), "{reason}");
+
+    // Nothing is left in the project, nor in the data folder.
+    assert!(!repo.join(".coverage").exists());
+    let left: Vec<_> = std::fs::read_dir(data.join("verify"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("cov"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // The same tree again is already judged: the stop goes through, said once.
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("no test executes"),
+        "{v}"
+    );
+
+    // The missing test is written: silent pass.
+    let both = format!("{test}\n\ndef test_sub():\n    assert sub(3, 1) == 2\n");
+    std::fs::write(repo.join("test_calc.py"), both).unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.is_null(), "{v}");
+    assert!(!repo.join(".coverage").exists());
+
+    let stats = Command::new(HK)
+        .args(["verify", "--stats"])
+        .env("HK_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("uncovered:   1"), "{stats}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
