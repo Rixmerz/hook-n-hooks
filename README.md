@@ -291,15 +291,20 @@ the full log is saved.
   silent pass always means tests ran.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them.
-- **Changed lines no test executes (opt-in, Python):** with
-  `verify.coverage = true`, `verify.commands` empty, a pytest command in the
-  plan and `pytest-cov` installed, hk runs that pytest with coverage
-  (`--cov`, never combined with `--testmon`: it runs the selected test files,
-  or the whole suite when none was selected). If the tests pass but some
-  changed lines of a non-test `.py` file were executed by no test, the stop is
+- **Changed lines no test executes (opt-in; Python, vitest, jest):** with
+  `verify.coverage = true`, `verify.commands` empty and a pytest (with
+  `pytest-cov` installed), vitest (with `@vitest/coverage-v8` or
+  `@vitest/coverage-istanbul` in `node_modules`) or jest command in the plan,
+  hk runs it with coverage (pytest `--cov`, never combined with `--testmon`:
+  it runs the selected test files, or the whole suite when none was
+  selected; vitest and jest write an Istanbul JSON report, and their
+  `coverageThreshold` is set to zero so measuring cannot fail a passing run).
+  If the tests pass but some changed lines of a non-test source file (`.py`,
+  `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs`, `.cjs`) were executed
+  by no test, the stop is
   sent back once with those lines (`src/a.py:12-18, 40`), so the missing test
   gets written, under the same `max_blocks` bound as a failure. It makes the
-  test run slower. Anything that goes wrong (no `pytest-cov`, unreadable
+  test run slower. Anything that goes wrong (no coverage tool, unreadable
   report, git failing) leaves the check as it is without it. The coverage
   data stays in hk's data folder and is deleted; nothing is written in the
   project.
@@ -369,7 +374,7 @@ enabled = true           # at Stop, run the tests of the changes; send failures 
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
-coverage = false         # Python: name changed lines no test executes (pytest-cov; slower run)
+coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest; slower run)
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies
