@@ -360,9 +360,6 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
 }
 
 fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Value> {
-    if !cfg.format.enabled && !cfg.check.enabled {
-        return None;
-    }
     let ti = input.get("tool_input")?;
     let file = ti.get("file_path")?.as_str()?;
     let path = if Path::new(file).is_absolute() {
@@ -370,6 +367,12 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     } else {
         cwd.join(file)
     };
+    if cfg.session_start.enabled {
+        crate::session::note_edit(&session_of(input), &path);
+    }
+    if !cfg.format.enabled && !cfg.check.enabled {
+        return None;
+    }
     let notes = [
         format_after_edit(input, ti, tool, &path, cfg),
         crate::check::process(&path, cfg),
@@ -425,21 +428,34 @@ fn session_of(input: &Value) -> String {
     )
 }
 
-/// Stop: with `format.when = "stop"`, format every file touched this turn.
-pub fn stop(input: &Value) -> Option<Value> {
+/// Stop: with `format.when = "stop"`, format every file touched this turn;
+/// then, with `verify.enabled`, run the tests that cover the changes and
+/// send a failure back (see [`crate::verify`]).
+pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     let cwd = cwd_of(input);
     let cfg = Config::load(&cwd);
-    if !cfg.format.enabled || cfg.format.when != "stop" {
-        return None;
-    }
     let session = session_of(input);
     let mut notes = Vec::new();
-    for p in touched::take(&session) {
-        if let Some(n) = crate::format::process(&p, &cfg, &crate::format::Edited::Whole) {
-            notes.push(n);
+    if cfg.format.enabled && cfg.format.when == "stop" {
+        for p in touched::take(&session) {
+            if let Some(n) = crate::format::process(&p, &cfg, &crate::format::Edited::Whole) {
+                notes.push(n);
+            }
         }
     }
-    (!notes.is_empty()).then(|| json!({ "systemMessage": notes.join("\n") }))
+    let root = crate::paths::project_root(&cwd);
+    let mut out = hk
+        .and_then(|hk| crate::verify::stop(&root, &session, &cfg, hk))
+        .unwrap_or_else(|| json!({}));
+    if let Some(m) = out.get("systemMessage").and_then(Value::as_str) {
+        notes.push(m.to_string());
+    }
+    if !notes.is_empty() {
+        out["systemMessage"] = json!(notes.join("\n"));
+    }
+    out.as_object()
+        .is_some_and(|o| !o.is_empty())
+        .then_some(out)
 }
 
 /// Files edited since the last Stop, per session (for `format.when = "stop"`).
@@ -616,6 +632,12 @@ pub fn session_start(input: &Value) -> Option<String> {
             notes.push('\n');
         }
     }
+    if cfg.verify.enabled {
+        if let Some(n) = crate::verify::session_note(&crate::paths::project_root(&cwd)) {
+            notes.push_str(&n);
+            notes.push('\n');
+        }
+    }
     if let Some(n) = prune_note(&cwd, &cfg, input) {
         notes.push_str(&n);
         notes.push('\n');
@@ -624,7 +646,20 @@ pub fn session_start(input: &Value) -> Option<String> {
         return (!notes.is_empty()).then_some(notes);
     }
     let short = input.get("source").and_then(Value::as_str) == Some("compact");
-    Some(crate::repomap::render_with(&cwd, short) + &notes)
+    let root = crate::paths::project_root(&cwd);
+    if short {
+        // The summary may have lost what the session did; hk saw it go by.
+        if let Some(n) = crate::session::resume_note(&session_of(input), &root) {
+            notes.push_str(&n);
+        }
+    } else {
+        crate::session::prune();
+    }
+    let mut map = crate::repomap::render_with(&cwd, short);
+    if cfg.commits.intent && root.join(".git").exists() {
+        map.push_str(crate::repomap::COMMIT_INTENT);
+    }
+    Some(map + &notes)
 }
 
 /// One line about what this project loads but never calls, or `None`.

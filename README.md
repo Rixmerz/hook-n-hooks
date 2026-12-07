@@ -4,8 +4,9 @@ Token-saving hooks for Claude Code. `hook-n-hooks` is a Claude Code plugin
 backed by one small Rust binary, `hk`. It cuts the tokens Claude spends reading
 test runs, build errors and package installs. It formats the files Claude edits,
 and it gives Claude a compact map of the repository at session start. It does
-not block anything: blocking and safety are what Claude Code's own permission
-modes are for.
+not block any tool call: blocking and safety are what Claude Code's own
+permission modes are for. The one thing it holds back is a turn that would end
+with failing tests, at most twice in a row, and you can turn that off.
 
 Nothing is hidden without a trace. Whenever output is compacted, the first line
 Claude sees is the path to the full log on your disk. A short output that needs
@@ -19,6 +20,7 @@ stats stay on your machine.
 | **PreToolUse (Bash)** | Rewrites a known command to `hk run -- <cmd>`. `hk run` runs it, saves the full log and prints a compact result. The exit code is kept exactly. |
 | **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome or prettier/eslint, if installed. It reports only the issues it could not fix. |
 | **SessionStart** | Adds a repo map: a 2-level tree, the detected stack, and the resolved build/test/lint commands. |
+| **Stop** | Runs the tests that cover the turn's changes and, if they fail, sends the failures back so the turn goes on. See [Verify before stopping](#verify-before-stopping). |
 
 The Bash filters:
 
@@ -253,8 +255,8 @@ nearer than any `package.json`) it is `deno fmt` instead, and the fixer is
 
 ## Type checking
 
-Formatting fixes layout, not types. With `check.enabled = true`, the touched
-file is also checked right after the edit, and only its errors reach Claude:
+Formatting fixes layout, not types, so the touched file is also checked right
+after the edit, and only its errors reach Claude:
 
 - **Deno projects:** `deno check`, plus `deno lint` (with `format.fix` on, the
   format step already ran `deno lint --fix` and reported what it could not fix).
@@ -263,10 +265,51 @@ file is also checked right after the edit, and only its errors reach Claude:
   file. Cargo builds the whole crate, so a crate slower than the timeout is
   skipped.
 
-It is off by default, because a checker can take seconds per edit. A checker
-that is not installed, or that runs past `check.timeout_secs` (20 by default),
-is skipped without a word. TypeScript outside Deno is not checked: `tsc` on one
-file ignores `tsconfig.json`, and a whole-project `tsc` is too slow for an edit.
+- **TypeScript outside Deno:** `tsc --noEmit` on the project of the nearest
+  `tsconfig.json`, only the errors in that file. `tsc` on one file would ignore
+  `tsconfig.json`, so the whole project is checked, incrementally: the build
+  info is kept in hk's data folder (nothing is written into the repository),
+  so only the first run pays for the whole project. A solution-style
+  `tsconfig.json` (`"files": []` plus `references`) checks nothing.
+
+It is on without any configuration. A checker that is not installed, or that
+runs past `check.timeout_secs` (20 by default), is skipped without a word. If
+a checker is too slow for a project, set `check.enabled = false` there.
+
+## Verify before stopping
+
+When Claude is about to end its turn, hk runs the
+tests that cover the files changed in the working tree: the commands of
+[`hk affected`](#run-only-the-tests-a-change-touches), or the ones you list in
+`verify.commands`. Each runs through `hk run`, so the output is compacted and
+the full log is saved.
+
+- **They pass:** nothing is said.
+- **No test covers a changed file:** hk runs the cheapest command that proves
+  it compiles instead (`tsc --noEmit`, `node --check`, `deno check`, a Python
+  parse) and, when that passes, tells you once which files no test covers. A
+  silent pass always means tests ran.
+- **They fail:** the stop is sent back with the failing tests, and Claude
+  goes on with the turn to fix them.
+- **Bounded:** a stop is sent back at most `verify.max_blocks` times in a row
+  (2 by default). If Claude stops again without having changed a file, the
+  stop goes through. Either way you get a one-line notice that the tests still
+  fail, and the next session start says the tree was left red.
+- **Never stuck:** a command that cannot start, or that runs past
+  `verify.timeout_secs` (240 by default, all commands together), does not hold
+  the stop back; the notice says it was not checked. Nothing runs when the
+  working tree has no changes, or when those changes were already checked.
+
+It is on without any configuration, so no project needs an `hk.toml` to get
+it. It is the one hook that changes what Claude does rather than what it
+reads; `verify.enabled = false`, in a project's `.claude/hk.toml` or for every
+project in `~/.config/hk/hk.toml`, turns it off.
+
+`hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
+not checked). `hk verify --stats` counts what the Stop-time checks found; the
+number to watch is `sent back`, the turns that would have ended on failing
+tests. If it stays at zero for your projects, the check is not earning its
+time.
 
 ## Configuration
 
@@ -306,8 +349,17 @@ when = "edit"            # or "stop"
 exclude = ["docs/"]
 
 [check]
-enabled = false          # check touched files (deno check/lint, pyright, clippy)
+enabled = true           # check touched files (deno check/lint, pyright, clippy, tsc)
 timeout_secs = 20        # give up on a checker that runs longer
+
+[verify]
+enabled = true           # at Stop, run the tests of the changes; send failures back
+commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
+timeout_secs = 240       # all commands together; past it the stop goes through
+max_blocks = 2           # stops sent back in a row before giving up
+
+[commits]
+intent = true            # SessionStart: ask for the request and its reason in commit bodies
 
 [mcp]
 enabled = true
@@ -325,15 +377,22 @@ enabled = true
 ## Repo map
 
 At session start hk injects: the git branch, how far it is ahead of or behind
-its upstream, uncommitted files and the last 3 commits (and, in a linked
-worktree, which checkout it belongs to); the stack and its build/test/lint
+its upstream, uncommitted files and the last 3 commits, each with the start of
+its message body when it has one, since that is where the reason for a change
+is written (and, in a linked worktree, which checkout it belongs to); the stack and its build/test/lint
 commands; what CI really runs (`bitbucket-pipelines.yml`, `.gitlab-ci.yml`,
 GitHub workflows); and a 2-level tree. Dot directories that the root
 `.gitignore` lists (tool state) and SQLite or lock side files are left out,
 and `src/`, `tests/` and friends list up to 40 entries. A folder that only
 groups repositories gets one line per repository instead: branch, stack, test
 and build commands. After a compaction only the short version (git, stack, CI)
-is injected.
+is injected, followed by what hk saw the session do and the summary may have
+lost: the files it edited, and how its last test run ended, with its log.
+
+The map ends with one line asking for one commit per request, with what was
+asked for and why in the body. That is what the `why:` lines and
+[`hk why`](#why-a-line-is-the-way-it-is) show the next session. A project with
+its own commit rules turns the line off with `[commits] intent = false`.
 
 ## Stats
 
@@ -479,6 +538,15 @@ package, `vitest related` or `jest --findRelatedTests`, `pytest --testmon`
 when installed (otherwise the changed test files and the tests that import a
 changed module), and `deno test` the same way. `--run` runs them and exits
 with the first failure's code.
+
+## Why a line is the way it is
+
+`hk why FILE` prints the last commits that touched a file with their message
+bodies; `hk why FILE:12-30` (or `FILE:12`) does the same for the commits that
+last wrote those lines, most lines first. Trailers such as `Co-Authored-By`
+are left out. It asks git and stores nothing: the commit message is the one
+place where the reason for a change is kept next to the change, so a body that
+says what was asked for and why is what the next session reads here.
 
 ## Audit the auto-memory
 

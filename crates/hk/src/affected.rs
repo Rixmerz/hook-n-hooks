@@ -255,26 +255,124 @@ fn deno(files: &[PathBuf], root: &Path) -> Option<String> {
     })
 }
 
-/// The test commands for the changes under `root`, narrowest first.
-pub fn commands(root: &Path) -> Vec<String> {
+/// What can be run for the changes under a root.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Test commands, narrowest first.
+    pub tests: Vec<String>,
+    /// For the languages no test command covers: commands that at least
+    /// prove the changed files compile.
+    pub checks: Vec<String>,
+    /// Changed source files, relative to the root, that no test command
+    /// covers.
+    pub untested: Vec<String>,
+}
+
+const TS_ONLY: &[&str] = &["ts", "tsx", "mts", "cts"];
+const NODE_JS: &[&str] = &["js", "mjs", "cjs"];
+const PY_PARSE: &str =
+    "python3 -c 'import ast, sys; [ast.parse(open(f, \"rb\").read(), f) for f in sys.argv[1:]]'";
+/// `node --check` takes one file; more than this many are left unchecked.
+const MAX_NODE_FILES: usize = 20;
+
+fn rel(files: &[&PathBuf], root: &Path) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| f.strip_prefix(root).ok())
+        .map(|f| f.display().to_string())
+        .collect()
+}
+
+/// Paths go into a shell line: quote the ones that need it.
+fn quoted(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            let plain = p
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c));
+            if plain {
+                p.clone()
+            } else {
+                format!("'{}'", p.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Tests for the changes under `root` and, where no test covers a changed
+/// file, the cheapest command that proves it compiles.
+pub fn plan(root: &Path) -> Plan {
     let files = changed_files(root);
+    let mut plan = Plan::default();
     if files.is_empty() {
-        return Vec::new();
+        return plan;
     }
-    let js_cmd = if crate::check::deno_root(root).is_some() {
+    plan.tests.extend(rust(&files, root));
+    plan.tests.extend(go(&files, root));
+
+    let is_deno = crate::check::deno_root(root).is_some();
+    let js_files: Vec<&PathBuf> = files.iter().filter(|f| JS_EXTS.contains(&ext(f))).collect();
+    let js_cmd = if is_deno {
         deno(&files, root)
     } else {
         js(&files, root)
     };
-    [
-        rust(&files, root),
-        go(&files, root),
-        js_cmd,
-        python(&files, root),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    match js_cmd {
+        Some(c) => plan.tests.push(c),
+        None if !js_files.is_empty() => {
+            plan.untested.extend(rel(&js_files, root));
+            let ts: Vec<&PathBuf> = js_files
+                .iter()
+                .copied()
+                .filter(|f| TS_ONLY.contains(&ext(f)))
+                .collect();
+            let node: Vec<&PathBuf> = js_files
+                .iter()
+                .copied()
+                .filter(|f| NODE_JS.contains(&ext(f)))
+                .collect();
+            if is_deno {
+                plan.checks
+                    .push(format!("deno check {}", quoted(&rel(&js_files, root))));
+            } else {
+                if !ts.is_empty()
+                    && root.join("tsconfig.json").is_file()
+                    && crate::format::which("tsc", root).is_some()
+                {
+                    plan.checks.push("npx tsc --noEmit".to_string());
+                }
+                if !node.is_empty() && node.len() <= MAX_NODE_FILES {
+                    let each: Vec<String> = rel(&node, root)
+                        .iter()
+                        .map(|f| format!("node --check {}", quoted(std::slice::from_ref(f))))
+                        .collect();
+                    plan.checks.push(each.join(" && "));
+                }
+            }
+        }
+        None => {}
+    }
+
+    let py_files: Vec<&PathBuf> = files.iter().filter(|f| ext(f) == "py").collect();
+    match python(&files, root) {
+        Some(c) => plan.tests.push(c),
+        None if !py_files.is_empty() => {
+            let names = rel(&py_files, root);
+            // Parsed, not `py_compile`d: that would leave `__pycache__`
+            // folders in the project.
+            plan.checks.push(format!("{PY_PARSE} {}", quoted(&names)));
+            plan.untested.extend(names);
+        }
+        None => {}
+    }
+    plan
+}
+
+/// The test commands for the changes under `root`, narrowest first.
+pub fn commands(root: &Path) -> Vec<String> {
+    plan(root).tests
 }
 
 #[cfg(test)]
@@ -293,6 +391,12 @@ mod tests {
             assert!(is_test_file(Path::new(t)), "{t}");
         }
         assert!(!is_test_file(Path::new("testing.py")));
+    }
+
+    #[test]
+    fn quotes_only_what_needs_it() {
+        let v = vec!["src/a.py".to_string(), "my file's.py".to_string()];
+        assert_eq!(quoted(&v), "src/a.py 'my file'\\''s.py'");
     }
 
     #[test]

@@ -72,6 +72,23 @@ and neither was the separate marketplace-reference page (the full `owner` and
   `hookSpecificOutput.additionalContext` also works. `hk` prints plain text.
 - Each field is capped at 10,000 characters. The map is capped at 4,000.
 
+### Stop
+
+A Stop hook that prints `{"decision": "block", "reason": "..."}` keeps Claude
+from stopping; `reason` is given to Claude as what to do next. Claude Code
+caps consecutive continuations itself, and `hk` stops much earlier
+(`verify.max_blocks`). `systemMessage` is shown to the user, not to Claude,
+which is why a check that gives up or could not run uses it.
+
+The verify step (`verify.rs`) keeps one line of state per session: the
+fingerprint of the changed files it last judged (paths, sizes, mtimes and the
+command list), the verdict and the stops sent back in a row. A stop on a tree
+already judged never runs the tests again: a pass is silent, a failure goes
+through with a notice, because Claude stopping twice on the same tree means it
+is waiting for the user. Commands run through `hk run` in their own process
+group, with their output in a file, so a time limit can end the whole tree of
+processes and nothing blocks on a full pipe.
+
 ### Input
 
 - Common fields: `session_id`, `transcript_path`, `cwd`, `permission_mode`,

@@ -16,6 +16,8 @@ pub struct Config {
     pub limits: Limits,
     pub format: Format,
     pub check: Check,
+    pub verify: Verify,
+    pub commits: Commits,
     pub prune: Prune,
     pub session_start: Toggle,
     /// UserPromptSubmit: name the skills, plugins and MCP servers that
@@ -67,7 +69,8 @@ impl Default for Format {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Check {
-    /// Off by default: a type checker can take seconds per edit.
+    /// On by default: an error caught at the edit costs less than one found
+    /// ten edits later. A checker that is missing or slow is skipped.
     pub enabled: bool,
     /// A checker still running after this many seconds is killed and its
     /// result dropped. Keep it under the 30 s timeout of the edit hook.
@@ -77,9 +80,53 @@ pub struct Check {
 impl Default for Check {
     fn default() -> Self {
         Check {
-            enabled: false,
+            enabled: true,
             timeout_secs: 20,
         }
+    }
+}
+
+/// Stop-time run of the tests that cover the changes (see [`crate::verify`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Verify {
+    /// On by default. It is the one hook that can send a stop back, so it
+    /// is bounded by `max_blocks` and `timeout_secs`.
+    pub enabled: bool,
+    /// Command lines to run instead of the ones `hk affected` works out,
+    /// e.g. `["npm run typecheck", "npm test"]`.
+    pub commands: Vec<String>,
+    /// All commands together must end within this many seconds; past it the
+    /// stop goes through unchecked. Keep it under the Stop hook's timeout.
+    pub timeout_secs: u64,
+    /// A stop is sent back at most this many times in a row.
+    pub max_blocks: u32,
+}
+
+impl Default for Verify {
+    fn default() -> Self {
+        Verify {
+            enabled: true,
+            commands: Vec::new(),
+            timeout_secs: 240,
+            max_blocks: 2,
+        }
+    }
+}
+
+/// How Claude is asked to write commits.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Commits {
+    /// SessionStart: ask for one commit per request, with what was asked
+    /// for and why in the body. Turn it off in a project whose own commit
+    /// rules say otherwise.
+    pub intent: bool,
+}
+
+impl Default for Commits {
+    fn default() -> Self {
+        Commits { intent: true }
     }
 }
 
@@ -208,6 +255,8 @@ impl Default for Config {
             limits: Limits::default(),
             format: Format::default(),
             check: Check::default(),
+            verify: Verify::default(),
+            commits: Commits::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },
@@ -324,8 +373,10 @@ mod tests {
         assert_eq!(c.limits.max_errors, 5);
         assert_eq!(c.limits.head, 30);
         assert!(c.format.enabled);
-        assert!(!c.check.enabled);
+        assert!(c.check.enabled);
         assert_eq!(c.check.timeout_secs, 20);
+        assert!(c.verify.enabled && c.commits.intent);
+        assert_eq!((c.verify.timeout_secs, c.verify.max_blocks), (240, 2));
     }
 
     #[test]

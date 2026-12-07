@@ -1,4 +1,4 @@
-//! PostToolUse type check of one touched file (opt-in, `[check]`).
+//! PostToolUse type check of one touched file (`[check]`).
 //!
 //! Formatting only fixes layout; a type error still reaches Claude at the next
 //! build. This runs the project's checker on the touched file right after the
@@ -13,8 +13,12 @@
 //! - Rust: `cargo clippy` on the touched file's crate, reporting only the
 //!   diagnostics in that file.
 //!
-//! Node TypeScript is not checked: `tsc` on one file ignores `tsconfig.json`
-//! and a whole-project `tsc` is too slow for an edit hook.
+//! - TypeScript outside Deno: `tsc --noEmit` on the project of the nearest
+//!   `tsconfig.json`, reporting only the errors in the touched file. `tsc` on
+//!   one file would ignore `tsconfig.json`, so the whole project is checked,
+//!   incrementally: the build info is kept in hk's data folder, which makes
+//!   every run after the first a matter of the files that changed. A first
+//!   run slower than the limit is skipped like any other.
 
 use crate::config::Config;
 use crate::text::{clean, push_capped};
@@ -33,8 +37,11 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let dir = path.parent().unwrap_or(Path::new("."));
     let limit = Duration::from_secs(cfg.check.timeout_secs);
-    let (tool, errors) = if DENO_EXTS.contains(&ext.as_str()) {
-        let root = deno_root(dir)?;
+    let deno_project = DENO_EXTS
+        .contains(&ext.as_str())
+        .then(|| deno_root(dir))
+        .flatten();
+    let (tool, errors) = if let Some(root) = deno_project {
         let deno = crate::format::which("deno", dir)?;
         let mut errors = deno_check_errors(&run(&deno, &["check", "--quiet"], path, &root, limit)?);
         if !cfg.format.fix {
@@ -56,6 +63,8 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
         )
     } else if ext == "rs" {
         ("clippy", clippy(path, dir, limit)?)
+    } else if TS_EXTS.contains(&ext.as_str()) {
+        ("tsc", tsc(path, dir, limit)?)
     } else {
         return None;
     };
@@ -69,6 +78,59 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
     )];
     push_capped(&mut out, errors, cfg.limits.max_errors);
     Some(out.join("\n"))
+}
+
+/// Extensions `tsc` checks without `allowJs`.
+const TS_EXTS: &[&str] = &["ts", "tsx", "mts", "cts"];
+
+/// `tsc --noEmit` on the project of the nearest `tsconfig.json`, keeping
+/// only the errors about `path`. Incremental, with the build info outside
+/// the project so nothing is written into the repository.
+fn tsc(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
+    let project = dir
+        .ancestors()
+        .find(|d| d.join("tsconfig.json").is_file())?;
+    let tsc = crate::format::which("tsc", dir)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(project, &mut h);
+    let cache = crate::paths::data_dir().join("tsc");
+    crate::paths::create_private_dir(&cache).ok()?;
+    let info = cache.join(format!(
+        "{:016x}.tsbuildinfo",
+        std::hash::Hasher::finish(&h)
+    ));
+    let args: Vec<&std::ffi::OsStr> = [
+        "--noEmit".as_ref(),
+        "--pretty".as_ref(),
+        "false".as_ref(),
+        "--incremental".as_ref(),
+        "--tsBuildInfoFile".as_ref(),
+        info.as_os_str(),
+    ]
+    .to_vec();
+    let out = run_args(&tsc, &args, project, limit)?;
+    Some(tsc_errors(&out, project, path))
+}
+
+/// `tsc --pretty false`: `src/a.ts(2,7): error TS2322: message`, with paths
+/// relative to the directory tsc ran in. Errors about `file` become
+/// `path:2:7: TS2322 message`.
+pub fn tsc_errors(out: &str, project: &Path, file: &Path) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let (loc, rest) = l.split_once("): error ")?;
+            let (rel, pos) = loc.rsplit_once('(')?;
+            let (line, col) = pos.split_once(',')?;
+            let (code, msg) = rest.split_once(": ")?;
+            let abs = project.join(rel);
+            let same = abs == file
+                || std::fs::canonicalize(&abs)
+                    .ok()
+                    .zip(std::fs::canonicalize(file).ok())
+                    .is_some_and(|(a, b)| a == b);
+            same.then(|| format!("{}:{line}:{col}: {code} {msg}", file.display()))
+        })
+        .collect()
 }
 
 /// `cargo clippy` on the crate that holds `path`, keeping only the
@@ -130,6 +192,19 @@ fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration)
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Read both pipes while waiting: a checker that prints more than a pipe
+    // holds would otherwise block on write and look like a timeout.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -142,10 +217,9 @@ fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration)
             }
         }
     }
-    let o = child.wait_with_output().ok()?;
-    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-    s.push_str(&String::from_utf8_lossy(&o.stderr));
-    Some(clean(&s))
+    let mut bytes = out.join().ok()?;
+    bytes.extend(err.join().ok()?);
+    Some(clean(&String::from_utf8_lossy(&bytes)))
 }
 
 /// `deno check` prints `TS2322 [ERROR]: message`, the source line, a caret
@@ -238,6 +312,37 @@ mod tests {
         std::fs::write(tmp.join("web").join("package.json"), "{}").unwrap();
         assert_eq!(deno_root(&sub), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsc_errors_keep_only_the_touched_file() {
+        let out =
+            "src/b.ts(2,7): error TS2322: Type 'number' is not assignable to type 'string'.\n\
+                   src/c.ts(1,1): error TS2304: Cannot find name 'x'.\n";
+        assert_eq!(
+            tsc_errors(out, Path::new("/p"), Path::new("/p/src/b.ts")),
+            vec!["/p/src/b.ts:2:7: TS2322 Type 'number' is not assignable to type 'string'."]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_output_is_read_not_timed_out() {
+        // 200 KB on stdout: more than a pipe holds.
+        let args: Vec<&std::ffi::OsStr> = [
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' x; echo; echo done",
+        ]
+        .iter()
+        .map(|a| a.as_ref())
+        .collect();
+        let out = run_args(
+            Path::new("/bin/sh"),
+            &args,
+            Path::new("/"),
+            Duration::from_secs(10),
+        );
+        assert!(out.is_some_and(|o| o.trim_end().ends_with("done")));
     }
 
     #[test]

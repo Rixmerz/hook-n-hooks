@@ -38,6 +38,12 @@ const SOURCE_DIRS: &[&str] = &["src", "lib", "app", "tests", "test", "spec", "pk
 
 /// Hard cap on the injected text (Claude Code caps hook context at 10,000 chars).
 const MAX_CHARS: usize = 4000;
+/// `[commits] intent`: the standing request that makes the `why:`
+/// lines and `hk why` worth reading in the next session.
+pub const COMMIT_INTENT: &str =
+    "commits: one per request; in the body, say what was asked for and why\n";
+/// Characters of a commit body shown per commit.
+const BODY_CHARS: usize = 240;
 
 pub fn render(root: &Path) -> String {
     render_with(root, false)
@@ -104,6 +110,9 @@ pub fn render_with(root: &Path, short: bool) -> String {
     }
     if short {
         return cap(out);
+    }
+    if root.join(".git").exists() {
+        out.push_str("why a line is the way it is: `hk why FILE:LINE[-LINE]`\n");
     }
     out.push_str("tree (2 levels):\n");
     let ignored = gitignored_names(root);
@@ -178,11 +187,22 @@ fn git_line(root: &Path) -> Option<String> {
             }
         }
     }
-    if let Some(log) = git(root, &["log", "-3", "--format=%h %s"]) {
-        let commits: Vec<String> = log.lines().map(|l| l.chars().take(70).collect()).collect();
-        if !commits.is_empty() {
-            s.push_str(&format!(" | last: {}", commits.join("; ")));
-        }
+    let commits = crate::why::recent(root, 3);
+    if !commits.is_empty() {
+        let subjects: Vec<String> = commits
+            .iter()
+            .map(|c| {
+                format!("{} {}", c.hash, c.subject)
+                    .chars()
+                    .take(70)
+                    .collect()
+            })
+            .collect();
+        s.push_str(&format!(" | last: {}", subjects.join("; ")));
+    }
+    // What a commit's body says is the one thing the code cannot: why.
+    for c in commits.iter().filter(|c| !c.body.is_empty()) {
+        s.push_str(&format!("\n  {} why: {}", c.hash, c.body_line(BODY_CHARS)));
     }
     s.push('\n');
     Some(s)

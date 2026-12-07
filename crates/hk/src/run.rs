@@ -118,6 +118,12 @@ pub fn run(args: RunArgs) -> i32 {
 
     let c = compact(filter, &raw, exit, &cfg);
     let project = crate::paths::project_root(&cwd);
+    crate::session::note_test(
+        &args.session,
+        &args.argv,
+        &c.text,
+        log.is_some().then_some(log_path.as_path()),
+    );
     let diff = crate::history::compare(&project, &args.argv, &c.text, filter_name);
     let cleaned = text::clean(&raw);
     let whole = cleaned.trim_end();

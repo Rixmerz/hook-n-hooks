@@ -1,0 +1,454 @@
+//! Stop-time verification (`[verify]`): when Claude stops, run the
+//! tests that cover what changed and, if they fail, send the failures back
+//! so the turn goes on instead of ending on broken code.
+//!
+//! This is the one place where hk holds Claude back, so it is bounded on
+//! every side:
+//!
+//! - Nothing runs when the working tree has no changes, or when the changes
+//!   are the ones the last check already judged.
+//! - A stop is sent back at most `verify.max_blocks` times in a row. After
+//!   that, or when Claude stops again without touching a file, the stop goes
+//!   through and the user is told the tests still fail.
+//! - A command that cannot start or runs past `verify.timeout_secs` never
+//!   holds a stop back: it is reported and the stop goes through.
+//!
+//! The commands are `verify.commands` when set, else those of
+//! [`crate::affected`]. Each runs through `hk run`, so its full log is saved
+//! and its output is compacted like any other test run.
+
+use crate::config::Config;
+use serde_json::{json, Value};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// What the last check of a session saw.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct State {
+    fingerprint: u64,
+    passed: bool,
+    /// Stops sent back in a row.
+    blocks: u32,
+}
+
+fn state_file(session: &str) -> PathBuf {
+    crate::paths::data_dir()
+        .join("verify")
+        .join(format!("{session}.txt"))
+}
+
+fn load(session: &str) -> Option<State> {
+    let s = std::fs::read_to_string(state_file(session)).ok()?;
+    let mut it = s.split_whitespace();
+    Some(State {
+        fingerprint: it.next()?.parse().ok()?,
+        passed: it.next()? == "pass",
+        blocks: it.next()?.parse().ok()?,
+    })
+}
+
+fn save(session: &str, st: &State) {
+    let f = state_file(session);
+    if let Some(d) = f.parent() {
+        let _ = crate::paths::create_private_dir(d);
+    }
+    let verdict = if st.passed { "pass" } else { "fail" };
+    let _ = std::fs::write(f, format!("{} {verdict} {}", st.fingerprint, st.blocks));
+}
+
+/// Where the failing check of a project is remembered for the next session.
+fn project_file(root: &Path) -> PathBuf {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    crate::paths::data_dir()
+        .join("verify")
+        .join(format!("project-{:016x}.txt", h.finish()))
+}
+
+fn remember(root: &Path, failing: Option<&str>) {
+    let f = project_file(root);
+    match failing {
+        Some(cmd) => {
+            if let Some(d) = f.parent() {
+                let _ = crate::paths::create_private_dir(d);
+            }
+            let _ = std::fs::write(f, format!("{}\n{cmd}", crate::paths::now()));
+        }
+        None => {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// SessionStart: one line when the last check of this project failed, so a
+/// new session does not start by trusting a red tree.
+pub fn session_note(root: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(project_file(root)).ok()?;
+    let (ts, cmd) = s.split_once('\n')?;
+    let age = crate::paths::now().saturating_sub(ts.parse().ok()?);
+    Some(format!(
+        "[hk] verify: `{cmd}` was failing when the last session stopped ({} ago)",
+        ago(age)
+    ))
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+/// A value that changes whenever a changed file or the command list does.
+fn fingerprint(files: &[PathBuf], cmds: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cmds.hash(&mut h);
+    for f in files {
+        f.hash(&mut h);
+        if let Ok(m) = std::fs::metadata(f) {
+            m.len().hash(&mut h);
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// How one command ended.
+enum Ran {
+    Pass,
+    /// Exit code and what `hk run` printed.
+    Fail(i32, String),
+    /// Could not start, or still running at the deadline.
+    Unknown(String),
+}
+
+/// Run one command line through `hk run` in `root`, killed at `deadline`.
+fn run_one(hk: &Path, cmd: &str, root: &Path, session: &str, deadline: Instant) -> Ran {
+    // `hk run` takes an argv; a line it cannot split goes through the shell.
+    let argv = crate::shell::split_words(cmd)
+        .filter(|w| !w.is_empty() && !cmd.contains(['|', '&', ';', '<', '>', '$', '`']))
+        .unwrap_or_else(|| vec!["sh".into(), "-c".into(), cmd.into()]);
+    let out_path = crate::paths::data_dir()
+        .join("verify")
+        .join(format!("{session}-{}.out", std::process::id()));
+    if let Some(d) = out_path.parent() {
+        let _ = crate::paths::create_private_dir(d);
+    }
+    // The output goes to a file, not a pipe: nobody reads while we wait.
+    let Ok(out) = std::fs::File::create(&out_path) else {
+        return Ran::Unknown(format!("`{cmd}`: could not write its output"));
+    };
+    let Ok(err) = out.try_clone() else {
+        return Ran::Unknown(format!("`{cmd}`: could not write its output"));
+    };
+    let mut c = Command::new(hk);
+    c.args(["run", "--session", session, "--"])
+        .args(&argv)
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    #[cfg(unix)]
+    {
+        // Its own process group, so a timeout also stops the test runner's
+        // children.
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Ran::Unknown(format!("`{cmd}`: {e}")),
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                kill_group(&mut child);
+                break None;
+            }
+        }
+    };
+    let text = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    match status {
+        None => Ran::Unknown(format!("`{cmd}` was still running at the time limit")),
+        Some(s) if s.success() => Ran::Pass,
+        // 127: `hk run` could not start the program. Not a test failure.
+        Some(s) if s.code() == Some(127) => Ran::Unknown(format!("`{cmd}` could not be started")),
+        Some(s) => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
+    }
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The commands to run: `verify.commands`, else the tests of `hk affected`
+/// plus, for changed files no test covers, a command that proves they
+/// compile. Also returns those untested files (none with `verify.commands`,
+/// where the user said what checks the project).
+fn commands(root: &Path, cfg: &Config) -> (Vec<String>, Vec<String>) {
+    if !cfg.verify.commands.is_empty() {
+        return (cfg.verify.commands.clone(), Vec::new());
+    }
+    let plan = crate::affected::plan(root);
+    let mut cmds = plan.tests;
+    cmds.extend(plan.checks);
+    (cmds, plan.untested)
+}
+
+/// The notice for changed source files that no test covers. Passing with
+/// nothing said would read as "tested".
+fn untested_note(untested: &[String], compiled: bool) -> Option<String> {
+    if untested.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = untested.iter().take(5).map(String::as_str).collect();
+    let more = untested.len().saturating_sub(5);
+    let extra = format!("+{more} more");
+    if more > 0 {
+        names.push(&extra);
+    }
+    Some(format!(
+        "hk verify: no test covers {}{}",
+        names.join(", "),
+        if compiled {
+            "; only checked that they compile"
+        } else {
+            "; nothing checked them"
+        }
+    ))
+}
+
+/// A failed command with its exit code and compacted output.
+type Failure = (String, i32, String);
+
+/// Run the commands in order, stopping at the first failure. Returns it,
+/// and the commands whose result is not known.
+fn run_all(
+    hk: &Path,
+    cmds: &[String],
+    root: &Path,
+    session: &str,
+    cfg: &Config,
+) -> (Option<Failure>, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
+    let mut unknown = Vec::new();
+    for cmd in cmds {
+        match run_one(hk, cmd, root, session, deadline) {
+            Ran::Pass => {}
+            Ran::Unknown(why) => unknown.push(why),
+            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text)), unknown),
+        }
+    }
+    (None, unknown)
+}
+
+fn tally_file() -> PathBuf {
+    crate::paths::data_dir().join("verify").join("tally.txt")
+}
+
+/// One line per Stop-time check: `<unix time> <outcome>`.
+fn tally(outcome: &str) {
+    use std::io::Write;
+    let f = tally_file();
+    if let Some(d) = f.parent() {
+        let _ = crate::paths::create_private_dir(d);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f)
+    {
+        let _ = writeln!(f, "{} {outcome}", crate::paths::now());
+    }
+}
+
+/// `hk verify --stats`: what the Stop-time checks found so far. The number
+/// that matters is `sent back`: turns that would have ended on failing tests.
+pub fn stats() -> String {
+    let text = std::fs::read_to_string(tally_file()).unwrap_or_default();
+    let count = |k: &str| {
+        text.lines()
+            .filter(|l| l.ends_with(&format!(" {k}")))
+            .count()
+    };
+    let (pass, untested, back, gave, unchecked) = (
+        count("pass"),
+        count("untested"),
+        count("sent-back"),
+        count("gave-up"),
+        count("unchecked"),
+    );
+    let total = pass + untested + back + gave + unchecked;
+    if total == 0 {
+        return "No Stop-time checks recorded yet.".into();
+    }
+    format!(
+        "Stop-time checks: {total}\n  passed:      {pass}\n  untested:    {untested}  (passed, but no test covers some changed file)\n  sent back:   {back}  (a turn that would have ended on failing tests)\n  gave up:     {gave}  (still failing after `verify.max_blocks`)\n  not checked: {unchecked}  (could not start, or ran past `verify.timeout_secs`)"
+    )
+}
+
+/// `hk verify [DIR]`: run the check now, whatever `verify.enabled` says and
+/// whether or not this tree was checked before. Prints the result and
+/// returns the exit code: 0 passed or nothing to check, 1 failed, 2 not
+/// checked.
+pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
+    if crate::affected::changed_files(root).is_empty() {
+        println!("No changed files to check.");
+        return 0;
+    }
+    let (cmds, untested) = commands(root, cfg);
+    if let Some(n) = untested_note(&untested, !cmds.is_empty()) {
+        println!("{n}");
+    }
+    if cmds.is_empty() {
+        println!("No command checks the changed files (set `verify.commands`).");
+        return 0;
+    }
+    let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg);
+    for u in &unknown {
+        println!("not checked: {u}");
+    }
+    match failure {
+        Some((cmd, _, text)) => {
+            println!("$ {cmd}\n{text}");
+            1
+        }
+        None if unknown.is_empty() => {
+            println!("✓ {}", cmds.join(" && "));
+            0
+        }
+        None => 2,
+    }
+}
+
+/// The Stop hook's verification step. Returns the JSON to print, if any.
+pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value> {
+    if !cfg.verify.enabled {
+        return None;
+    }
+    let files = crate::affected::changed_files(root);
+    if files.is_empty() {
+        return None;
+    }
+    let (cmds, untested) = commands(root, cfg);
+    if cmds.is_empty() && untested.is_empty() {
+        return None;
+    }
+    let note = untested_note(&untested, !cmds.is_empty());
+    let fp = fingerprint(&files, &cmds);
+    let last = load(session).unwrap_or_default();
+    if last.fingerprint == fp {
+        // Judged already. A failure Claude did not act on is the user's to
+        // see, not a reason to send the same stop back again.
+        if last.passed {
+            return None;
+        }
+        // The turn ends here, so the next one starts its own count.
+        save(session, &State { blocks: 0, ..last });
+        return Some(
+            json!({ "systemMessage": "hk verify: the tests of this turn's changes still fail." }),
+        );
+    }
+
+    let (failure, unknown) = run_all(hk, &cmds, root, session, cfg);
+    // Formatters and test runners may have touched files: judge what is
+    // there now, so the next stop does not run the same check again.
+    let fp = fingerprint(&crate::affected::changed_files(root), &cmds);
+    let Some((cmd, code, text)) = failure else {
+        save(
+            session,
+            &State {
+                fingerprint: fp,
+                passed: true,
+                blocks: 0,
+            },
+        );
+        if unknown.is_empty() {
+            remember(root, None);
+            tally(if note.is_some() { "untested" } else { "pass" });
+            return note.map(|n| json!({ "systemMessage": n }));
+        }
+        tally("unchecked");
+        return Some(json!({
+            "systemMessage": format!("hk verify: not checked: {}", unknown.join("; "))
+        }));
+    };
+    remember(root, Some(&cmd));
+    let blocks = last.blocks + 1;
+    let give_up = blocks > cfg.verify.max_blocks;
+    save(
+        session,
+        &State {
+            fingerprint: fp,
+            passed: false,
+            blocks: if give_up { 0 } else { blocks },
+        },
+    );
+    tally(if give_up { "gave-up" } else { "sent-back" });
+    if give_up {
+        return Some(json!({
+            "systemMessage": format!(
+                "hk verify: `{cmd}` still fails (exit {code}) after {} attempt(s); letting the turn end.",
+                cfg.verify.max_blocks
+            )
+        }));
+    }
+    Some(json!({
+        "decision": "block",
+        "reason": format!(
+            "hk verify: the tests covering this turn's changes fail. Fix the cause, or say \
+             plainly why they cannot pass yet; do not weaken or skip a test to get past this.\n\
+             $ {cmd}\n{text}"
+        ),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_follows_content_and_commands() {
+        let dir = std::env::temp_dir().join(format!("hk-verify-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let cmds = vec!["t".to_string()];
+        let a = fingerprint(std::slice::from_ref(&f), &cmds);
+        assert_eq!(a, fingerprint(std::slice::from_ref(&f), &cmds));
+        assert_ne!(a, fingerprint(std::slice::from_ref(&f), &["u".to_string()]));
+        std::fs::write(&f, "longer").unwrap();
+        assert_ne!(a, fingerprint(&[f], &cmds));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        assert_eq!(ago(120), "2 min");
+        assert_eq!(ago(7200), "2 h");
+        assert_eq!(ago(200_000), "2 d");
+    }
+}

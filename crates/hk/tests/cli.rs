@@ -296,3 +296,290 @@ fn session_start_names_stack_per_folder_when_root_has_none() {
     assert!(out.contains("backend/: rust"), "{out}");
     assert!(out.contains("web/: deno"), "{out}");
 }
+
+/// A throwaway git repository whose check passes when `state.txt` says `ok`.
+#[cfg(unix)]
+fn verify_repo(name: &str, toml: &str) -> std::path::PathBuf {
+    let repo = data_dir(name).join("repo");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude/hk.toml"), toml).unwrap();
+    std::fs::write(
+        repo.join("check.sh"),
+        "grep -q ok state.txt || { echo 'FAILED: state is not ok'; exit 3; }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("state.txt"), "ok\n").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+            .args(["commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    repo
+}
+
+#[cfg(unix)]
+fn stop_hook(repo: &std::path::Path) -> serde_json::Value {
+    let mut child = Command::new(HK)
+        .args(["hook", "stop"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"session_id": "v", "cwd": repo});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_sends_failing_tests_back_and_then_lets_go() {
+    let name = "verify-block";
+    let repo = verify_repo(
+        name,
+        "[verify]\nenabled = true\ncommands = [\"sh check.sh\"]\nmax_blocks = 2\n",
+    );
+    // A clean tree: nothing to check.
+    assert!(stop_hook(&repo).is_null());
+
+    // A passing change: silence.
+    std::fs::write(repo.join("state.txt"), "ok, still\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+
+    // A failing change: the stop is sent back with the failure.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("$ sh check.sh"), "{reason}");
+    assert!(reason.contains("FAILED: state is not ok"), "{reason}");
+
+    // The next session is told the tree was left red.
+    let start = Command::new(HK)
+        .args(["hook", "session-start"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"session_id": "w", "cwd": repo, "source": "startup"});
+    start
+        .stdin
+        .as_ref()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = start.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[hk] verify: `sh check.sh` was failing"),
+        "{text}"
+    );
+
+    // Stopping again without touching anything goes through, with a notice.
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("still fail"));
+
+    // Fixed: silence again.
+    std::fs::write(repo.join("state.txt"), "ok now\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+
+    // The tally counts what the checks found: 2 passes, 1 stop sent back.
+    let stats = Command::new(HK)
+        .args(["verify", "--stats"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("Stop-time checks: 3"), "{stats}");
+    assert!(stats.contains("sent back:   1"), "{stats}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_gives_up_after_max_blocks_and_on_timeout() {
+    let name = "verify-limits";
+    let repo = verify_repo(
+        name,
+        "[verify]\nenabled = true\ncommands = [\"sh check.sh\"]\nmax_blocks = 1\n",
+    );
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+    // A second failing attempt in the same turn is one too many.
+    std::fs::write(repo.join("state.txt"), "bad again\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("still fails"));
+
+    // A check that outlives the limit never holds the stop back.
+    std::fs::write(
+        repo.join(".claude/hk.toml"),
+        "[verify]\nenabled = true\ncommands = [\"sleep 30\"]\ntimeout_secs = 1\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let v = stop_hook(&repo);
+    assert!(started.elapsed().as_secs() < 10);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("not checked"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_is_silent_when_verify_is_off() {
+    let name = "verify-off";
+    let repo = verify_repo(name, "[verify]\nenabled = false\n");
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> String {
+    let mut child = Command::new(HK)
+        .args(["hook", event])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_gets_back_what_the_session_did() {
+    let repo = verify_repo("session-memory", "");
+    let data = repo.parent().unwrap().join("data");
+    let edit = serde_json::json!({
+        "session_id": "m", "cwd": repo, "tool_name": "Edit",
+        "tool_input": {"file_path": repo.join("state.txt"), "old_string": "a", "new_string": "b"},
+    });
+    hook_in(&repo, "post-tool-use", edit);
+    // A failing test run of the same session, through `hk run`.
+    let test = "echo 'test result: FAILED. 1 passed; 2 failed; 0 ignored'; exit 101";
+    let run = Command::new(HK)
+        .args(["run", "--filter", "cargo_test", "--session", "m", "--"])
+        .args(["sh", "-c", test])
+        .env("HK_DATA_DIR", &data)
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(101));
+
+    let start = |source: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "m", "cwd": repo, "source": source}),
+        )
+    };
+    let fresh = start("startup");
+    assert!(!fresh.contains("edited in this session"), "{fresh}");
+    assert!(fresh.contains("commits: one per request"), "{fresh}");
+    assert!(fresh.contains("hk why FILE:LINE"), "{fresh}");
+
+    let after = start("compact");
+    assert!(
+        after.contains("[hk] edited in this session: state.txt"),
+        "{after}"
+    );
+    assert!(after.contains("[hk] last test run: `sh -c"), "{after}");
+    assert!(after.contains("2 failed"), "{after}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn why_reads_the_commit_behind_a_line() {
+    let repo = verify_repo("why", "");
+    let why = |target: &str| {
+        let out = Command::new(HK)
+            .args(["why", target])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, text) = why("state.txt:1");
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains(" init") && text.contains("[1 line(s)]"),
+        "{text}"
+    );
+    assert!(why("state.txt").1.contains(" init"));
+    assert_eq!(why("missing.txt").0, Some(1));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_checks_that_untested_files_compile_and_says_so() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let repo = verify_repo("verify-untested", "");
+    // A Python file no test covers, with a syntax error: sent back.
+    std::fs::write(repo.join("tool.py"), "def f(:\n    pass\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("ast.parse") && reason.contains(" tool.py"),
+        "{reason}"
+    );
+    assert!(!repo.join("__pycache__").exists());
+    assert!(reason.contains("SyntaxError"), "{reason}");
+
+    // Fixed: the stop goes through, and the user is told nothing tests it.
+    std::fs::write(repo.join("tool.py"), "def f():\n    pass\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    let msg = v["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("no test covers tool.py"), "{msg}");
+    assert!(msg.contains("only checked that they compile"), "{msg}");
+
+    // The same tree again: already judged, nothing said.
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
