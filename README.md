@@ -380,7 +380,11 @@ At session start hk injects: the git branch, how far it is ahead of or behind
 its upstream, uncommitted files and the last 3 commits, each with the start of
 its message body when it has one, since that is where the reason for a change
 is written (and, in a linked worktree, which checkout it belongs to); the stack and its build/test/lint
-commands; what CI really runs (`bitbucket-pipelines.yml`, `.gitlab-ci.yml`,
+commands, plus `run=` when the manifest makes the command that starts the app
+certain (`scripts.dev`, else `scripts.start`, with the project's package
+manager; `cargo run` for a root package with a `src/main.rs` or a `[[bin]]`;
+`python manage.py runserver` when `manage.py` exists; `deno task dev`), and
+nothing when it does not; what CI really runs (`bitbucket-pipelines.yml`, `.gitlab-ci.yml`,
 GitHub workflows); and a 2-level tree. Dot directories that the root
 `.gitignore` lists (tool state) and SQLite or lock side files are left out,
 and `src/`, `tests/` and friends list up to 40 entries. A folder that only

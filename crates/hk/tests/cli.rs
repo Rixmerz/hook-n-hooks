@@ -635,3 +635,27 @@ fn compaction_gets_back_what_the_user_asked() {
     );
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+#[test]
+fn repo_map_says_how_to_start_the_app() {
+    let root = std::env::temp_dir().join(format!("hk-run-cmd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"dev":"vite","test":"vitest"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    let cwd = root.to_string_lossy().replace('\\', "\\\\");
+    let (code, out) = hook("session-start", &format!(r#"{{"cwd":"{cwd}"}}"#));
+    assert_eq!(code, 0);
+    assert!(out.contains("run=`pnpm run dev`"), "{out}");
+
+    // No dev or start script: nothing is guessed.
+    std::fs::write(root.join("package.json"), r#"{"scripts":{"test":"x"}}"#).unwrap();
+    let (_, out) = hook("session-start", &format!(r#"{{"cwd":"{cwd}"}}"#));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(out.contains("test=`"), "{out}");
+    assert!(!out.contains("run=`"), "{out}");
+}

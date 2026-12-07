@@ -90,7 +90,12 @@ pub fn render_with(root: &Path, short: bool) -> String {
         out.push_str(&format!("stack: {}\n", names.join(", ")));
         for s in &stacks {
             let mut cmds = Vec::new();
-            for (k, v) in [("build", &s.build), ("test", &s.test), ("lint", &s.lint)] {
+            for (k, v) in [
+                ("build", &s.build),
+                ("test", &s.test),
+                ("lint", &s.lint),
+                ("run", &s.run),
+            ] {
                 if let Some(v) = v {
                     cmds.push(format!("{k}=`{v}`"));
                 }
@@ -260,6 +265,9 @@ fn repo_line(dir: &Path) -> String {
         }
         if let Some(b) = &st.build {
             s.push_str(&format!(" build=`{b}`"));
+        }
+        if let Some(r) = &st.run {
+            s.push_str(&format!(" run=`{r}`"));
         }
     }
     s.push('\n');

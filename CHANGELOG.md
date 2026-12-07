@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The repo map shows `run=` next to build/test/lint when the command that starts the app is certain: `scripts.dev` (else `scripts.start`) with the project's package manager, `cargo run` for a root package with a binary, `python manage.py runserver` for Django, `deno task dev`. Nothing is printed when unsure.
 - After a compaction, SessionStart also hands back what the user asked in the session: the last 8 prompts, oldest first, each cut to 600 characters and with secrets masked. Slash commands and prompts under 4 characters are not kept. Recorded at UserPromptSubmit whether or not `[suggest]` is on, under `[session_start]`.
 
 ## [1.9.0] - 2026-12-07
