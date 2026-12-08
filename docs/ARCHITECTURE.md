@@ -8,7 +8,7 @@ its decisions. A hook invocation takes about 1 ms plus process start-up.
 ```
 .claude-plugin/plugin.json       plugin manifest
 .claude-plugin/marketplace.json  this repo is also its own marketplace
-hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit)
+hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit), UserPromptSubmit, Stop, and the module hooks/hk.tsx
 bin/hk                           POSIX sh launcher: find or download the binary, then exec it
 crates/hk/                       the binary
   src/filters/                   one module per tool family, plus the registry
@@ -19,6 +19,8 @@ crates/hk/                       the binary
   src/scripts.rs                 resolve npm/pnpm/yarn/bun scripts, Makefile and justfile targets
   src/format.rs                  per-file format and autofix
   src/repomap.rs, src/stack.rs   SessionStart map, stack detection
+  src/compact.rs                 Stop-time advice to compact, the agent's request, its put-back
+  hooks/hk.tsx                   mod: the `compact` tool and the idle-time compaction (calls `hk compact`)
   src/stats.rs, src/paths.rs     local stats and data directory
   tests/fixtures/<tool>/         captured outputs (the few hand-written ones are listed in CRAFTED)
   tests/snapshots/               insta snapshots of the compacted outputs

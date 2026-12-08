@@ -37,6 +37,10 @@ Usage:
       tests that cover the changed files (or `verify.commands`). Exit code 0
       when they pass, 1 when they fail, 2 when they could not be checked.
       --stats prints what the Stop-time checks have found so far.
+  hk compact <request|next|loaded|mode|show|stats> [--session ID] [--cwd DIR]
+      The compaction at a good moment: what the plugin's module calls (the
+      agent's `compact` tool stores its request; `next` says what to do once
+      the turn is over), and `stats` for the numbers behind each advice.
   hk why <FILE[:LINE[-LINE]]>
       The commits behind a file, or behind a range of its lines, with what
       their messages say: the reason a line is the way it is.
@@ -77,6 +81,7 @@ fn main() {
         Some("affected") => affected_cmd(&args[1..]),
         Some("why") => why_cmd(&args[1..]),
         Some("verify") => verify_cmd(&args[1..]),
+        Some("compact") => compact_cmd(&args[1..]),
         Some("find") => {
             let query = args[1..].join(" ");
             if query.trim().is_empty() {
@@ -352,6 +357,75 @@ fn verify_cmd(args: &[String]) -> i32 {
         return 2;
     };
     hk::verify::run_now(&root, &hk::config::Config::load(&root), &exe)
+}
+
+/// `hk compact ...`: the plugin's module reaches the compaction through
+/// these; a person reads `show` and `stats`.
+fn compact_cmd(args: &[String]) -> i32 {
+    let cwd = flag(args, "--cwd")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let cfg = hk::config::Config::load(&cwd);
+    let session = flag(args, "--session")
+        .or_else(hk::tmpguard::current_session)
+        .map(|s| hk::hook::sanitize_session(&s))
+        .unwrap_or_else(|| "unknown".into());
+    let now = hk::paths::now();
+    match args.first().map(String::as_str) {
+        Some("mode") => {
+            println!(
+                "{}",
+                match hk::compact::mode(&cfg) {
+                    hk::compact::Mode::Agent => "agent",
+                    hk::compact::Mode::Suggest => "suggest",
+                    hk::compact::Mode::Off => "off",
+                }
+            );
+            0
+        }
+        Some("loaded") => {
+            hk::compact::loaded(&session);
+            0
+        }
+        Some("request") => {
+            if hk::compact::mode(&cfg) != hk::compact::Mode::Agent {
+                eprintln!("hk compact: the compact tool is off in this project ([compact] mode)");
+                return 1;
+            }
+            let get = |k: &str| flag(args, k).unwrap_or_default();
+            if let Err(e) =
+                hk::compact::request(&session, &get("--why"), &get("--keep"), &get("--then"))
+            {
+                eprintln!("hk compact: {e}");
+                return 1;
+            }
+            let facts = flag(args, "--transcript")
+                .and_then(|t| hk::compact::facts(std::path::Path::new(&t), &session, now))
+                .map(|f| format!(" Now: {f}."))
+                .unwrap_or_default();
+            println!(
+                "ok: the compaction runs when this turn ends; hk puts `keep` back after it.{facts}"
+            );
+            0
+        }
+        Some("next") => {
+            println!("{}", hk::compact::next(&session, &cfg, now));
+            0
+        }
+        Some("show") => {
+            println!("{}", hk::compact::show(&session));
+            0
+        }
+        Some("stats") => {
+            println!("{}", hk::compact::stats());
+            0
+        }
+        _ => {
+            eprintln!("usage: hk compact <request|next|loaded|mode|show|stats> [--session ID] [--cwd DIR]");
+            2
+        }
+    }
 }
 
 fn why_cmd(args: &[String]) -> i32 {

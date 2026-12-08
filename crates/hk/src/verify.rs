@@ -426,6 +426,13 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
     }
 }
 
+/// Whether `out`, what [`stop`] just returned, says the tree is failing: it
+/// sent the stop back, gave up, or named a failure it already knew. A pass,
+/// an untested note and a check that could not run are not failures.
+pub fn failing(session: &str, out: &Value) -> bool {
+    out.as_object().is_some_and(|o| !o.is_empty()) && load(session).is_some_and(|s| !s.passed)
+}
+
 /// The Stop hook's verification step. Returns the JSON to print, if any.
 pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value> {
     if !cfg.verify.enabled {

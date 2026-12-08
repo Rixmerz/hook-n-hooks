@@ -18,15 +18,15 @@ const PROMPT_CHARS: usize = 600;
 /// Shorter prompts ("ok", "go") carry no intent.
 const MIN_PROMPT_CHARS: usize = 4;
 
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     crate::paths::data_dir().join("session")
 }
 
-fn file(session: &str, kind: &str) -> PathBuf {
+pub(crate) fn file(session: &str, kind: &str) -> PathBuf {
     dir().join(format!("{session}.{kind}"))
 }
 
-fn write(path: &Path, text: &str) {
+pub(crate) fn write(path: &Path, text: &str) {
     if let Some(d) = path.parent() {
         let _ = crate::paths::create_private_dir(d);
     }
