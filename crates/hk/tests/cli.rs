@@ -1024,3 +1024,201 @@ fn stop_names_changed_lines_no_jest_test_executes() {
         ),
     );
 }
+
+/// Whether `python3 -m pytest` works here; the pytest tests below have
+/// nothing to run without it.
+#[cfg(unix)]
+fn has_pytest() -> bool {
+    Command::new("python3")
+        .args(["-c", "import pytest"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+fn write_files(repo: &std::path::Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let p = repo.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// A `src/` layout the project never installs: its own test command is
+/// `PYTHONPATH=src python3 -m pytest`, so bare `pytest` cannot import the
+/// package. That is not a test failure, and a real one must still count.
+#[cfg(unix)]
+#[test]
+fn stop_runs_src_layout_tests_that_bare_pytest_cannot_import() {
+    if !has_pytest() {
+        return;
+    }
+    let repo = verify_repo("verify-src-layout", "");
+    let test = "from tally.calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n";
+    write_files(
+        &repo,
+        &[
+            (
+                "Makefile",
+                "test:\n\tPYTHONPATH=src python3 -m pytest -q tests\n",
+            ),
+            ("src/tally/__init__.py", ""),
+            ("src/tally/calc.py", "def add(a, b):\n    return a + b\n"),
+            ("tests/test_calc.py", test),
+        ],
+    );
+    let out = Command::new(HK)
+        .arg("affected")
+        .arg(&repo)
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .output()
+        .unwrap();
+    let cmd = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        cmd.starts_with("PYTHONPATH=")
+            && cmd.contains("/src")
+            && cmd.contains("pytest tests/test_calc.py"),
+        "{cmd}"
+    );
+
+    // The tests ran and passed: the stop goes through, and says nothing.
+    let v = stop_hook(&repo);
+    assert!(v.is_null(), "{v}");
+
+    // A real failure in the same layout is still sent back, as a failure.
+    write_files(
+        &repo,
+        &[(
+            "src/tally/calc.py",
+            "def add(a, b):\n    return a + b + 1\n",
+        )],
+    );
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("assert add(1, 2) == 3"), "{reason}");
+    assert!(!reason.contains("ModuleNotFoundError"), "{reason}");
+
+    // So is a module that no longer parses: a collection error is not "could
+    // not run", it is the change breaking its own tests.
+    write_files(&repo, &[("src/tally/calc.py", "def add(:\n")]);
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("ERROR collecting tests/test_calc.py"),
+        "{reason}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A module at the root, its test in `tests/` without a `conftest.py`: the
+/// same failure to import, through a different layout.
+#[cfg(unix)]
+#[test]
+fn stop_runs_root_module_tests_that_bare_pytest_cannot_import() {
+    if !has_pytest() {
+        return;
+    }
+    let repo = verify_repo("verify-flat-layout", "");
+    write_files(
+        &repo,
+        &[
+            ("billing.py", "def total(a, b):\n    return a + b\n"),
+            (
+                "tests/test_billing.py",
+                "from billing import total\n\n\ndef test_total():\n    assert total(1, 2) == 3\n",
+            ),
+        ],
+    );
+    assert!(stop_hook(&repo).is_null());
+    write_files(&repo, &[("billing.py", "def total(a, b):\n    return 0\n")]);
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("assert total(1, 2) == 3"),
+        "{v}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// pytest exits 5 when it collected nothing (a changed test file with only
+/// helpers, or whose tests are all deselected): nothing ran, so nothing failed.
+#[cfg(unix)]
+#[test]
+fn stop_does_not_block_on_a_test_file_that_ran_no_tests() {
+    if !has_pytest() {
+        return;
+    }
+    let repo = verify_repo("verify-no-tests", "");
+    write_files(
+        &repo,
+        &[("tests/test_helpers.py", "def helper():\n    return 1\n")],
+    );
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    let msg = v["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.contains("not checked") && msg.contains("ran no tests"),
+        "{msg}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// jest exits 1 when no test relates to the changed file, which says nothing
+/// about the code. Needs `HK_TEST_JS_MODULES` (see `js_coverage_flow`) with jest.
+#[cfg(unix)]
+#[test]
+fn stop_does_not_block_when_jest_finds_no_related_test() {
+    let Some(modules) = std::env::var_os("HK_TEST_JS_MODULES").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if !modules.join("jest").is_dir() {
+        return;
+    }
+    let repo = verify_repo("verify-jest-unrelated", "");
+    std::os::unix::fs::symlink(&modules, repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    write_files(
+        &repo,
+        &[
+            ("package.json", "{\"devDependencies\":{\"jest\":\"*\"}}\n"),
+            ("a.js", "exports.a = 1;\n"),
+            (
+                "a.test.js",
+                "test('a', () => expect(require('./a').a).toBe(1));\n",
+            ),
+        ],
+    );
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "jest"]);
+    // A file no test imports: nothing related, nothing failed.
+    write_files(&repo, &[("b.js", "exports.b = 2;\n")]);
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    // A test that fails because of the change is still sent back.
+    write_files(&repo, &[("a.js", "exports.a = 2;\n")]);
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

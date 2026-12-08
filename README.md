@@ -330,8 +330,9 @@ the full log is saved.
   fail, and the next session start says the tree was left red.
 - **Never stuck:** a command that cannot start, or that runs past
   `verify.timeout_secs` (240 by default, all commands together), does not hold
-  the stop back; the notice says it was not checked. Nothing runs when the
-  working tree has no changes, or when those changes were already checked.
+  the stop back; the notice says it was not checked. So does a pytest run that
+  collected no tests (exit 5: nothing ran, nothing failed). Nothing runs when
+  the working tree has no changes, or when those changes were already checked.
 
 It is on without any configuration, so no project needs an `hk.toml` to get
 it. It is the one hook that changes what Claude does rather than what it
@@ -577,10 +578,21 @@ anything. Turn the notice off with `[disk_guard] enabled = false`.
 `hk affected [DIR]` prints the narrowest test commands for the files changed
 in the working tree (against `HEAD`, untracked included), using what each
 stack offers: `cargo test -p` per changed crate, `go test` per changed
-package, `vitest related` or `jest --findRelatedTests`, `pytest --testmon`
-when installed (otherwise the changed test files and the tests that import a
-changed module), and `deno test` the same way. `--run` runs them and exits
-with the first failure's code.
+package, `vitest related` or `jest --findRelatedTests` (with
+`--passWithNoTests`: jest exits 1 when nothing relates to the change),
+`pytest --testmon` when installed (otherwise the changed test files and the
+tests that import a changed module), and `deno test` the same way. `--run`
+runs them and exits with the first failure's code.
+
+A bare `pytest` imports a test's modules from the test's own folder, so it
+cannot find a package under `src/` (or a module at the root, with the tests in
+`tests/`) unless the project installed it or sets `pythonpath`; collection
+then fails with `ModuleNotFoundError`, which says nothing about the tests. The
+pytest command therefore starts with `PYTHONPATH=<dir>`, the folder each
+changed module is imported from (the first one above it that is not a
+package, so `src/` for `src/tally/rules/base.py`), ahead of any `PYTHONPATH`
+you already have. A collection error that remains (a syntax error, a renamed
+import) is a real failure and is sent back.
 
 ## Why a line is the way it is
 

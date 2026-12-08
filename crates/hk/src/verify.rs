@@ -12,8 +12,9 @@
 //!   through and the user is told the tests still fail.
 //! - With `verify.coverage`, passing Python, vitest or jest tests that execute none of some
 //!   changed lines are sent back the same way (see [`crate::coverage`]).
-//! - A command that cannot start or runs past `verify.timeout_secs` never
-//!   holds a stop back: it is reported and the stop goes through.
+//! - A command that cannot start, runs past `verify.timeout_secs`, or is a
+//!   pytest run that collected no tests never holds a stop back: it is
+//!   reported and the stop goes through.
 //!
 //! The commands are `verify.commands` when set, else those of
 //! [`crate::affected`]. Each runs through `hk run`, so its full log is saved
@@ -157,6 +158,16 @@ fn also_verdict(r: Ran, cmd: &str) -> Ran {
     }
 }
 
+/// Exit codes that are not a verdict on the code. pytest 5 is "no tests were
+/// collected" (a changed test file whose tests are all deselected, or only
+/// helpers): nothing ran, so nothing failed. Not 2 or 4: collection errors
+/// and conftest errors also report a changed module that no longer imports
+/// (a syntax error, a renamed symbol), and the exit code does not say which.
+fn no_verdict(argv: &[String], code: i32) -> Option<&'static str> {
+    let pytest = crate::filters::Cmd::from_argv(argv).is_some_and(|c| c.program == "pytest");
+    (pytest && code == 5).then_some("ran no tests")
+}
+
 /// Run one command line through `hk run` in `root`, killed at `deadline`.
 fn run_one(
     hk: &Path,
@@ -166,9 +177,20 @@ fn run_one(
     deadline: Instant,
     env: &[(String, String)],
 ) -> Ran {
-    // `hk run` takes an argv; a line it cannot split goes through the shell.
-    let argv = crate::shell::split_words(cmd)
-        .filter(|w| !w.is_empty() && !cmd.contains(['|', '&', ';', '<', '>', '$', '`']))
+    // `NAME=value` words in front are the command's environment, not its
+    // program; `hk run` takes an argv, and a line it cannot split goes
+    // through the shell.
+    let (assigned, line) = crate::affected::split_env(cmd);
+    let assigned: Vec<(String, String)> = crate::shell::split_words(assigned)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|w| {
+            w.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect();
+    let argv = crate::shell::split_words(line)
+        .filter(|w| !w.is_empty() && !line.contains(['|', '&', ';', '<', '>', '$', '`']))
         .unwrap_or_else(|| vec!["sh".into(), "-c".into(), cmd.into()]);
     let out_path = crate::paths::data_dir()
         .join("verify")
@@ -190,6 +212,7 @@ fn run_one(
         .env("NO_COLOR", "1")
         .env("CI", "1")
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .envs(assigned.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -221,7 +244,10 @@ fn run_one(
         Some(s) if s.success() => Ran::Pass,
         // 127: `hk run` could not start the program. Not a test failure.
         Some(s) if s.code() == Some(127) => Ran::Unknown(format!("`{cmd}` could not be started")),
-        Some(s) => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
+        Some(s) => match s.code().and_then(|c| no_verdict(&argv, c)) {
+            Some(why) => Ran::Unknown(format!("`{cmd}` {why} (exit {})", s.code().unwrap_or(0))),
+            None => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
+        },
     }
 }
 
@@ -608,6 +634,21 @@ mod tests {
             also_verdict(Ran::Unknown("u".into()), "c"),
             Ran::Unknown(w) if w == "u"
         ));
+    }
+
+    #[test]
+    fn only_pytests_exit_five_is_not_a_verdict() {
+        let argv = |s: &str| crate::shell::split_words(s).unwrap();
+        for c in ["pytest tests/a.py", "python3 -m pytest", "uv run pytest -q"] {
+            assert_eq!(no_verdict(&argv(c), 5), Some("ran no tests"), "{c}");
+            // 1 is a failed test; 2 and 4 may be a changed module that no
+            // longer imports; 3 is pytest itself failing.
+            for code in [1, 2, 3, 4] {
+                assert_eq!(no_verdict(&argv(c), code), None, "{c} {code}");
+            }
+        }
+        assert_eq!(no_verdict(&argv("cargo test"), 5), None);
+        assert_eq!(no_verdict(&argv("sh check.sh"), 5), None);
     }
 
     #[test]
