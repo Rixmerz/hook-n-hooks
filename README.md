@@ -454,7 +454,9 @@ what must survive and what to go on with.
     compaction starts a few seconds after the turn ends.
 
 `hk compact stats` lists the outcomes and, for each advice, its numbers and
-whether a compaction followed, so the thresholds can be judged by data.
+whether a compaction followed, so the thresholds can be judged by data. Its
+`ignored` line counts the advice the agent let pass (no `compact` call before
+the next advice or within 6 hours), derived from the same log at no cost.
 
 ## Configuration
 
