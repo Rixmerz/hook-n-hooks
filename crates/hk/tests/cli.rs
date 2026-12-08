@@ -377,6 +377,7 @@ fn stop_sends_failing_tests_back_and_then_lets_go() {
     let reason = v["reason"].as_str().unwrap();
     assert!(reason.contains("$ sh check.sh"), "{reason}");
     assert!(reason.contains("FAILED: state is not ok"), "{reason}");
+    assert!(reason.ends_with(LESSON), "{reason}");
 
     // The next session is told the tree was left red.
     let start = Command::new(HK)
@@ -470,6 +471,10 @@ fn ran(repo: &std::path::Path) -> usize {
     std::fs::read_to_string(repo.parent().unwrap().join("ran.log")).map_or(0, |t| t.lines().count())
 }
 
+/// The line a failure send-back ends with unless `verify.lesson = false`.
+#[cfg(unix)]
+const LESSON: &str = "If the cause is a rule no file in the repository states, add it to the project's instructions as a requirement a change must meet.";
+
 #[cfg(unix)]
 const MARK: &str = "echo x >> ../ran.log";
 
@@ -522,6 +527,7 @@ fn also_exit_one_blocks_and_is_bounded_by_max_blocks() {
         "{reason}"
     );
     assert!(reason.contains("layout drifted"), "{reason}");
+    assert!(reason.ends_with(LESSON), "{reason}");
     // A second failing attempt is one too many: the stop goes through.
     std::fs::write(repo.join("state.txt"), "b\n").unwrap();
     let v = stop_hook(&repo);
@@ -537,6 +543,24 @@ fn also_exit_one_blocks_and_is_bounded_by_max_blocks() {
     assert!(stats.contains("sent back:   1"), "{stats}");
     assert!(stats.contains("gave up:     1"), "{stats}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn lesson_false_removes_the_line_from_both_kinds_of_failure() {
+    for (name, commands, also) in [
+        ("lesson-off-tests", Some("sh check.sh"), None),
+        ("lesson-off-also", None, Some("sh -c 'exit 1'")),
+    ] {
+        let also: Vec<&str> = also.into_iter().collect();
+        let repo = also_repo(name, commands, &also, "lesson = false\n");
+        std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+        let v = stop_hook(&repo);
+        assert_eq!(v["decision"], "block", "{v}");
+        let reason = v["reason"].as_str().unwrap();
+        assert!(!reason.contains(LESSON), "{reason}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
 }
 
 #[cfg(unix)]
@@ -874,6 +898,7 @@ fn stop_names_changed_lines_no_test_executes() {
         "{reason}"
     );
     assert!(reason.contains("Add a test that covers them"), "{reason}");
+    assert!(!reason.contains(LESSON), "{reason}");
 
     // Nothing is left in the project, nor in the data folder.
     assert!(!repo.join(".coverage").exists());

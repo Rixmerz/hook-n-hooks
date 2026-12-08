@@ -110,6 +110,10 @@ pub struct Verify {
     /// executes. It makes the test run slower: pytest then runs with coverage
     /// and without `--testmon`.
     pub coverage: bool,
+    /// On by default. End the reason of a stop sent back for a failed check
+    /// with a line asking Claude to record the cause as a requirement when no
+    /// file in the repository states it. Not added to coverage send-backs.
+    pub lesson: bool,
 }
 
 impl Default for Verify {
@@ -121,6 +125,7 @@ impl Default for Verify {
             timeout_secs: 240,
             max_blocks: 2,
             coverage: false,
+            lesson: true,
         }
     }
 }

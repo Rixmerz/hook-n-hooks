@@ -290,7 +290,9 @@ the full log is saved.
   parse) and, when that passes, tells you once which files no test covers. A
   silent pass always means tests ran.
 - **They fail:** the stop is sent back with the failing tests, and Claude
-  goes on with the turn to fix them.
+  goes on with the turn to fix them. The message ends with one line asking
+  Claude to add the cause to the project's instructions as a requirement when
+  no file in the repository states it; `verify.lesson = false` removes it.
 - **Changed lines no test executes (opt-in; Python, vitest, jest):** with
   `verify.coverage = true`, `verify.commands` empty and a pytest (with
   `pytest-cov` installed), vitest (with `@vitest/coverage-v8` or
@@ -390,6 +392,7 @@ also = []                # run after the tests pass: exit 1 sends the stop back,
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
 coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest; slower run)
+lesson = true            # end a failure send-back with a line asking to record an unstated rule as a requirement
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies
