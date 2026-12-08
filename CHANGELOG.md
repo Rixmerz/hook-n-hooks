@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-07
+
+### Added
+
+- `[verify] also`: extra command lines the Stop hook (and `hk verify`) runs after the tests pass, or alone when no test applies to the change, without coverage. Exit 1 sends the stop back like a failing test (under `max_blocks`); any other exit code, or a command that cannot start, is reported in one line and never blocks. Counted in `hk verify --stats` as sent back, gave up or not checked.
+
 ## [1.9.0] - 2026-12-07
 
 ### Added

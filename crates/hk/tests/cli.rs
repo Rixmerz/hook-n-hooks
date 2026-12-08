@@ -452,6 +452,188 @@ fn stop_gives_up_after_max_blocks_and_on_timeout() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// A repo whose `verify.also` is `also` and whose tests are `commands`
+/// (`None`: whatever `hk affected` finds, which for `state.txt` is nothing).
+#[cfg(unix)]
+fn also_repo(name: &str, commands: Option<&str>, also: &[&str], extra: &str) -> std::path::PathBuf {
+    let quoted: Vec<String> = also.iter().map(|c| format!("{c:?}")).collect();
+    let cmds = commands.map_or(String::new(), |c| format!("commands = [{c:?}]\n"));
+    verify_repo(
+        name,
+        &format!("[verify]\n{cmds}also = [{}]\n{extra}", quoted.join(", ")),
+    )
+}
+
+/// How many times a check that appends to `../ran.log` ran.
+#[cfg(unix)]
+fn ran(repo: &std::path::Path) -> usize {
+    std::fs::read_to_string(repo.parent().unwrap().join("ran.log")).map_or(0, |t| t.lines().count())
+}
+
+#[cfg(unix)]
+const MARK: &str = "echo x >> ../ran.log";
+
+#[cfg(unix)]
+#[test]
+fn also_passing_lets_the_stop_through_silently() {
+    // Tests pass, and `also` runs after them.
+    let repo = also_repo("also-pass", Some("sh check.sh"), &[MARK], "");
+    std::fs::write(repo.join("state.txt"), "ok, changed\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    assert_eq!(ran(&repo), 1);
+    // The same tree again is already judged: not run twice.
+    assert!(stop_hook(&repo).is_null());
+    assert_eq!(ran(&repo), 1);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn also_runs_when_no_test_applies() {
+    // Nothing for `hk affected` to run on a changed text file.
+    let repo = also_repo("also-no-tests", None, &[MARK], "");
+    std::fs::write(repo.join("state.txt"), "changed\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    assert_eq!(ran(&repo), 1);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+
+    // A clean tree still runs nothing.
+    let repo = also_repo("also-clean", None, &[MARK], "");
+    assert!(stop_hook(&repo).is_null());
+    assert_eq!(ran(&repo), 0);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn also_exit_one_blocks_and_is_bounded_by_max_blocks() {
+    let repo = also_repo(
+        "also-fail",
+        None,
+        &["sh -c 'echo layout drifted; exit 1'"],
+        "max_blocks = 1\n",
+    );
+    std::fs::write(repo.join("state.txt"), "a\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("$ sh -c 'echo layout drifted; exit 1'"),
+        "{reason}"
+    );
+    assert!(reason.contains("layout drifted"), "{reason}");
+    // A second failing attempt is one too many: the stop goes through.
+    std::fs::write(repo.join("state.txt"), "b\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("still fails"));
+    // Counted like test failures.
+    let stats = Command::new(HK)
+        .args(["verify", "--stats"])
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("sent back:   1"), "{stats}");
+    assert!(stats.contains("gave up:     1"), "{stats}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn also_that_cannot_run_never_blocks() {
+    for (i, cmd) in [
+        "sh -c 'exit 2'",
+        "sh -c 'exit 3'",
+        "hk-no-such-tool check --now",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo = also_repo(&format!("also-unrun-{i}"), None, &[cmd], "");
+        std::fs::write(repo.join("state.txt"), "a\n").unwrap();
+        let v = stop_hook(&repo);
+        assert!(v.get("decision").is_none(), "{cmd}: {v}");
+        let msg = v["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("not checked") && msg.contains(cmd), "{msg}");
+        assert_eq!(msg.lines().count(), 1, "{msg}");
+        let stats = Command::new(HK)
+            .args(["verify", "--stats"])
+            .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+            .output()
+            .unwrap();
+        let stats = String::from_utf8_lossy(&stats.stdout);
+        assert!(stats.contains("not checked: 1"), "{stats}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn also_does_not_run_when_the_tests_fail() {
+    let repo = also_repo("also-after-fail", Some("sh check.sh"), &[MARK], "");
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("$ sh check.sh"));
+    assert_eq!(ran(&repo), 0);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn also_shares_the_time_limit() {
+    let repo = also_repo("also-timeout", None, &["sleep 30"], "timeout_secs = 1\n");
+    std::fs::write(repo.join("state.txt"), "a\n").unwrap();
+    let started = std::time::Instant::now();
+    let v = stop_hook(&repo);
+    assert!(started.elapsed().as_secs() < 10);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains("not checked"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn also_empty_changes_nothing() {
+    let repo = verify_repo("also-default", "[verify]\ncommands = [\"sh check.sh\"]\n");
+    std::fs::write(repo.join("state.txt"), "ok, changed\n").unwrap();
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_verify_runs_also_and_reports_it_in_the_exit_code() {
+    let run = |repo: &std::path::Path| {
+        let out = Command::new(HK)
+            .arg("verify")
+            .arg(repo)
+            .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+            .env("HK_CONFIG", "/nonexistent/hk.toml")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    for (i, (cmd, code)) in [
+        ("sh -c 'exit 0'", 0),
+        ("sh -c 'exit 1'", 1),
+        ("sh -c 'exit 2'", 2),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo = also_repo(&format!("also-manual-{i}"), None, &[cmd], "");
+        std::fs::write(repo.join("state.txt"), "a\n").unwrap();
+        let (got, text) = run(&repo);
+        assert_eq!(got, Some(*code), "{cmd}: {text}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn stop_is_silent_when_verify_is_off() {

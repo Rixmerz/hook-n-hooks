@@ -308,6 +308,20 @@ the full log is saved.
   report, git failing) leaves the check as it is without it. The coverage
   data stays in hk's data folder and is deleted; nothing is written in the
   project.
+- **Extra checks (`verify.also`):** command lines that run after those
+  commands pass, or alone when no test applies to the change, and without
+  coverage. Exit 1 sends the stop back with the command and its output, under
+  the same `max_blocks`; any other exit code, or a command that cannot start,
+  means the check could not run: the stop goes through with one line saying
+  so. They share `verify.timeout_secs`. hk knows nothing about the tools:
+
+  ```toml
+  [verify]
+  also = [
+    "layout-inspector check http://localhost:3000 --baseline .hk-layout.json",
+    "flowtrace check --changed -- node scripts/smoke.js",
+  ]
+  ```
 - **Bounded:** a stop is sent back at most `verify.max_blocks` times in a row
   (2 by default). If Claude stops again without having changed a file, the
   stop goes through. Either way you get a one-line notice that the tests still
@@ -372,6 +386,7 @@ timeout_secs = 20        # give up on a checker that runs longer
 [verify]
 enabled = true           # at Stop, run the tests of the changes; send failures back
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
+also = []                # run after the tests pass: exit 1 sends the stop back, other failures to run are only reported
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
 coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest; slower run)
