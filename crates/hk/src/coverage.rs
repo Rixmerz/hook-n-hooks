@@ -64,6 +64,7 @@ impl Prepared {
 pub type Lines = BTreeMap<String, Vec<u32>>;
 
 fn is_pytest(cmd: &str) -> bool {
+    let cmd = crate::affected::split_env(cmd).1;
     cmd == "pytest" || cmd.starts_with("pytest ")
 }
 
@@ -113,12 +114,13 @@ pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -
     };
     if let Some(at) = py {
         let report = dir.join(format!("{session}-cov.json"));
-        let base = if cmds[at] == "pytest --testmon" {
+        let (env, bare) = crate::affected::split_env(&cmds[at]);
+        let base = if bare == "pytest --testmon" {
             let sel = crate::affected::pytest_selection(files, root);
             if sel.is_empty() {
-                "pytest".to_string()
+                format!("{env}pytest")
             } else {
-                format!("pytest {}", crate::affected::quoted(&sel))
+                format!("{env}pytest {}", crate::affected::quoted(&sel))
             }
         } else {
             cmds[at].clone()
@@ -362,6 +364,14 @@ pub fn uncovered(root: &Path, files: &[PathBuf], prep: &Prepared) -> Option<Line
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pytest_command_keeps_its_environment() {
+        assert!(is_pytest("pytest --testmon"));
+        assert!(is_pytest("PYTHONPATH='/p/src' pytest tests/a.py"));
+        assert!(!is_pytest("PYTHONPATH=/p pytester"));
+        assert!(!is_pytest("npx jest"));
+    }
 
     #[test]
     fn hunk_headers_give_the_new_side_lines() {

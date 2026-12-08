@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-08
+
+### Added
+
+- `[verify] lesson` (on by default): when a check fails at Stop and the stop is sent back, the reason ends with one line asking Claude to add the cause to the project's instructions as a requirement if no file in the repository states it. Not added to the coverage send-back, to notices, or to `hk verify` run by hand; `lesson = false` removes it.
+- Compact at a good moment (`[compact]`, on by default): when the context passes a size (`compact.worth_tokens` 150,000 or 50% of the window at a clean break with a warm prompt cache and a payback within `compact.max_payback_turns`; `compact.pressing_tokens` 300,000 or 80% whatever the tree), the Stop hook sends the stop back once with the numbers (context, cache warm or cold, cost of compacting and turns to pay for itself, in input-token equivalents) and offers the agent a `compact` tool. The plugin ships a small module (`hooks/hk.tsx`) that registers the tool (`why`, `keep`, `then`), compacts the session once the turn is over with instructions hk builds, puts `keep` back after the compaction under a heading, once, and submits `then` as the next prompt. Without module support the person gets a `systemMessage` instead and nothing blocks. `hk compact stats` shows the numbers behind each advice; `mode = "suggest"` or `enabled = false` turn the agent's part or all of it off.
+
+### Fixed
+
+- Stop-time verify no longer sends a stop back for a Python test run that could not import the project. Bare `pytest` does not put `src/` (nor the root, with tests in `tests/`) on the import path, so in a `src/` layout whose own test command is `PYTHONPATH=src python3 -m pytest` it failed at collection with `ModuleNotFoundError` and cost a turn. The pytest commands of `hk affected` and `hk verify` now start with `PYTHONPATH=<import root of each changed module>`; `verify.commands` may also begin with `NAME=value` assignments. A real failing test, or a changed module that no longer imports, is still sent back.
+- A pytest run that collected no tests (exit 5, e.g. a changed test file with only helpers) is reported as not checked instead of sent back as a failure.
+- `hk affected` runs `jest --passWithNoTests --findRelatedTests`: jest exits 1 when no test relates to the changed file, which blocked the stop with no test failing.
+
 ## [1.10.0] - 2026-12-07
 
 ### Added

@@ -8,10 +8,15 @@
 //! - Rust: `cargo test -p <crate>` for each crate with a changed file.
 //! - Go: `go test` on each changed package.
 //! - JS/TS with vitest: `vitest related --run <files>`; with jest:
-//!   `jest --findRelatedTests <files>`. Both follow the import graph.
+//!   `jest --passWithNoTests --findRelatedTests <files>`. Both follow the
+//!   import graph; jest exits 1 when nothing is related, unless told that
+//!   is fine.
 //! - Python: `pytest --testmon` when pytest-testmon is installed; otherwise
 //!   `pytest` on the changed test files plus the test files that import a
-//!   changed module (by name).
+//!   changed module (by name). Bare `pytest` puts neither the project root
+//!   nor `src/` on the import path, so the command starts with
+//!   `PYTHONPATH=<import root of each changed module>` (see
+//!   [`python_path`]).
 //! - Deno: `deno test` on the same kind of selection as Python.
 //!
 //! The commands are printed, one per line; with `--run` they are run in
@@ -138,7 +143,9 @@ fn js(files: &[PathBuf], root: &Path) -> Option<String> {
     if pkg.contains("\"vitest\"") {
         Some(format!("npx vitest related --run {list}"))
     } else if pkg.contains("\"jest\"") {
-        Some(format!("npx jest --findRelatedTests {list}"))
+        Some(format!(
+            "npx jest --passWithNoTests --findRelatedTests {list}"
+        ))
     } else {
         None
     }
@@ -239,17 +246,68 @@ pub fn pytest_selection(files: &[PathBuf], root: &Path) -> Vec<String> {
     )
 }
 
+/// The directory a module is imported from: the first one above `file`
+/// that is not itself a package (`src/` for `src/tally/rules/base.py`, the
+/// root for `billing.py`), never above `root`.
+fn import_root(file: &Path, root: &Path) -> PathBuf {
+    let mut dir = file.parent().unwrap_or(root);
+    while dir != root && dir.starts_with(root) && dir.join("__init__.py").is_file() {
+        dir = dir.parent().unwrap_or(root);
+    }
+    (if dir.starts_with(root) { dir } else { root }).to_path_buf()
+}
+
+/// The `PYTHONPATH=... ` prefix of a pytest command, or empty. A bare
+/// `pytest` imports test modules by putting their own folder on the path,
+/// not the project root nor `src/`, so a test of a module under a `src/`
+/// layout (or of a root module, with tests in `tests/` and no `conftest.py`)
+/// cannot import it unless the project installed the package or sets
+/// `pythonpath`. Collection then fails with an `ImportError` that says
+/// nothing about the tests. Each changed module's import root goes on the
+/// path (absolute: the tests may change directory), ahead of whatever
+/// `PYTHONPATH` the session already had.
+fn python_path(files: &[PathBuf], root: &Path) -> String {
+    let dirs: BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|f| ext(f) == "py" && !is_test_file(f))
+        .map(|f| import_root(f, root))
+        .collect();
+    if dirs.is_empty() {
+        return String::new();
+    }
+    let given = std::env::var_os("PYTHONPATH").unwrap_or_default();
+    let mut all: Vec<PathBuf> = dirs.into_iter().collect();
+    all.extend(std::env::split_paths(&given).filter(|p| !p.as_os_str().is_empty()));
+    match std::env::join_paths(all) {
+        Ok(v) => format!(
+            "PYTHONPATH={} ",
+            quoted(&[v.to_string_lossy().into_owned()])
+        ),
+        Err(_) => String::new(),
+    }
+}
+
+/// A command line split into its leading `NAME=value ` assignments (with
+/// the trailing space) and the command itself.
+pub(crate) fn split_env(cmd: &str) -> (&str, &str) {
+    match crate::shell::parse(cmd) {
+        Some(s) if s.prefix.is_empty() => (s.env, s.rest),
+        _ => ("", cmd),
+    }
+}
+
 fn python(files: &[PathBuf], root: &Path) -> Option<String> {
     if !files.iter().any(|f| ext(f) == "py") {
         return None;
     }
+    let env = python_path(files, root);
     if has_testmon(root) {
-        return Some("pytest --testmon".to_string());
+        return Some(format!("{env}pytest --testmon"));
     }
     let tests = tests_by_name(files, root, &["py"]);
     (!tests.is_empty()).then(|| {
         format!(
-            "pytest {}",
+            "{env}pytest {}",
             rel_list(&tests.iter().collect::<Vec<_>>(), root)
         )
     })
@@ -421,5 +479,98 @@ mod tests {
         let got = tests_by_name(&[dir.join("billing.py")], &dir, &["py"]);
         assert_eq!(got, vec![dir.join("tests/test_billing.py")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn project(name: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hk-affected-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn import_root_is_the_first_folder_that_is_not_a_package() {
+        let d = project(
+            "root",
+            &[
+                "src/tally/__init__.py",
+                "src/tally/rules/__init__.py",
+                "src/tally/rules/base.py",
+                "billing.py",
+                "pkg/__init__.py",
+                "pkg/a.py",
+            ],
+        );
+        assert_eq!(
+            import_root(&d.join("src/tally/rules/base.py"), &d),
+            d.join("src")
+        );
+        assert_eq!(import_root(&d.join("billing.py"), &d), d);
+        // The root itself being a package does not lift the root above itself.
+        std::fs::write(d.join("__init__.py"), "").unwrap();
+        assert_eq!(import_root(&d.join("pkg/a.py"), &d), d);
+        assert_eq!(import_root(&d.join("billing.py"), &d), d);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pytest_gets_the_import_root_of_the_changed_modules() {
+        let d = project(
+            "env",
+            &[
+                "src/tally/__init__.py",
+                "src/tally/checkout.py",
+                "tests/test_checkout.py",
+            ],
+        );
+        std::fs::write(
+            d.join("tests/test_checkout.py"),
+            "from tally.checkout import price\n",
+        )
+        .unwrap();
+        let files = vec![d.join("src/tally/checkout.py")];
+        let want = format!(
+            "PYTHONPATH={} ",
+            quoted(&[d.join("src").display().to_string()])
+        );
+        // No `PYTHONPATH` of the session: just the import root.
+        if std::env::var_os("PYTHONPATH").is_none() {
+            assert_eq!(python_path(&files, &d), want);
+            let cmd = python(&files, &d).unwrap();
+            assert!(cmd.starts_with(&want), "{cmd}");
+            assert!(cmd[want.len()..].starts_with("pytest "), "{cmd}");
+        }
+        // Changed tests alone, or non-Python files, add nothing.
+        assert_eq!(python_path(&[d.join("tests/test_checkout.py")], &d), "");
+        assert_eq!(python_path(&[d.join("README.md")], &d), "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn splits_the_environment_off_a_command() {
+        assert_eq!(
+            split_env("PYTHONPATH=/a pytest x"),
+            ("PYTHONPATH=/a ", "pytest x")
+        );
+        assert_eq!(split_env("A=1 B='x y' pytest"), ("A=1 B='x y' ", "pytest"));
+        assert_eq!(split_env("pytest x"), ("", "pytest x"));
+        assert_eq!(split_env("A=1 pytest | tail"), ("", "A=1 pytest | tail"));
+    }
+
+    #[test]
+    fn jest_passes_when_nothing_is_related() {
+        let d = project("jest", &["package.json", "a.js"]);
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"devDependencies":{"jest":"29"}}"#,
+        )
+        .unwrap();
+        let cmd = js(&[d.join("a.js")], &d).unwrap();
+        assert_eq!(cmd, "npx jest --passWithNoTests --findRelatedTests a.js");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
