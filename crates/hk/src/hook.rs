@@ -27,7 +27,7 @@ fn cwd_of(input: &Value) -> PathBuf {
 }
 
 /// Keep only characters that are safe to embed unquoted in a command line.
-fn sanitize_session(s: &str) -> String {
+pub fn sanitize_session(s: &str) -> String {
     let s: String = s
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -461,6 +461,22 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     if let Some(m) = out.get("systemMessage").and_then(Value::as_str) {
         notes.push(m.to_string());
     }
+    // After verify, which goes first: at a good moment, offer the compaction.
+    let tree = if out.get("decision").and_then(Value::as_str) == Some("block") {
+        crate::compact::Tree::Blocked
+    } else if crate::verify::failing(&session, &out) {
+        crate::compact::Tree::Red
+    } else {
+        crate::compact::Tree::Clean
+    };
+    match crate::compact::ask(input, &session, &cfg, tree, crate::paths::now()) {
+        Some(crate::compact::Advice::Block(reason)) => {
+            out["decision"] = json!("block");
+            out["reason"] = json!(reason);
+        }
+        Some(crate::compact::Advice::Say(m)) => notes.push(m),
+        None => {}
+    }
     if !notes.is_empty() {
         out["systemMessage"] = json!(notes.join("\n"));
     }
@@ -653,16 +669,25 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push_str(&n);
         notes.push('\n');
     }
+    let short = input.get("source").and_then(Value::as_str) == Some("compact");
+    // What the agent asked to keep before this compaction, once.
+    let handoff = if short {
+        crate::compact::session_start(&session_of(input), &cfg, crate::paths::now())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     if !cfg.session_start.enabled {
+        notes.push_str(&handoff);
         return (!notes.is_empty()).then_some(notes);
     }
-    let short = input.get("source").and_then(Value::as_str) == Some("compact");
     let root = crate::paths::project_root(&cwd);
     if short {
         // The summary may have lost what the session did; hk saw it go by.
         if let Some(n) = crate::session::resume_note(&session_of(input), &root) {
             notes.push_str(&n);
         }
+        notes.push_str(&handoff);
     } else {
         crate::session::prune();
     }

@@ -1,5 +1,6 @@
 {
-  "description": "hook-n-hooks: compact Bash and MCP output, format touched files, inject a repo map.",
+  "description": "hook-n-hooks: compact Bash and MCP output, format touched files, inject a repo map, verify before stopping, compact at a good moment.",
+  "modules": ["./hk.tsx"],
   "hooks": {
     "SessionStart": [
       {

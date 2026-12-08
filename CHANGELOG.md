@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compact at a good moment (`[compact]`, on by default): when the context passes a size (`compact.worth_tokens` 150,000 or 50% of the window at a clean break with a warm prompt cache and a payback within `compact.max_payback_turns`; `compact.pressing_tokens` 300,000 or 80% whatever the tree), the Stop hook sends the stop back once with the numbers (context, cache warm or cold, cost of compacting and turns to pay for itself, in input-token equivalents) and offers the agent a `compact` tool. The plugin ships a small module (`hooks/hk.tsx`) that registers the tool (`why`, `keep`, `then`), compacts the session once the turn is over with instructions hk builds, puts `keep` back after the compaction under a heading, once, and submits `then` as the next prompt. Without module support the person gets a `systemMessage` instead and nothing blocks. `hk compact stats` shows the numbers behind each advice; `mode = "suggest"` or `enabled = false` turn the agent's part or all of it off.
+
 ## [1.10.0] - 2026-12-07
 
 ### Added

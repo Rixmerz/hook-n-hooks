@@ -17,6 +17,7 @@ pub struct Config {
     pub format: Format,
     pub check: Check,
     pub verify: Verify,
+    pub compact: Compact,
     pub commits: Commits,
     pub prune: Prune,
     pub session_start: Toggle,
@@ -121,6 +122,41 @@ impl Default for Verify {
             timeout_secs: 240,
             max_blocks: 2,
             coverage: false,
+        }
+    }
+}
+
+/// Stop-time handoff before a compaction (see [`crate::compact`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Compact {
+    /// On by default. At most one stop per level is sent back, and only to
+    /// ask for a handoff; `false` turns off measuring, the request and the
+    /// put-back after a compaction.
+    pub enabled: bool,
+    /// The context size, in tokens, from which a natural break is a good
+    /// moment to compact; on a 200k window that is 50% of it when lower.
+    pub worth_tokens: u64,
+    /// The context size from which the handoff is asked for whatever state
+    /// the tree is in; 80% of the window when lower.
+    pub pressing_tokens: u64,
+    /// `"agent"` (default): the agent is offered the `compact` tool, when the
+    /// plugin's module is loaded; `"suggest"`: only the person is told;
+    /// `"off"`: same as `enabled = false`.
+    pub mode: String,
+    /// At the first level, advise only when compacting pays for itself within
+    /// this many turns.
+    pub max_payback_turns: u64,
+}
+
+impl Default for Compact {
+    fn default() -> Self {
+        Compact {
+            enabled: true,
+            worth_tokens: 150_000,
+            pressing_tokens: 300_000,
+            mode: "agent".into(),
+            max_payback_turns: 10,
         }
     }
 }
@@ -267,6 +303,7 @@ impl Default for Config {
             format: Format::default(),
             check: Check::default(),
             verify: Verify::default(),
+            compact: Compact::default(),
             commits: Commits::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
@@ -388,6 +425,17 @@ mod tests {
         assert_eq!(c.check.timeout_secs, 20);
         assert!(c.verify.enabled && c.commits.intent);
         assert_eq!((c.verify.timeout_secs, c.verify.max_blocks), (240, 2));
+        assert!(c.compact.enabled);
+        assert_eq!(
+            (c.compact.worth_tokens, c.compact.pressing_tokens),
+            (150_000, 300_000)
+        );
+        let c = Config::parse("[compact]\nenabled = false\nworth_tokens = 90000\n").unwrap();
+        assert!(!c.compact.enabled);
+        assert_eq!(
+            (c.compact.worth_tokens, c.compact.pressing_tokens),
+            (90_000, 300_000)
+        );
     }
 
     #[test]

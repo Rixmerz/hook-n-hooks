@@ -342,6 +342,93 @@ number to watch is `sent back`, the turns that would have ended on failing
 tests (`uncovered` counts the passes that named lines no test executes). If it stays at zero for your projects, the check is not earning its
 time.
 
+## Compact at a good moment
+
+Claude Code compacts when the context crosses its own threshold, often in the
+middle of work, and the summary loses the thread. hk cannot run `/compact`
+itself, but it can see the size of the context and say so at a good moment, and
+the plugin ships a small module that lets the agent compact *itself*, saying
+what must survive and what to go on with.
+
+- **What triggers it.** At every Stop hk reads the usage of the last assistant
+  entry in the *end* of the transcript (the last 2 MiB; a transcript of hundreds
+  of MB costs the same) and adds `input + cache read + cache creation` tokens.
+  The window is 200,000 tokens, or 1,000,000 when the model id says `[1m]` or
+  the session already showed more than 200,000. Level `worth` starts at
+  `compact.worth_tokens` (150,000) or 50% of the window, whichever is lower;
+  level `pressing` at `compact.pressing_tokens` (300,000) or 80%. At `worth` hk
+  acts only at a natural break (this Stop's verify passed, had nothing to check
+  or had already judged the tree) and only when compacting pays off (below); at
+  `pressing` it acts whatever the tree. It never acts in a Stop in which verify
+  sent the stop back (verify goes first), nor in a stop that already follows a
+  block. At most once per level and session, none within 30 minutes of the
+  previous one or of a compaction hk saw, and the counters re-arm when the
+  context drops back or a compaction happens.
+- **What it costs, in numbers.** A summary re-reads the whole context: at the
+  cache-read price while the prompt cache is warm, at the full input price once
+  it went cold. The cache counts as warm when the last assistant entry is
+  younger than 5 minutes (1 hour when the transcript shows 1-hour cache writes)
+  minus a 30 s margin; computed from the transcript, never assumed. hk keeps no
+  price list and never states a dollar figure: it works in input-token
+  equivalents with the published ratios (cache read 0.1x, cache write 1.25x,
+  output 5x). Cost of compacting now = context x (0.1 warm, 1.0 cold) + a
+  summary assumed at 3,000 output tokens + a new context assumed at 20,000
+  tokens written to the cache. Each later turn then saves (context - 20,000) x
+  0.1. Turns to pay for itself = ceil(cost / saving). At `worth` hk advises only
+  with a warm cache and a payback within `compact.max_payback_turns` (10); at
+  `pressing` it advises either way and says when the cache is cold. These
+  constants are named in `compact.rs` (`AFTER_TOKENS`, `SUMMARY_OUT`, `READ_W`,
+  `WRITE_W`, `OUT_W`, `TTL_S`, `TTL_LONG_S`, `WARM_MARGIN_S`); only the three
+  config keys above are configurable.
+- **What the agent is told.** The stop is sent back once, with one line of facts
+  and the offer, for example: `context 120k tokens (60% of the 200k window),
+  cache warm; compacting now costs about as much as 4.3 turns at this size and
+  pays for itself after ~6 more turns`. It may call the plugin's `compact` tool,
+  or just stop again: the call is yours. The tool takes `why`, `keep` (what
+  must survive: decisions, what the person said word for word, dead ends, what
+  is done and what is left; up to 4,000 characters) and `then` (its prompt to
+  itself afterwards; up to 2,000). The tool is never refused on cost grounds:
+  its answer repeats the numbers and the request stands.
+- **What happens next.** The request is stored per session in hk's data folder
+  with secrets masked. When the turn is over and the session idle, the module
+  calls the engine's compaction (`$.session.compact`) with instructions hk
+  built: the agent's `keep` plus the person's last requests hk already stores.
+  If that call does not exist (headless or cloud sessions) it runs `/compact`
+  with them; if that fails too, the person sees the `/compact` line in a toast.
+  After the compaction SessionStart puts `keep` back, once, under
+  `[hk] memory you asked to keep before this compaction (continue from here):`,
+  and the module submits `then` as the next prompt, once, so the session
+  continues by itself. Anything older than 6 hours is dropped.
+- **What the person sees.** Nothing unless something happens. Without the
+  module (or with `mode = "suggest"`) a stop is never blocked: the person gets
+  `hk: context at 120k tokens (60%), cache warm. A good moment to run /compact.`
+  The tool call is an ordinary tool call: it goes through your permission rules.
+- **Turn it off.** `[compact] enabled = false` (or `mode = "off"`) stops all of
+  it: no measuring, no advice, no tool, no put-back. `mode = "suggest"` keeps
+  the advice for the person only and does not register the tool.
+- **Limits, honestly.**
+  - The tool, the idle-time compaction and the `then` prompt need Claude Code's
+    module support (`"modules"` in `hooks/hooks.json`, `$.session.compact`,
+    `$.prompt.submit`). hk checks that the module really registered the tool
+    (it records `hk compact loaded` for the session, one small file under
+    `<data>/session/`); on a build without module support the module never
+    loads, nothing is registered and the person is told instead. hk cannot
+    make the session continue after a compaction without the module.
+  - The module reaches hk through `sh bin/hk`, so on Windows it needs `sh` on
+    the path; otherwise the tool is not offered.
+  - The module is checked with `claude plugin validate`, type-checked and
+    unit-tested with `claude plugin test`; CI has no Claude Code, so CI does not
+    run those. Whether a live engine accepts the call sequence has not been
+    exercised.
+  - The transcript may lag the conversation, so the size can be one message
+    old, and a 1M-window session below 200,000 tokens whose model id does not
+    say `[1m]` is read as a 200k one.
+  - The idle check polls every 5 seconds while something is due, so the
+    compaction starts a few seconds after the turn ends.
+
+`hk compact stats` lists the outcomes and, for each advice, its numbers and
+whether a compaction followed, so the thresholds can be judged by data.
+
 ## Configuration
 
 `hk` works without configuration. Settings come from two optional files, the
@@ -390,6 +477,13 @@ also = []                # run after the tests pass: exit 1 sends the stop back,
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
 coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest; slower run)
+
+[compact]
+enabled = true           # at a good moment, offer the agent a `compact` tool (see "Compact at a good moment")
+mode = "agent"           # or "suggest" (only the person is told) or "off"
+worth_tokens = 150000    # from this size (or 50% of the window), at a clean break
+pressing_tokens = 300000 # from this size (or 80%), whatever the tree
+max_payback_turns = 10   # at the first level, only when compacting pays for itself within this many turns
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies

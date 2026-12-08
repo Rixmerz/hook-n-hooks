@@ -999,3 +999,510 @@ fn stop_names_changed_lines_no_jest_test_executes() {
         ),
     );
 }
+
+// --- compaction at a good moment ------------------------------------------
+
+/// `YYYY-MM-DDTHH:MM:SS.000Z` for unix seconds (civil-from-days).
+#[cfg(unix)]
+fn iso(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let t = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
+        t / 3600,
+        t % 3600 / 60,
+        t % 60
+    )
+}
+
+#[cfg(unix)]
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// One assistant entry of a transcript: `tokens` of context, written `age`
+/// seconds ago.
+#[cfg(unix)]
+fn assistant_line(tokens: u64, age: u64) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "timestamp": iso(unix_now() - age),
+        "message": {"model": "claude-test", "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": tokens - 10,
+                "cache_creation_input_tokens": 0, "output_tokens": 5,
+                "cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 0}}},
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+fn transcript(repo: &std::path::Path, lines: &[String]) -> std::path::PathBuf {
+    let f = repo.parent().unwrap().join("transcript.jsonl");
+    std::fs::write(&f, lines.join("\n") + "\n").unwrap();
+    f
+}
+
+/// What the Stop hook prints for `session`, as JSON (`Null` for nothing).
+#[cfg(unix)]
+fn stop_with(
+    repo: &std::path::Path,
+    session: &str,
+    transcript: &std::path::Path,
+    active: bool,
+) -> serde_json::Value {
+    let out = hook_in(
+        repo,
+        "stop",
+        serde_json::json!({"session_id": session, "cwd": repo, "transcript_path": transcript,
+            "stop_hook_active": active}),
+    );
+    if out.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&out).unwrap()
+    }
+}
+
+/// `hk <args>` against the repo's data folder: (exit code, stdout, stderr).
+#[cfg(unix)]
+fn hk_in(repo: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(HK)
+        .args(args)
+        .current_dir(repo)
+        .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("HK_CONFIG", "/nonexistent/hk.toml")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+fn compact_repo(name: &str, toml: &str) -> std::path::PathBuf {
+    let repo = verify_repo(name, &format!("[verify]\nenabled = false\n{toml}"));
+    hk_in(&repo, &["compact", "loaded", "--session", "s"]);
+    repo
+}
+
+#[cfg(unix)]
+fn session_files(repo: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(repo.parent().unwrap().join("data/session"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_is_silent_and_writes_nothing_below_the_threshold() {
+    let repo = verify_repo("compact-below", "[verify]\nenabled = false\n");
+    let t = transcript(&repo, &[assistant_line(60_000, 5)]);
+    assert!(stop_with(&repo, "s", &t, false).is_null());
+    let data = repo.parent().unwrap().join("data");
+    assert!(!data.join("session").exists() && !data.join("compact").exists());
+    // A transcript that is missing, garbled or has no usage: nothing happens.
+    for lines in [
+        vec!["not json".to_string()],
+        vec![r#"{"type":"assistant","message":{"usage":{"input_tokens":0}}}"#.to_string()],
+        vec![
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"usage":{"input_tokens":500000}}}"#
+                .to_string(),
+        ],
+    ] {
+        let t = transcript(&repo, &lines);
+        assert!(stop_with(&repo, "s", &t, false).is_null());
+    }
+    assert!(stop_with(&repo, "s", &repo.join("nope.jsonl"), false).is_null());
+    assert!(!data.join("session").exists() && !data.join("compact").exists());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn worth_at_a_clean_break_offers_the_tool_once_with_the_numbers() {
+    let repo = compact_repo("compact-worth", "");
+    let t = transcript(&repo, &[assistant_line(120_000, 5)]);
+    let v = stop_with(&repo, "s", &t, false);
+    assert_eq!(v["decision"], "block", "{v}");
+    let r = v["reason"].as_str().unwrap();
+    assert!(
+        r.contains("context 120k tokens (60% of the 200k window), cache warm"),
+        "{r}"
+    );
+    assert!(r.contains("pays for itself after ~6 more turns"), "{r}");
+    assert!(
+        r.contains("mcp__hook-n-hooks__compact") && r.contains("the call is yours"),
+        "{r}"
+    );
+    // The stop that follows the block, and a later stop at the same level: through.
+    assert!(stop_with(&repo, "s", &t, true).is_null());
+    assert!(stop_with(&repo, "s", &t, false).is_null());
+    // Another session has its own counters.
+    hk_in(&repo, &["compact", "loaded", "--session", "other"]);
+    assert_eq!(stop_with(&repo, "other", &t, false)["decision"], "block");
+    let stats = hk_in(&repo, &["compact", "stats"]).1;
+    assert!(stats.contains("asked:      2"), "{stats}");
+    assert!(
+        stats.contains("level=worth tokens=120000 window=200000 cache=warm"),
+        "{stats}"
+    );
+    assert!(stats.contains("compaction followed: no"), "{stats}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_cache_stops_worth_but_not_pressing() {
+    let repo = compact_repo("compact-cold", "");
+    let old = transcript(&repo, &[assistant_line(120_000, 3600)]);
+    assert!(stop_with(&repo, "s", &old, false).is_null());
+    assert!(session_files(&repo).iter().all(|f| f != "s.compact"));
+    let old = transcript(&repo, &[assistant_line(170_000, 3600)]);
+    let v = stop_with(&repo, "s", &old, false);
+    assert_eq!(v["decision"], "block", "{v}");
+    let r = v["reason"].as_str().unwrap();
+    assert!(r.contains("cache cold") && r.contains("filling up"), "{r}");
+    // A payback beyond `max_payback_turns` is no advice at the first level.
+    let repo2 = compact_repo("compact-horizon", "[compact]\nmax_payback_turns = 3\n");
+    let t = transcript(&repo2, &[assistant_line(120_000, 5)]);
+    assert!(stop_with(&repo2, "s", &t, false).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    let _ = std::fs::remove_dir_all(repo2.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn without_the_module_or_in_suggest_mode_only_the_person_is_told() {
+    // No `hk compact loaded`: the Claude Code build never ran the module.
+    let repo = verify_repo("compact-nomod", "[verify]\nenabled = false\n");
+    let t = transcript(&repo, &[assistant_line(120_000, 5)]);
+    let v = stop_with(&repo, "s", &t, false);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert_eq!(
+        v["systemMessage"],
+        "hk: context at 120k tokens (60%), cache warm. A good moment to run /compact."
+    );
+    let repo2 = compact_repo("compact-suggest", "[compact]\nmode = \"suggest\"\n");
+    let t = transcript(&repo2, &[assistant_line(120_000, 5)]);
+    let v = stop_with(&repo2, "s", &t, false);
+    assert!(
+        v.get("decision").is_none() && v["systemMessage"].is_string(),
+        "{v}"
+    );
+    assert_eq!(hk_in(&repo2, &["compact", "mode"]).1.trim(), "suggest");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    let _ = std::fs::remove_dir_all(repo2.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn enabled_false_turns_everything_off() {
+    let repo = compact_repo("compact-off", "[compact]\nenabled = false\n");
+    let t = transcript(&repo, &[assistant_line(190_000, 5)]);
+    assert!(stop_with(&repo, "s", &t, false).is_null());
+    let (code, _, err) = hk_in(
+        &repo,
+        &["compact", "request", "--session", "s", "--why", "x"],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(hk_in(&repo, &["compact", "mode"]).1.trim(), "off");
+    let start = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s", "cwd": repo, "source": "compact"}),
+    );
+    assert!(!start.contains("[hk] memory you asked to keep"), "{start}");
+    assert!(!session_files(&repo)
+        .iter()
+        .any(|f| f.ends_with(".compact") || f.ends_with(".request")));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_goes_first_and_is_not_run_again_after_the_offer() {
+    let repo = also_repo("compact-verify", Some("sh check.sh"), &[MARK], "");
+    // Rewrite the config: verify on, compact left at its defaults.
+    hk_in(&repo, &["compact", "loaded", "--session", "s"]);
+    let t = transcript(&repo, &[assistant_line(170_000, 5)]);
+    // A failing change: verify sends the stop back; compact stays out of that stop.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let v = stop_with(&repo, "s", &t, false);
+    assert_eq!(v["decision"], "block");
+    assert!(
+        v["reason"].as_str().unwrap().starts_with("hk verify:"),
+        "{v}"
+    );
+    // A later stop on the same red tree: the notice, and now the offer.
+    let v = stop_with(&repo, "s", &t, false);
+    assert!(
+        v["reason"].as_str().unwrap().starts_with("hk compact:"),
+        "{v}"
+    );
+    assert!(
+        v["systemMessage"].as_str().unwrap().contains("still fail"),
+        "{v}"
+    );
+
+    // A passing change at a clean break: verify runs once, the offer follows,
+    // and the stop after the offer does not run verify again.
+    let repo = also_repo("compact-verify2", Some("sh check.sh"), &[MARK], "");
+    hk_in(&repo, &["compact", "loaded", "--session", "s"]);
+    let t = transcript(&repo, &[assistant_line(120_000, 5)]);
+    std::fs::write(repo.join("state.txt"), "ok, changed\n").unwrap();
+    let v = stop_with(&repo, "s", &t, false);
+    assert!(
+        v["reason"].as_str().unwrap().starts_with("hk compact:"),
+        "{v}"
+    );
+    assert_eq!(ran(&repo), 1);
+    assert!(stop_with(&repo, "s", &t, true).is_null());
+    assert_eq!(ran(&repo), 1, "verify must not run again for the same tree");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_request_is_kept_masked_handed_once_and_put_back_once() {
+    let repo = compact_repo("compact-flow", "");
+    let say = |p: &str| {
+        hook_in(
+            &repo,
+            "user-prompt-submit",
+            serde_json::json!({"session_id": "s", "cwd": repo, "prompt": p}),
+        )
+    };
+    say("add a retry to the uploader");
+    let keep = "decided: sqlite\nDB_PASSWORD=hunter2hunter2\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\ndead end: redis";
+    let transcript = transcript(&repo, &[assistant_line(120_000, 5)]);
+    let (code, out, err) = hk_in(
+        &repo,
+        &[
+            "compact",
+            "request",
+            "--session",
+            "s",
+            "--why",
+            "between\ntasks",
+            "--keep",
+            keep,
+            "--then",
+            "write the docs",
+            "--transcript",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("ok: the compaction runs when this turn ends"),
+        "{out}"
+    );
+    assert!(
+        out.contains("context 120k tokens (60% of the 200k window), cache warm"),
+        "{out}"
+    );
+    let stored =
+        std::fs::read_to_string(repo.parent().unwrap().join("data/session/s.request")).unwrap();
+    assert!(
+        !stored.contains("hunter2") && !stored.contains("AAAAB3"),
+        "{stored}"
+    );
+    // An empty `why` is refused with what to fix.
+    assert_eq!(
+        hk_in(
+            &repo,
+            &["compact", "request", "--session", "s", "--why", " "]
+        )
+        .0,
+        1
+    );
+
+    // The module is handed the instructions once; then it is told to wait.
+    let next = |s: &str| -> serde_json::Value {
+        serde_json::from_str(&hk_in(&repo, &["compact", "next", "--session", s]).1).unwrap()
+    };
+    let n = next("s");
+    assert_eq!(n["action"], "submit");
+    let ins = n["instructions"].as_str().unwrap();
+    assert!(
+        ins.contains("decided: sqlite") && ins.contains("  - add a retry to the uploader"),
+        "{ins}"
+    );
+    assert!(!ins.contains("hunter2"), "{ins}");
+    assert!(n["line"].as_str().unwrap().starts_with("/compact "));
+    let n = next("s");
+    assert!(n.get("action").is_none() && n["wait"] == true, "{n}");
+    // Another session sees nothing of it, before or after a compaction.
+    assert_eq!(next("other")["wait"], false);
+    let start = |session: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": session, "cwd": repo, "source": "compact"}),
+        )
+    };
+    assert!(!start("other").contains("[hk] memory you asked to keep"));
+
+    // After the compaction: `keep` is put back, once.
+    let after = start("s");
+    let h = "[hk] memory you asked to keep before this compaction (continue from here):\ndecided: sqlite";
+    assert!(
+        after.contains(h) && after.contains("dead end: redis"),
+        "{after}"
+    );
+    assert!(
+        !after.contains("hunter2") && !after.contains("AAAAB3"),
+        "{after}"
+    );
+    assert!(!start("s").contains("[hk] memory you asked to keep"));
+    // `then` reaches the module once, as the agent's own words.
+    let n = next("s");
+    assert_eq!(n["action"], "continue");
+    assert_eq!(
+        n["text"],
+        "[hk] your own prompt to yourself, written before the compaction: write the docs"
+    );
+    assert_eq!(next("s")["wait"], false);
+    assert!(next("s").get("action").is_none());
+    let stats = hk_in(&repo, &["compact", "stats"]).1;
+    for want in ["requested:  1", "put back:   1", "continued:  1"] {
+        assert!(stats.contains(want), "{stats}");
+    }
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_request_is_not_put_back_and_a_compaction_without_one_changes_nothing() {
+    let repo = compact_repo("compact-old", "");
+    let session = repo.parent().unwrap().join("data/session");
+    std::fs::create_dir_all(&session).unwrap();
+    let old = unix_now() - 7 * 3600;
+    std::fs::write(
+        session.join("s.request"),
+        format!(
+            r#"{{"at":{old},"why":"w","keep":"stale memory","then":"","phase":"asked","ran":0}}"#
+        ),
+    )
+    .unwrap();
+    let start = |toml: &str| {
+        std::fs::write(
+            repo.join(".claude/hk.toml"),
+            format!("[verify]\nenabled = false\n{toml}"),
+        )
+        .unwrap();
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "s", "cwd": repo, "source": "compact"}),
+        )
+    };
+    let with = start("[compact]\nenabled = true\n");
+    assert!(!with.contains("stale memory"), "{with}");
+    assert!(!session.join("s.request").exists());
+    // Exactly the output of a build without the feature.
+    let without = start("[compact]\nenabled = false\n");
+    assert_eq!(with, without);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_climb_after_a_compaction_may_be_offered_again() {
+    let repo = compact_repo("compact-again", "");
+    let write_big = || transcript(&repo, &[assistant_line(120_000, 5)]);
+    let big = write_big();
+    assert_eq!(stop_with(&repo, "s", &big, false)["decision"], "block");
+    // The context drops (a compaction hk may not have seen): the counters re-arm,
+    // but the cooldown still holds for 30 minutes.
+    let small = transcript(&repo, &[assistant_line(30_000, 5)]);
+    assert!(stop_with(&repo, "s", &small, false).is_null());
+    let big = write_big();
+    assert!(stop_with(&repo, "s", &big, false).is_null());
+    // Age the cooldown out of the state file: the next climb is offered again.
+    let f = repo.parent().unwrap().join("data/session/s.compact");
+    let text = std::fs::read_to_string(&f).unwrap();
+    let old = unix_now() - 3600;
+    let text: String = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("last=") {
+                format!("last={old}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&f, text).unwrap();
+    assert_eq!(stop_with(&repo, "s", &big, false)["decision"], "block");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_end_of_a_huge_transcript_is_read() {
+    let repo = compact_repo("compact-huge", "");
+    let f = repo.parent().unwrap().join("huge.jsonl");
+    {
+        let file = std::fs::File::create(&f).unwrap();
+        file.set_len(300 * 1024 * 1024).unwrap(); // sparse: 300 MB without the disk
+    }
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(file, "{{\"type\":\"user\"}}").unwrap();
+        writeln!(file, "{}", assistant_line(120_000, 5)).unwrap();
+    }
+    let started = std::time::Instant::now();
+    let v = stop_with(&repo, "s", &f, false);
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_deletes_the_compaction_files_with_the_rest() {
+    let repo = compact_repo("compact-prune", "");
+    let session = repo.parent().unwrap().join("data/session");
+    std::fs::create_dir_all(&session).unwrap();
+    let week_old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    for name in ["x.compact", "x.request", "x.module", "x.prompts"] {
+        let f = std::fs::File::create(session.join(name)).unwrap();
+        f.set_modified(week_old).unwrap();
+    }
+    hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s", "cwd": repo, "source": "startup"}),
+    );
+    assert!(
+        !session_files(&repo).iter().any(|f| f.starts_with("x.")),
+        "{:?}",
+        session_files(&repo)
+    );
+    // The module's marker of the live session (written just now) stays.
+    assert!(session_files(&repo).contains(&"s.module".to_string()));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
