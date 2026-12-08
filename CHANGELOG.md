@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `[verify] lesson` (on by default): when a check fails at Stop and the stop is sent back, the reason ends with one line asking Claude to add the cause to the project's instructions as a requirement if no file in the repository states it. Not added to the coverage send-back, to notices, or to `hk verify` run by hand; `lesson = false` removes it.
+
 ## [1.10.0] - 2026-12-07
 
 ### Added

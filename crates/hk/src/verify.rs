@@ -276,6 +276,9 @@ fn untested_note(untested: &[String], compiled: bool) -> Option<String> {
     ))
 }
 
+/// The last line of a failure send-back (`verify.lesson`).
+const LESSON: &str = "If the cause is a rule no file in the repository states, add it to the project's instructions as a requirement a change must meet.";
+
 /// A failed command with its exit code and compacted output, and whether it
 /// is a `verify.also` check rather than a test command.
 type Failure = (String, i32, String, bool);
@@ -518,9 +521,16 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         "the tests covering this turn's changes fail. Fix the cause, or say \
          plainly why they cannot pass yet; do not weaken or skip a test to get past this."
     };
+    // Only here: a failed check is the moment its cause is known, and a
+    // requirement is acted on where a note is not.
+    let lesson = if cfg.verify.lesson {
+        format!("\n{LESSON}")
+    } else {
+        String::new()
+    };
     Some(json!({
         "decision": "block",
-        "reason": format!("hk verify: {what}\n$ {cmd}\n{text}"),
+        "reason": format!("hk verify: {what}\n$ {cmd}\n{text}{lesson}"),
     }))
 }
 
