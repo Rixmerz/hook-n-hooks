@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop-time verify no longer sends a stop back for a Python test run that could not import the project. Bare `pytest` does not put `src/` (nor the root, with tests in `tests/`) on the import path, so in a `src/` layout whose own test command is `PYTHONPATH=src python3 -m pytest` it failed at collection with `ModuleNotFoundError` and cost a turn. The pytest commands of `hk affected` and `hk verify` now start with `PYTHONPATH=<import root of each changed module>`; `verify.commands` may also begin with `NAME=value` assignments. A real failing test, or a changed module that no longer imports, is still sent back.
+- A pytest run that collected no tests (exit 5, e.g. a changed test file with only helpers) is reported as not checked instead of sent back as a failure.
+- `hk affected` runs `jest --passWithNoTests --findRelatedTests`: jest exits 1 when no test relates to the changed file, which blocked the stop with no test failing.
+
 ## [1.10.0] - 2026-12-07
 
 ### Added
