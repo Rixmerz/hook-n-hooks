@@ -819,6 +819,24 @@ fn tally(session: &str, outcome: &str, detail: &str) {
     }
 }
 
+/// How many `asked` rows the agent let pass: no `requested` in the same
+/// session after it, before that session's next advice or within [`FRESH_S`].
+fn ignored(rows: &[(u64, &str, &str, &str)]) -> usize {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| r.1 == "asked")
+        .filter(|(i, a)| {
+            let end = rows[i + 1..]
+                .iter()
+                .find(|r| r.2 == a.2 && (r.1 == "asked" || r.1 == "suggested"))
+                .map_or(a.0 + FRESH_S, |r| r.0.min(a.0 + FRESH_S));
+            !rows[i + 1..]
+                .iter()
+                .any(|r| r.2 == a.2 && r.1 == "requested" && r.0 >= a.0 && r.0 <= end)
+        })
+        .count()
+}
+
 /// `hk compact stats`: the outcomes, and for each advice the numbers it was
 /// given and whether a compaction followed, so the thresholds can be judged.
 pub fn stats() -> String {
@@ -848,6 +866,10 @@ pub fn stats() -> String {
         count("continued"),
         count("compacted"),
     );
+    out.push_str(&format!(
+        "\n  ignored:    {}  (asked, and the agent did not call the tool before the next advice or within 6 h)",
+        ignored(&rows)
+    ));
     if !advice.is_empty() {
         out.push_str("\nAdvice given (newest last), and whether a compaction followed within 6 h:");
     }
@@ -866,6 +888,23 @@ pub fn stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_counts_advice_the_agent_let_pass() {
+        let rows = vec![
+            (100, "asked", "s1", ""),
+            (200, "asked", "s1", ""),
+            (210, "requested", "s1", ""),
+            (300, "asked", "s2", ""),
+            (300 + FRESH_S + 1, "requested", "s2", ""),
+            (400, "asked", "s3", ""),
+            (410, "requested", "other", ""),
+        ];
+        // s1's first advice was ignored (the request came after the second);
+        // s2 answered too late; s3 never answered in its own session.
+        assert_eq!(ignored(&rows), 3);
+        assert_eq!(ignored(&rows[1..3]), 0);
+    }
     use crate::config::Compact;
 
     fn cfg() -> Compact {

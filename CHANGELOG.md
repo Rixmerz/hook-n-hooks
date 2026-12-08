@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-08
+
+### Added
+
+- `hk compact stats` shows `ignored`: advice the agent let pass, with no `compact` call before that session's next advice or within 6 hours. Derived from the existing log when the command runs; nothing new is written at Stop and no tokens are spent.
+
 ## [1.11.0] - 2026-12-08
 
 ### Added
