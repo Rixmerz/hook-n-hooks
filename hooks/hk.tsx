@@ -8,7 +8,9 @@
 // `hk compact loaded` is only called here, after the tool was registered).
 //
 // The tool goes through the normal permission check: the person approves or
-// allows it by rule like any other tool. Nothing here answers that question.
+// allows it by rule like any other tool. Nothing here answers that question,
+// which is why the call is served at `tool.run` (behind the check) and not at
+// `tool.call`, whose answer skips the check.
 import type { EngineInterface, Register } from "claude-code";
 
 const COMPACT = "mcp__hook-n-hooks__compact";
@@ -16,6 +18,11 @@ const COMPACT = "mcp__hook-n-hooks__compact";
 const POLL_MS = 5_000;
 /** How long a toast with a `/compact` line to paste stays. */
 const LINE_MS = 60_000;
+
+/** Appended to the tool's answer in a `-p` or SDK session: with no input left open there is no later. */
+const HEADLESS =
+  "This is a headless session: the compaction runs only if it stays open after this turn " +
+  "(streaming input); a one-shot `claude -p` run ends first and compacts nothing.";
 
 type Ran = { ok: boolean; out: string; err: string };
 type Step = {
@@ -31,6 +38,7 @@ let busy = false;
 let due = false;
 let stepping = false;
 let armed = false;
+let headless = false;
 
 /** Run `hk <args>` through the plugin's launcher. Never rejects. */
 async function hk($: EngineInterface, args: readonly string[]): Promise<Ran> {
@@ -119,6 +127,7 @@ async function step($: EngineInterface): Promise<void> {
 export const register: Register = (on) => {
   on("session.start", async ($, e, next) => {
     const answer = await next(e);
+    headless = !e.isInteractive;
     try {
       const cwd = await $.session.cwd();
       if ((await hk($, ["compact", "mode", "--cwd", cwd])).out !== "agent")
@@ -178,7 +187,7 @@ export const register: Register = (on) => {
     return answer;
   });
 
-  on("tool.call", { tool: COMPACT }, async ($, call) => {
+  on("tool.run", { tool: COMPACT }, async ($, call) => {
     const e = call as Record<string, unknown>;
     const args = [
       "compact",
@@ -201,6 +210,6 @@ export const register: Register = (on) => {
     const ran = await hk($, args);
     if (!ran.ok) return { deny: ran.err || "hk could not take the compaction" };
     due = true;
-    return { result: ran.out };
+    return { result: headless ? `${ran.out} ${HEADLESS}` : ran.out };
   }).catch(() => ({ deny: "hk: the compact tool failed inside the mod" }));
 };

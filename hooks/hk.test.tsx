@@ -39,3 +39,22 @@ test('with mode suggest the tool is never registered nor reported loaded', async
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect(ran.some(a => a.includes('loaded'))).toBe(false)
 })
+
+test('the compact tool is served behind the permission check: a refused call stores nothing', async ($, on) => {
+  const ran: string[][] = []
+  engine(on, 'agent', ran)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.check', { tool: TOOL }, () => ({ decision: 'deny', reason: 'refused by the person' }))
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: TOOL, why: 'x', keep: 'k' }).catch(() => undefined)
+  expect(ran.some(a => a.includes('request'))).toBe(false)
+})
+
+test('in a headless session the answer says the compaction needs the session to stay open', async ($, on) => {
+  const ran: string[][] = []
+  engine(on, 'agent', ran)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work', surface: null, isInteractive: false })
+  const result = await $.tool.call({ tool: TOOL, why: 'x' })
+  expect(JSON.stringify(result)).toContain('headless session')
+})

@@ -390,36 +390,60 @@ what must survive and what to go on with.
   itself afterwards; up to 2,000). The tool is never refused on cost grounds:
   its answer repeats the numbers and the request stands.
 - **What happens next.** The request is stored per session in hk's data folder
-  with secrets masked. When the turn is over and the session idle, the module
-  calls the engine's compaction (`$.session.compact`) with instructions hk
-  built: the agent's `keep` plus the person's last requests hk already stores.
-  If that call does not exist (headless or cloud sessions) it runs `/compact`
-  with them; if that fails too, the person sees the `/compact` line in a toast.
-  After the compaction SessionStart puts `keep` back, once, under
+  with secrets masked. When the turn is over, the module (polling every 5
+  seconds while something is due) first calls the engine's `$.session.compact`
+  with instructions hk built: the agent's `keep` plus the person's last
+  requests hk already stores. In Claude Code 2.1.339 that call is refused in a
+  headless (`-p`, SDK) session, so there the module runs `/compact` with the
+  same instructions instead (seen working); if that fails too, the person sees
+  the `/compact` line in a toast. After the compaction SessionStart puts
+  `keep` back, once, under
   `[hk] memory you asked to keep before this compaction (continue from here):`,
   and the module submits `then` as the next prompt, once, so the session
   continues by itself. Anything older than 6 hours is dropped.
 - **What the person sees.** Nothing unless something happens. Without the
   module (or with `mode = "suggest"`) a stop is never blocked: the person gets
   `hk: context at 120k tokens (60%), cache warm. A good moment to run /compact.`
-  The tool call is an ordinary tool call: it goes through your permission rules.
+  The tool is served after the permission check, like any other tool: the
+  person is asked, or a rule allows it (`permissions.allow` with
+  `mcp__hook-n-hooks__compact`). In a headless run nobody can be asked, so the
+  call is refused with `Claude requested permissions to use
+  mcp__hook-n-hooks__compact, but you haven't granted it yet.` unless the run
+  passes `--allowedTools mcp__hook-n-hooks__compact`. The tool's full name is
+  `mcp__hook-n-hooks__compact`; Claude Code lists it among its deferred tools,
+  so the model loads it with ToolSearch before its first call.
 - **Turn it off.** `[compact] enabled = false` (or `mode = "off"`) stops all of
   it: no measuring, no advice, no tool, no put-back. `mode = "suggest"` keeps
   the advice for the person only and does not register the tool.
 - **Limits, honestly.**
   - The tool, the idle-time compaction and the `then` prompt need Claude Code's
-    module support (`"modules"` in `hooks/hooks.json`, `$.session.compact`,
+    module support (`"modules"` in `hooks/hooks.json`, `$.tool.register`,
     `$.prompt.submit`). hk checks that the module really registered the tool
     (it records `hk compact loaded` for the session, one small file under
     `<data>/session/`); on a build without module support the module never
     loads, nothing is registered and the person is told instead. hk cannot
     make the session continue after a compaction without the module.
+  - Nothing can run after the process exits. A one-shot `claude -p "..."` ends
+    about 50 ms after its turn, so a request made in it is stored but not
+    carried out, and the tool's answer says so in a headless session. It is
+    carried out, within 6 hours, at the end of the next turn of the same
+    session if that one stays open (`claude -p --resume <id>` with streaming
+    input, or the interactive UI). A headless run that keeps its input open
+    (`--input-format stream-json`) does compact, a few seconds after the turn.
   - The module reaches hk through `sh bin/hk`, so on Windows it needs `sh` on
     the path; otherwise the tool is not offered.
-  - The module is checked with `claude plugin validate`, type-checked and
-    unit-tested with `claude plugin test`; CI has no Claude Code, so CI does not
-    run those. Whether a live engine accepts the call sequence has not been
-    exercised.
+  - Checked live against Claude Code 2.1.339 with `claude -p` in streaming
+    mode and a throwaway data folder: the tool is registered and called, the
+    request stored, the compaction runs with `/compact` after the turn
+    (`compact_boundary` in the stream, `compacted` in `hk compact stats`),
+    `keep` reaches the model in the SessionStart output after it, `then` is
+    submitted by itself, the Stop advice reaches the model, and `mode =
+    "suggest"`, `"off"` and `enabled = false` register nothing. Not exercised:
+    the interactive UI (permission prompt, toasts, the idle-time call to
+    `$.session.compact`, which headless refuses), a Claude Code build whose
+    module flag is off, and Windows.
+  - CI has no Claude Code, so CI does not run `claude plugin validate` or
+    `claude plugin test`; run them locally.
   - The transcript may lag the conversation, so the size can be one message
     old, and a 1M-window session below 200,000 tokens whose model id does not
     say `[1m]` is read as a 200k one.
