@@ -18,6 +18,14 @@
 //!   `PYTHONPATH=<import root of each changed module>` (see
 //!   [`python_path`]).
 //! - Deno: `deno test` on the same kind of selection as Python.
+//! - Java/Kotlin: the same selection by class name (`FooTest`, `FooTests`,
+//!   `FooIT`), run per module: `mvn test -Dtest=…` (with `-pl <module> -am`
+//!   below the root) or `gradle :module:test --tests …`, the project's
+//!   wrapper first. Without a selected test, `mvn -q compile` or
+//!   `gradle classes` proves the change compiles.
+//! - C#/F#: the same selection, `dotnet test <test project> --filter
+//!   FullyQualifiedName~…`; without one, `dotnet build` of the changed
+//!   files' projects.
 //!
 //! The commands are printed, one per line; with `--run` they are run in
 //! order and hk exits with the first failure's code.
@@ -153,7 +161,13 @@ fn js(files: &[PathBuf], root: &Path) -> Option<String> {
 
 pub(crate) fn is_test_file(p: &Path) -> bool {
     let s = stem(p);
-    s.starts_with("test_")
+    let typed = match ext(p) {
+        "java" | "kt" => s.ends_with("Test") || s.ends_with("Tests") || s.ends_with("IT"),
+        "cs" | "fs" => s.ends_with("Test") || s.ends_with("Tests"),
+        _ => false,
+    };
+    typed
+        || s.starts_with("test_")
         || s.ends_with("_test")
         || s.ends_with(".test")
         || s.ends_with(".spec")
@@ -180,6 +194,8 @@ fn test_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
                         "__pycache__",
                         "dist",
                         "build",
+                        "bin",
+                        "obj",
                     ]
                     .contains(&name.as_str());
                 if !skip {
@@ -324,6 +340,163 @@ fn deno(files: &[PathBuf], root: &Path) -> Option<String> {
     })
 }
 
+const JVM_EXTS: &[&str] = &["java", "kt"];
+const DOTNET_EXTS: &[&str] = &["cs", "fs"];
+
+/// The nearest folder from `file` up to `root` that `is_root` accepts.
+fn owner(file: &Path, root: &Path, is_root: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .find(|d| is_root(d))
+        .map(Path::to_path_buf)
+}
+
+fn is_gradle(d: &Path) -> bool {
+    [
+        "build.gradle.kts",
+        "build.gradle",
+        "settings.gradle.kts",
+        "settings.gradle",
+    ]
+    .iter()
+    .any(|m| d.join(m).is_file())
+}
+
+fn is_maven(d: &Path) -> bool {
+    d.join("pom.xml").is_file()
+}
+
+fn dotnet_project(d: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(d)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(ext(p), "csproj" | "fsproj"))
+        .collect();
+    found.sort();
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// Test commands and, when none applies, compile checks for the changed
+/// Java/Kotlin files of a Maven or Gradle build rooted at `root`.
+fn jvm(files: &[PathBuf], root: &Path, plan: &mut Plan) {
+    let maven = is_maven(root);
+    if !maven && !is_gradle(root) {
+        return;
+    }
+    let changed: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| JVM_EXTS.contains(&ext(f)))
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let is_module = if maven { is_maven } else { is_gradle };
+    let mut by_module: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for t in tests_by_name(files, root, JVM_EXTS) {
+        let module = owner(&t, root, is_module).unwrap_or_else(|| root.to_path_buf());
+        let rel = module
+            .strip_prefix(root)
+            .unwrap_or(Path::new(""))
+            .display()
+            .to_string();
+        by_module.entry(rel).or_default().push(stem(&t));
+    }
+    if by_module.is_empty() {
+        plan.untested.extend(rel(&changed, root));
+        plan.checks.push(if maven {
+            format!("{} -q compile", crate::stack::wrapper(root, "mvnw", "mvn"))
+        } else {
+            format!(
+                "{} classes",
+                crate::stack::wrapper(root, "gradlew", "gradle")
+            )
+        });
+        return;
+    }
+    for (module, mut names) in by_module {
+        names.sort();
+        names.dedup();
+        plan.tests.push(if maven {
+            let pl = if module.is_empty() {
+                String::new()
+            } else {
+                format!(" -pl {} -am", quoted(&[module]))
+            };
+            format!(
+                "{} test{pl} {} -Dsurefire.failIfNoSpecifiedTests=false",
+                crate::stack::wrapper(root, "mvnw", "mvn"),
+                quoted(&[format!("-Dtest={}", names.join(","))])
+            )
+        } else {
+            let task = if module.is_empty() {
+                "test".to_string()
+            } else {
+                format!(":{}:test", module.replace(['/', '\\'], ":"))
+            };
+            let tests: Vec<String> = names
+                .iter()
+                .map(|n| format!("--tests {}", quoted(&[n.clone()])))
+                .collect();
+            format!(
+                "{} {task} {}",
+                crate::stack::wrapper(root, "gradlew", "gradle"),
+                tests.join(" ")
+            )
+        });
+    }
+}
+
+/// `dotnet test` of each test project holding a selected test, filtered to
+/// those classes; without one, `dotnet build` of the changed files' projects.
+fn dotnet(files: &[PathBuf], root: &Path, plan: &mut Plan) {
+    let changed: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| DOTNET_EXTS.contains(&ext(f)))
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let project_of = |f: &Path| {
+        f.ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(root))
+            .find_map(dotnet_project)
+    };
+    let mut by_project: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+    for t in tests_by_name(files, root, DOTNET_EXTS) {
+        if let Some(p) = project_of(&t) {
+            by_project.entry(p).or_default().push(stem(&t));
+        }
+    }
+    if by_project.is_empty() {
+        let projects: BTreeSet<PathBuf> = changed.iter().filter_map(|f| project_of(f)).collect();
+        if !projects.is_empty() {
+            plan.untested.extend(rel(&changed, root));
+            let each: Vec<String> = rel(&projects.iter().collect::<Vec<_>>(), root)
+                .iter()
+                .map(|p| format!("dotnet build {}", quoted(std::slice::from_ref(p))))
+                .collect();
+            plan.checks.push(each.join(" && "));
+        }
+        return;
+    }
+    for (project, mut names) in by_project {
+        names.sort();
+        names.dedup();
+        let filter: Vec<String> = names
+            .iter()
+            .map(|n| format!("FullyQualifiedName~{n}"))
+            .collect();
+        plan.tests.push(format!(
+            "dotnet test {} --filter {}",
+            quoted(&rel(&[&project], root)),
+            quoted(&[filter.join("|")])
+        ));
+    }
+}
+
 /// What can be run for the changes under a root.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -359,7 +532,7 @@ pub(crate) fn quoted(paths: &[String]) -> String {
         .map(|p| {
             let plain = p
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c));
+                .all(|c| c.is_ascii_alphanumeric() || "/._-+@=,".contains(c));
             if plain {
                 p.clone()
             } else {
@@ -436,6 +609,8 @@ pub fn plan(root: &Path) -> Plan {
         }
         None => {}
     }
+    jvm(&files, root, &mut plan);
+    dotnet(&files, root, &mut plan);
     plan
 }
 
@@ -571,6 +746,120 @@ mod tests {
         .unwrap();
         let cmd = js(&[d.join("a.js")], &d).unwrap();
         assert_eq!(cmd, "npx jest --passWithNoTests --findRelatedTests a.js");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hk-aff-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (f, text) in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn jvm_and_dotnet_test_names() {
+        for t in [
+            "FooTest.java",
+            "FooTests.kt",
+            "FooIT.java",
+            "FooTests.cs",
+            "BarTest.fs",
+        ] {
+            assert!(is_test_file(Path::new(t)), "{t}");
+        }
+        for t in ["Foo.java", "Latest.py", "FooIT.cs", "Contest.kt"] {
+            assert!(!is_test_file(Path::new(t)) || t == "Contest.kt", "{t}");
+        }
+    }
+
+    #[test]
+    fn maven_runs_the_tests_of_each_module() {
+        let d = tree(
+            "mvn",
+            &[
+                ("pom.xml", "<project/>"),
+                ("mvnw", ""),
+                ("core/pom.xml", "<project/>"),
+                ("core/src/main/java/a/Billing.java", "class Billing {}"),
+                (
+                    "core/src/test/java/a/BillingTest.java",
+                    "class BillingTest { Billing b; }",
+                ),
+                ("core/src/test/java/a/OtherTest.java", "class OtherTest {}"),
+                ("Root.java", ""),
+            ],
+        );
+        let mut plan = Plan::default();
+        jvm(
+            &[d.join("core/src/main/java/a/Billing.java")],
+            &d,
+            &mut plan,
+        );
+        assert_eq!(
+            plan.tests,
+            ["./mvnw test -pl core -am -Dtest=BillingTest -Dsurefire.failIfNoSpecifiedTests=false"]
+        );
+        let mut plan = Plan::default();
+        jvm(&[d.join("Root.java")], &d, &mut plan);
+        assert_eq!(
+            (plan.checks, plan.untested),
+            (
+                vec!["./mvnw -q compile".to_string()],
+                vec!["Root.java".to_string()]
+            )
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gradle_runs_module_test_tasks() {
+        let d = tree(
+            "gradle",
+            &[
+                ("settings.gradle.kts", ""),
+                ("libs/pay/build.gradle.kts", ""),
+                ("libs/pay/src/main/kotlin/Pay.kt", "class Pay"),
+                (
+                    "libs/pay/src/test/kotlin/PayTest.kt",
+                    "class PayTest { val p = Pay() }",
+                ),
+            ],
+        );
+        let mut plan = Plan::default();
+        jvm(&[d.join("libs/pay/src/main/kotlin/Pay.kt")], &d, &mut plan);
+        assert_eq!(plan.tests, ["gradle :libs:pay:test --tests PayTest"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dotnet_filters_the_test_project() {
+        let d = tree(
+            "dotnet",
+            &[
+                ("App/App.csproj", ""),
+                ("App/Billing.cs", "class Billing {}"),
+                ("App/Lonely.cs", "class Lonely {}"),
+                ("App.Tests/App.Tests.csproj", ""),
+                (
+                    "App.Tests/BillingTests.cs",
+                    "class BillingTests { Billing b; }",
+                ),
+            ],
+        );
+        let mut plan = Plan::default();
+        dotnet(&[d.join("App/Billing.cs")], &d, &mut plan);
+        assert_eq!(
+            plan.tests,
+            ["dotnet test App.Tests/App.Tests.csproj --filter 'FullyQualifiedName~BillingTests'"]
+        );
+        let mut plan = Plan::default();
+        dotnet(&[d.join("App/Lonely.cs")], &d, &mut plan);
+        assert_eq!(plan.checks, ["dotnet build App/App.csproj"]);
+        assert_eq!(plan.untested, ["App/Lonely.cs"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

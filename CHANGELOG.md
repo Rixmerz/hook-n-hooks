@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Java, Kotlin and .NET support beyond output filters. Stack detection for Maven (`pom.xml`), Gradle (Groovy and Kotlin DSL) and .NET (one `.sln`/`.slnx` or project at the root), using `./mvnw`/`./gradlew` when present. Formatting of the touched file with `google-java-format`, `ktlint` or `csharpier` when installed. `hk affected` selects JUnit/xUnit test classes by name and runs them per module (`mvn test -Dtest=…`, `gradle :m:test --tests …`, `dotnet test --filter …`), or proves the change compiles when no test is selected. `verify.coverage` measures Java/Kotlin with JaCoCo (no project setup needed) and .NET with coverlet's Cobertura report.
+
 ## [1.12.0] - 2026-12-08
 
 ### Added

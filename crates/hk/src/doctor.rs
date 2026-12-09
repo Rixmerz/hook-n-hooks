@@ -178,6 +178,9 @@ pub fn report(cwd: &Path) -> String {
         "eslint_d",
         "deno",
         "pyright",
+        "google-java-format",
+        "ktlint",
+        "csharpier",
     ]
     .iter()
     .filter_map(|t| crate::format::which(t, cwd).map(|_| t.to_string()))
