@@ -8,9 +8,18 @@
 //! changed lines from `git diff -U0` and printing line numbers as ranges.
 //! What is language-specific is [`prepare`] (turn the test command into one
 //! that also writes a coverage report) and [`uncovered`] (read that report).
-//! Python (pytest-cov) and TypeScript/JavaScript (vitest and jest, through
-//! their Istanbul JSON report) are supported; another language adds a branch
-//! to each of those two functions. A project with both is measured for both.
+//! Python (pytest-cov), TypeScript/JavaScript (vitest and jest, through
+//! their Istanbul JSON report), Java/Kotlin (JaCoCo) and C#/F# (coverlet's
+//! Cobertura report) are supported; another language adds a branch to each
+//! of those two functions. A project with several is measured for all.
+//!
+//! JaCoCo needs no project setup: Maven gets the plugin's goals on the
+//! command line, Gradle an init script that applies it. Its XML reports are
+//! build output, so they stay where the build writes them (`target/`,
+//! `build/`) and only those written by this run are read. JaCoCo measures
+//! each module's own tests, so a line run only by another module's tests
+//! counts as not run. .NET is measured only when the test project already
+//! references `coverlet.collector`, as `dotnet new xunit` does.
 //!
 //! Every problem (no pytest-cov, no report, git failing) yields `None`, and
 //! the caller then behaves exactly as without coverage. Nothing is written
@@ -32,6 +41,13 @@ pub struct Prepared {
     /// The Istanbul `coverage-final.json`, when a vitest or jest command
     /// measures. It sits alone in a folder of hk's data folder.
     pub istanbul: Option<PathBuf>,
+    /// When the commands were prepared: JaCoCo reports older than this
+    /// are from an earlier build.
+    pub started: Option<std::time::SystemTime>,
+    /// The Gradle init script that applies JaCoCo, in hk's data folder.
+    pub init_script: Option<PathBuf>,
+    /// Where `dotnet test` writes its Cobertura reports.
+    pub cobertura: Option<PathBuf>,
 }
 
 impl Prepared {
@@ -56,6 +72,12 @@ impl Prepared {
         }
         if let Some(dir) = self.istanbul.as_ref().and_then(|i| i.parent()) {
             let _ = std::fs::remove_dir_all(dir);
+        }
+        if let Some(f) = &self.init_script {
+            let _ = std::fs::remove_file(f);
+        }
+        if let Some(d) = &self.cobertura {
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 }
@@ -89,6 +111,47 @@ fn can_measure_js(root: &Path, cmd: &str) -> bool {
     }
 }
 
+const JACOCO: &str = "org.jacoco:jacoco-maven-plugin:0.8.12";
+
+/// `mvn`/`./mvnw` running the `test` phase: the program and what follows `test`.
+fn maven_test(cmd: &str) -> Option<(&str, &str)> {
+    let (prog, rest) = cmd.split_once(' ')?;
+    let rest = rest.strip_prefix("test")?;
+    (matches!(prog, "mvn" | "./mvnw") && (rest.is_empty() || rest.starts_with(' ')))
+        .then_some((prog, rest))
+}
+
+fn gradle_test(cmd: &str) -> Option<(&str, &str)> {
+    let (prog, rest) = cmd.split_once(' ')?;
+    let task = rest.split_whitespace().next()?;
+    (matches!(prog, "gradle" | "./gradlew") && (task == "test" || task.ends_with(":test")))
+        .then_some((prog, rest))
+}
+
+/// Applies JaCoCo to every Java (and Kotlin, which applies `java`) project
+/// and writes its XML report after each test task.
+const GRADLE_INIT: &str = "allprojects {
+    plugins.withId('java') {
+        apply plugin: 'jacoco'
+        tasks.named('jacocoTestReport') { reports { xml.required = true } }
+        tasks.withType(Test).configureEach { finalizedBy tasks.named('jacocoTestReport') }
+    }
+}
+";
+
+/// `dotnet test <project>` whose project references coverlet's collector.
+fn dotnet_measurable(root: &Path, cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix("dotnet test ") else {
+        return false;
+    };
+    let project = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('\'');
+    std::fs::read_to_string(root.join(project)).is_ok_and(|t| t.contains("coverlet.collector"))
+}
+
 /// Rewrite the pytest and the vitest/jest commands of `cmds` to write a
 /// coverage report, or `None` when there is none or measuring is not
 /// possible here. Coverage and testmon do not mix: a `--testmon` run becomes
@@ -101,7 +164,16 @@ pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -
         .position(|c| is_pytest(c))
         .filter(|_| has_pytest_cov(root));
     let js = cmds.iter().position(|c| can_measure_js(root, c));
-    if py.is_none() && js.is_none() {
+    let mvn: Vec<usize> = (0..cmds.len())
+        .filter(|&i| maven_test(&cmds[i]).is_some())
+        .collect();
+    let gradle: Vec<usize> = (0..cmds.len())
+        .filter(|&i| gradle_test(&cmds[i]).is_some())
+        .collect();
+    let net: Vec<usize> = (0..cmds.len())
+        .filter(|&i| dotnet_measurable(root, &cmds[i]))
+        .collect();
+    if py.is_none() && js.is_none() && mvn.is_empty() && gradle.is_empty() && net.is_empty() {
         return None;
     }
     let dir = crate::paths::data_dir().join("verify");
@@ -111,7 +183,36 @@ pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -
         report: None,
         data_file: None,
         istanbul: None,
+        started: Some(std::time::SystemTime::now()),
+        init_script: None,
+        cobertura: None,
     };
+    for &at in &mvn {
+        let (prog, rest) = maven_test(&cmds[at])?;
+        out.cmds[at] = format!("{prog} {JACOCO}:prepare-agent test {JACOCO}:report{rest}");
+    }
+    if !gradle.is_empty() {
+        let script = dir.join(format!("{session}-jacoco.gradle"));
+        std::fs::write(&script, GRADLE_INIT).ok()?;
+        let arg = crate::affected::quoted(&[script.display().to_string()]);
+        for &at in &gradle {
+            let (prog, rest) = gradle_test(&cmds[at])?;
+            out.cmds[at] = format!("{prog} --init-script {arg} {rest}");
+        }
+        out.init_script = Some(script);
+    }
+    if !net.is_empty() {
+        let results = dir.join(format!("{session}-cov-net"));
+        crate::paths::create_private_dir(&results).ok()?;
+        let arg = crate::affected::quoted(&[results.display().to_string()]);
+        for &at in &net {
+            out.cmds[at] = format!(
+                "{} --collect 'XPlat Code Coverage' --results-directory {arg}",
+                cmds[at]
+            );
+        }
+        out.cobertura = Some(results);
+    }
     if let Some(at) = py {
         let report = dir.join(format!("{session}-cov.json"));
         let (env, bare) = crate::affected::split_env(&cmds[at]);
@@ -324,6 +425,141 @@ fn istanbul_missing_lines(json: &str) -> Option<BTreeMap<String, BTreeSet<u32>>>
     Some(out)
 }
 
+/// The value of `name="…"` in one XML tag.
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    let len = tag[at..].find('"')?;
+    Some(&tag[at..at + len])
+}
+
+/// The XML tags of `xml`, without `<` and `>`. Enough for the flat,
+/// machine-written reports read here.
+fn tags(xml: &str) -> impl Iterator<Item = &str> {
+    xml.split('<')
+        .filter_map(|t| t.split_once('>').map(|(t, _)| t))
+}
+
+/// Lines with missed and no covered instructions, per `package/File.java`
+/// of a JaCoCo XML report.
+fn jacoco_missing_lines(xml: &str) -> BTreeMap<String, BTreeSet<u32>> {
+    let (mut pkg, mut file) = (String::new(), None::<String>);
+    let mut out: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for t in tags(xml) {
+        if t.starts_with("package ") {
+            pkg = attr(t, "name").unwrap_or("").to_string();
+        } else if t.starts_with("sourcefile ") {
+            let name = attr(t, "name").unwrap_or("");
+            let f = if pkg.is_empty() {
+                name.to_string()
+            } else {
+                format!("{pkg}/{name}")
+            };
+            out.entry(f.clone()).or_default();
+            file = Some(f);
+        } else if t.starts_with("/sourcefile") {
+            file = None;
+        } else if let (true, Some(f)) = (t.starts_with("line "), &file) {
+            let n = |k| attr(t, k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            if n("ci") == 0 && n("mi") > 0 {
+                out.entry(f.clone()).or_default().insert(n("nr"));
+            }
+        }
+    }
+    out
+}
+
+/// Lines hit zero times per file of a Cobertura report, by the path it
+/// gives and by that path under each `<source>`.
+fn cobertura_missing_lines(xml: &str) -> BTreeMap<String, BTreeSet<u32>> {
+    let sources: Vec<String> = xml
+        .split("<source>")
+        .skip(1)
+        .filter_map(|s| {
+            s.split_once("</source>")
+                .map(|(s, _)| s.trim().replace('\\', "/"))
+        })
+        .collect();
+    let mut file = None::<String>;
+    let mut by_file: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for t in tags(xml) {
+        if t.starts_with("class ") {
+            file = attr(t, "filename").map(|f| f.replace('\\', "/"));
+            if let Some(f) = &file {
+                by_file.entry(f.clone()).or_default();
+            }
+        } else if let (true, Some(f)) = (t.starts_with("line "), &file) {
+            if attr(t, "hits") == Some("0") {
+                if let Some(n) = attr(t, "number").and_then(|v| v.parse().ok()) {
+                    by_file.entry(f.clone()).or_default().insert(n);
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (f, lines) in by_file {
+        for s in &sources {
+            out.insert(format!("{}/{f}", s.trim_end_matches('/')), lines.clone());
+        }
+        out.insert(f, lines);
+    }
+    out
+}
+
+/// Files under `dir` (not in hidden or dependency folders) that `want`
+/// accepts by path.
+fn find_files(dir: &Path, want: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if p.is_dir() {
+                if !name.starts_with('.') && name != "node_modules" {
+                    stack.push(p);
+                }
+            } else if want(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn is_jacoco_report(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('\\', "/");
+    s.ends_with("/target/site/jacoco/jacoco.xml")
+        || s.ends_with("/build/reports/jacoco/test/jacocoTestReport.xml")
+}
+
+fn has_ext(rel: &str, exts: &[&str]) -> bool {
+    Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.contains(&e))
+}
+
+/// JaCoCo names a file by package (`com/a/B.java`): key each changed file
+/// by its own path when it ends with one of those.
+fn by_package(
+    changed: &Lines,
+    missing: BTreeMap<String, BTreeSet<u32>>,
+) -> BTreeMap<String, BTreeSet<u32>> {
+    changed
+        .keys()
+        .filter_map(|rel| {
+            let (_, v) = missing
+                .iter()
+                .find(|(k, _)| rel.ends_with(&format!("/{k}")))?;
+            Some((rel.clone(), v.clone()))
+        })
+        .collect()
+}
+
 /// The changed lines of `changed` that `missing` (per file, by relative or
 /// absolute path) lists. A file it does not list is left out: hk does not
 /// know whether it was omitted on purpose.
@@ -356,6 +592,31 @@ pub fn uncovered(root: &Path, files: &[PathBuf], prep: &Prepared) -> Option<Line
     if let Some(report) = &prep.istanbul {
         let missing = istanbul_missing_lines(&std::fs::read_to_string(report).ok()?)?;
         let changed = changed_source_lines(root, files, is_js_source)?;
+        out.extend(intersect(root, changed, &missing));
+    }
+    if let Some(started) = prep.started {
+        let fresh = |p: &Path| {
+            is_jacoco_report(p)
+                && std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|m| m >= started)
+        };
+        let mut missing = BTreeMap::new();
+        for r in find_files(root, &fresh) {
+            missing.extend(jacoco_missing_lines(&std::fs::read_to_string(r).ok()?));
+        }
+        if !missing.is_empty() {
+            let changed = changed_source_lines(root, files, |r| has_ext(r, &["java", "kt"]))?;
+            let missing = by_package(&changed, missing);
+            out.extend(intersect(root, changed, &missing));
+        }
+    }
+    if let Some(dir) = &prep.cobertura {
+        let mut missing = BTreeMap::new();
+        for r in find_files(dir, &|p| p.ends_with("coverage.cobertura.xml")) {
+            missing.extend(cobertura_missing_lines(&std::fs::read_to_string(r).ok()?));
+        }
+        let changed = changed_source_lines(root, files, |r| has_ext(r, &["cs", "fs"]))?;
         out.extend(intersect(root, changed, &missing));
     }
     Some(out)
@@ -459,5 +720,56 @@ mod tests {
             assert!(is_test_path(t), "{t}");
         }
         assert!(!is_test_path("src/a.py"));
+    }
+
+    #[test]
+    fn jvm_and_dotnet_commands_measure() {
+        let p = prepare(
+            Path::new("/nonexistent-hk"),
+            &[
+                "./mvnw test -pl core -am -Dtest=ATest".to_string(),
+                "gradle :libs:pay:test --tests PayTest".to_string(),
+                "cargo test".to_string(),
+            ],
+            &[],
+            "t-jvm",
+        )
+        .unwrap();
+        assert_eq!(
+            p.cmds[0],
+            format!("./mvnw {JACOCO}:prepare-agent test {JACOCO}:report -pl core -am -Dtest=ATest")
+        );
+        assert!(p.cmds[1].starts_with("gradle --init-script "));
+        assert!(p.cmds[1].ends_with(" :libs:pay:test --tests PayTest"));
+        assert_eq!(p.cmds[2], "cargo test");
+        p.clean();
+        assert!(maven_test("mvn testx").is_none() && maven_test("mvn -q compile").is_none());
+        assert!(gradle_test("./gradlew classes").is_none());
+    }
+
+    #[test]
+    fn reads_jacoco_xml() {
+        let x = r#"<?xml version="1.0"?><report name="r"><package name="com/a"><class name="com/a/B"/><sourcefile name="B.java"><line nr="3" mi="0" ci="2" mb="0" cb="0"/><line nr="5" mi="4" ci="0" mb="0" cb="0"/><line nr="6" mi="1" ci="1" mb="0" cb="0"/></sourcefile></package><package name="com/c"><sourcefile name="D.kt"></sourcefile></package></report>"#;
+        let m = jacoco_missing_lines(x);
+        assert_eq!(m["com/a/B.java"], BTreeSet::from([5]));
+        assert!(m["com/c/D.kt"].is_empty());
+        let mut changed = Lines::new();
+        changed.insert("core/src/main/java/com/a/B.java".into(), vec![3, 5]);
+        let m = by_package(&changed, m);
+        let got = intersect(Path::new("/p"), changed, &m);
+        assert_eq!(describe(&got), "core/src/main/java/com/a/B.java:5");
+    }
+
+    #[test]
+    fn reads_cobertura_xml() {
+        let x = r#"<coverage><sources><source>/p/App/</source></sources><packages><package name="App"><classes><class name="App.Billing" filename="Billing.cs"><methods/><lines><line number="4" hits="1"/><line number="7" hits="0"/></lines></class></classes></package></packages></coverage>"#;
+        let m = cobertura_missing_lines(x);
+        assert_eq!(m["/p/App/Billing.cs"], BTreeSet::from([7]));
+        let mut changed = Lines::new();
+        changed.insert("App/Billing.cs".into(), vec![4, 7]);
+        assert_eq!(
+            describe(&intersect(Path::new("/p"), changed, &m)),
+            "App/Billing.cs:7"
+        );
     }
 }

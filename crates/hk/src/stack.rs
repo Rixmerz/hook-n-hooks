@@ -66,7 +66,100 @@ pub fn detect(dir: &Path) -> Vec<Stack> {
             run: None,
         });
     }
+    out.extend(maven(dir));
+    out.extend(gradle(dir));
+    out.extend(dotnet(dir));
     out
+}
+
+/// `java`, or `kotlin` when the build names the Kotlin plugin or the
+/// sources live under `src/main/kotlin`.
+fn jvm_name(build: &str, dir: &Path) -> &'static str {
+    if build.contains("kotlin") || dir.join("src/main/kotlin").is_dir() {
+        "kotlin"
+    } else {
+        "java"
+    }
+}
+
+/// The wrapper the project ships (`./mvnw`, `./gradlew`), else the tool.
+pub(crate) fn wrapper(dir: &Path, script: &str, tool: &str) -> String {
+    if dir.join(script).is_file() {
+        format!("./{script}")
+    } else {
+        tool.to_string()
+    }
+}
+
+fn maven(dir: &Path) -> Option<Stack> {
+    let pom = std::fs::read_to_string(dir.join("pom.xml")).ok()?;
+    let mvn = wrapper(dir, "mvnw", "mvn");
+    Some(Stack {
+        name: jvm_name(&pom, dir),
+        manifest: "pom.xml",
+        build: Some(format!("{mvn} -q compile")),
+        test: Some(format!("{mvn} test")),
+        lint: None,
+        run: pom
+            .contains("spring-boot-maven-plugin")
+            .then(|| format!("{mvn} spring-boot:run")),
+    })
+}
+
+fn gradle(dir: &Path) -> Option<Stack> {
+    let (manifest, text) = [
+        "build.gradle.kts",
+        "build.gradle",
+        "settings.gradle.kts",
+        "settings.gradle",
+    ]
+    .into_iter()
+    .find_map(|m| Some((m, std::fs::read_to_string(dir.join(m)).ok()?)))?;
+    let g = wrapper(dir, "gradlew", "gradle");
+    let run = if text.contains("org.springframework.boot") {
+        Some(format!("{g} bootRun"))
+    } else if text.contains("application") {
+        Some(format!("{g} run"))
+    } else {
+        None
+    };
+    Some(Stack {
+        name: jvm_name(&text, dir),
+        manifest,
+        build: Some(format!("{g} assemble")),
+        test: Some(format!("{g} test")),
+        lint: None,
+        run,
+    })
+}
+
+/// A solution or project file at the root. `dotnet build` and `dotnet test`
+/// refuse a folder with more than one, so then none is assumed.
+fn dotnet(dir: &Path) -> Option<Stack> {
+    let found: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            [".sln", ".slnx", ".csproj", ".fsproj"]
+                .iter()
+                .any(|x| n.ends_with(x))
+        })
+        .collect();
+    let sln = found.iter().filter(|n| n.contains(".sln")).count();
+    let proj = found.len() - sln;
+    if sln > 1 || (sln == 0 && proj != 1) {
+        return None;
+    }
+    let is_proj = sln == 0;
+    Some(Stack {
+        name: "dotnet",
+        manifest: if is_proj { "*.csproj" } else { "*.sln" },
+        build: Some("dotnet build".into()),
+        test: Some("dotnet test".into()),
+        lint: Some("dotnet format --verify-no-changes".into()),
+        run: is_proj.then(|| "dotnet run".into()),
+    })
 }
 
 /// `cargo run` when the root package has a binary to run: a `src/main.rs`
@@ -199,5 +292,53 @@ mod tests {
         assert_eq!(run_of(&d).as_deref(), Some("deno task dev"));
         let d = project("d4", &[("deno.json", r#"{"tasks":{"build":"x"}}"#)]);
         assert_eq!(run_of(&d), None);
+    }
+
+    fn first(dir: &Path) -> Option<Stack> {
+        let s = detect(dir).into_iter().next();
+        let _ = std::fs::remove_dir_all(dir);
+        s
+    }
+
+    #[test]
+    fn maven_uses_the_wrapper_and_spring_boot() {
+        let pom = "<project><build><plugin>spring-boot-maven-plugin</plugin></build></project>";
+        let s = first(&project("m1", &[("pom.xml", pom), ("mvnw", "")])).unwrap();
+        assert_eq!((s.name, s.test.as_deref()), ("java", Some("./mvnw test")));
+        assert_eq!(s.run.as_deref(), Some("./mvnw spring-boot:run"));
+        let s = first(&project(
+            "m2",
+            &[("pom.xml", "<project/>"), ("src/main/kotlin/A.kt", "")],
+        ))
+        .unwrap();
+        assert_eq!(
+            (s.name, s.build.as_deref(), s.run),
+            ("kotlin", Some("mvn -q compile"), None)
+        );
+    }
+
+    #[test]
+    fn gradle_kotlin_dsl_and_application() {
+        let kts = "plugins { kotlin(\"jvm\"); application }";
+        let s = first(&project(
+            "g1",
+            &[("build.gradle.kts", kts), ("gradlew", "")],
+        ))
+        .unwrap();
+        assert_eq!((s.name, s.manifest), ("kotlin", "build.gradle.kts"));
+        assert_eq!(s.test.as_deref(), Some("./gradlew test"));
+        assert_eq!(s.run.as_deref(), Some("./gradlew run"));
+        let groovy = "plugins { id 'org.springframework.boot' version '3.3.0'; id 'java' }";
+        let s = first(&project("g2", &[("build.gradle", groovy)])).unwrap();
+        assert_eq!((s.name, s.run.as_deref()), ("java", Some("gradle bootRun")));
+    }
+
+    #[test]
+    fn dotnet_needs_exactly_one_entry_point() {
+        let s = first(&project("dn1", &[("App.csproj", "<Project/>")])).unwrap();
+        assert_eq!((s.name, s.run.as_deref()), ("dotnet", Some("dotnet run")));
+        let s = first(&project("dn2", &[("All.sln", ""), ("App.csproj", "")])).unwrap();
+        assert_eq!((s.manifest, s.run), ("*.sln", None));
+        assert!(first(&project("dn3", &[("A.csproj", ""), ("B.csproj", "")])).is_none());
     }
 }

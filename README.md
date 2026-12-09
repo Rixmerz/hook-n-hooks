@@ -18,7 +18,7 @@ stats stay on your machine.
 | Hook | What it does |
 | --- | --- |
 | **PreToolUse (Bash)** | Rewrites a known command to `hk run -- <cmd>`. `hk run` runs it, saves the full log and prints a compact result. The exit code is kept exactly. |
-| **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome or prettier/eslint, if installed. It reports only the issues it could not fix. |
+| **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome, prettier/eslint, google-java-format, ktlint or csharpier, if installed. It reports only the issues it could not fix. |
 | **SessionStart** | Adds a repo map: a 2-level tree, the detected stack, and the resolved build/test/lint commands. |
 | **Stop** | Runs the tests that cover the turn's changes and, if they fail, sends the failures back so the turn goes on. See [Verify before stopping](#verify-before-stopping). |
 
@@ -166,6 +166,23 @@ The log line adds about 80 characters to every wrapped command. Real projects
 produce far longer outputs than these small fixtures, so the savings grow with
 the size of the suite. Run `hk stats` to see your own numbers.
 
+## Java, Kotlin and .NET: what works differently
+
+These stacks get the same hooks as Python and TypeScript, but each step works
+its own way:
+
+| Step | Java / Kotlin (Maven, Gradle) | C# / F# (.NET) |
+| --- | --- | --- |
+| Stack detection | `pom.xml`, `build.gradle(.kts)`; `./mvnw`/`./gradlew` win over a global install | one `.sln`/`.slnx` or project file at the root |
+| Format on edit | `google-java-format --replace` / `ktlint --format`, only if installed | `csharpier`, only if installed |
+| Type check per edit | none: a per-file check would mean compiling the module | none, same reason |
+| `hk affected` | test classes chosen **by name** (`FooTest`, `FooTests`, `FooIT`), per module, not by imports | `dotnet test --filter FullyQualifiedName~…` per test project |
+| Nothing selected | proves it compiles: `mvn -q compile` / `gradle classes` | `dotnet build` of the changed projects |
+| Coverage | JaCoCo injected by hk, no project setup; credits only each module's own tests | needs `coverlet.collector` in the test project; without it, no coverage report |
+
+Not yet tried in a real project: Gradle, the three formatters and multi-module
+Maven builds. Unit tests cover them.
+
 ## Install
 
 In Claude Code:
@@ -238,7 +255,10 @@ formatter the project already has: `rustfmt`, `gofmt`, `ruff format`, `biome
 format`, or `prettierd`/`prettier` (run from the project root, so
 `.prettierignore` applies). In a Deno project (a `deno.json` or `deno.jsonc`
 nearer than any `package.json`) it is `deno fmt` instead, and the fixer is
-`deno lint --fix`.
+`deno lint --fix`. Java files go through `google-java-format --replace`,
+Kotlin through `ktlint --format` (it reports what it could not fix) and C#
+through `csharpier format`; the build tools' own formatters (Spotless,
+`dotnet format`) work on a whole project and are too slow for one edit.
 
 - **Only formatters by default.** Fixers (`eslint --fix`, `ruff check --fix`,
   `biome check --write`) can change behaviour; turn them on with
@@ -293,7 +313,7 @@ the full log is saved.
   goes on with the turn to fix them. The message ends with one line asking
   Claude to add the cause to the project's instructions as a requirement when
   no file in the repository states it; `verify.lesson = false` removes it.
-- **Changed lines no test executes (opt-in; Python, vitest, jest):** with
+- **Changed lines no test executes (opt-in; Python, vitest, jest, Java/Kotlin, .NET):** with
   `verify.coverage = true`, `verify.commands` empty and a pytest (with
   `pytest-cov` installed), vitest (with `@vitest/coverage-v8` or
   `@vitest/coverage-istanbul` in `node_modules`) or jest command in the plan,
@@ -309,7 +329,14 @@ the full log is saved.
   test run slower. Anything that goes wrong (no coverage tool, unreadable
   report, git failing) leaves the check as it is without it. The coverage
   data stays in hk's data folder and is deleted; nothing is written in the
-  project.
+  project. Java and Kotlin are measured with JaCoCo without any project
+  setup: a Maven test command gets `jacoco-maven-plugin`'s `prepare-agent`
+  and `report` goals, a Gradle one an `--init-script` that applies the
+  `jacoco` plugin. Their XML reports are build output and stay in `target/`
+  or `build/`; only those written by this run are read. JaCoCo credits each
+  module's own tests only. .NET is measured when the test project references
+  `coverlet.collector` (as `dotnet new xunit` does), with `--collect "XPlat
+  Code Coverage"` into hk's data folder.
 - **Extra checks (`verify.also`):** command lines that run after those
   commands pass, or alone when no test applies to the change, and without
   coverage. Exit 1 sends the stop back with the command and its output, under
@@ -505,7 +532,7 @@ commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", 
 also = []                # run after the tests pass: exit 1 sends the stop back, other failures to run are only reported
 timeout_secs = 240       # all commands together; past it the stop goes through
 max_blocks = 2           # stops sent back in a row before giving up
-coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest; slower run)
+coverage = false         # name changed lines no test executes (pytest-cov, vitest, jest, JaCoCo, coverlet; slower run)
 lesson = true            # end a failure send-back with a line asking to record an unstated rule as a requirement
 
 [compact]
@@ -701,7 +728,14 @@ stack offers: `cargo test -p` per changed crate, `go test` per changed
 package, `vitest related` or `jest --findRelatedTests` (with
 `--passWithNoTests`: jest exits 1 when nothing relates to the change),
 `pytest --testmon` when installed (otherwise the changed test files and the
-tests that import a changed module), and `deno test` the same way. `--run`
+tests that import a changed module), and `deno test` the same way. Java and
+Kotlin use the same selection by class name (`FooTest`, `FooTests`, `FooIT`)
+per module: `mvn test -Dtest=… -Dsurefire.failIfNoSpecifiedTests=false`
+(`-pl <module> -am` below the root) or `gradle :module:test --tests …`, with
+`./mvnw`/`./gradlew` when the project ships one; C# and F#, `dotnet test
+<test project> --filter FullyQualifiedName~…`. When no test is selected, the
+check is that it compiles: `mvn -q compile`, `gradle classes` or `dotnet
+build` of the changed files' projects. `--run`
 runs them and exits with the first failure's code.
 
 A bare `pytest` imports a test's modules from the test's own folder, so it

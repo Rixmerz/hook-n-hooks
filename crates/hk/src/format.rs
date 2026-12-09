@@ -96,6 +96,38 @@ pub fn process(path: &Path, cfg: &Config, edited: &Edited) -> Option<String> {
                 tools.push("ruff");
             }
         }
+        "java" => {
+            if let Some(gjf) = which("google-java-format", dir) {
+                let (ok, out) = run(&gjf, &["--replace".as_ref(), path.as_os_str()], dir);
+                tools.push("google-java-format");
+                if !ok {
+                    issues.extend(lines(&out));
+                }
+            }
+        }
+        "kt" | "kts" => {
+            if let Some(ktlint) = which("ktlint", dir) {
+                // `--format` fixes what it can and exits non-zero for the rest.
+                let (ok, out) = run(
+                    &ktlint,
+                    &["--format".as_ref(), "--relative".as_ref(), path.as_os_str()],
+                    dir,
+                );
+                tools.push("ktlint");
+                if !ok {
+                    issues.extend(lines(&out).into_iter().filter(|l| l.contains(':')));
+                }
+            }
+        }
+        "cs" => {
+            if let Some(csharpier) = which("csharpier", dir) {
+                let (ok, out) = run(&csharpier, &["format".as_ref(), path.as_os_str()], dir);
+                tools.push("csharpier");
+                if !ok {
+                    issues.extend(lines(&out));
+                }
+            }
+        }
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "json" | "jsonc" | "md"
             if crate::check::deno_root(dir).is_some() =>
         {
