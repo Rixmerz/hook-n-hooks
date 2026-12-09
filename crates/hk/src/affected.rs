@@ -399,8 +399,8 @@ fn jvm(files: &[PathBuf], root: &Path, plan: &mut Plan) {
         let rel = module
             .strip_prefix(root)
             .unwrap_or(Path::new(""))
-            .display()
-            .to_string();
+            .to_string_lossy()
+            .replace('\\', "/");
         by_module.entry(rel).or_default().push(stem(&t));
     }
     if by_module.is_empty() {
@@ -521,7 +521,8 @@ fn rel(files: &[&PathBuf], root: &Path) -> Vec<String> {
     files
         .iter()
         .filter_map(|f| f.strip_prefix(root).ok())
-        .map(|f| f.display().to_string())
+        // Forward slashes on every OS: the commands accept them on Windows too.
+        .map(|f| f.to_string_lossy().replace('\\', "/"))
         .collect()
 }
 

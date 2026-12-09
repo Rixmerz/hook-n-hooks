@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-09
+
+### Fixed
+
+- `hk affected` wrote Windows paths with backslashes (`App.Tests\App.Tests.csproj`, and Gradle/Maven module paths), so commands came out quoted and the module path did not match. Paths now use `/` on every OS.
+
 ## [1.13.0] - 2026-12-09
 
 ### Added
