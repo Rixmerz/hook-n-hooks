@@ -437,7 +437,7 @@ fn jvm(files: &[PathBuf], root: &Path, plan: &mut Plan) {
             };
             let tests: Vec<String> = names
                 .iter()
-                .map(|n| format!("--tests {}", quoted(&[n.clone()])))
+                .map(|n| format!("--tests {}", quoted(std::slice::from_ref(n))))
                 .collect();
             format!(
                 "{} {task} {}",
