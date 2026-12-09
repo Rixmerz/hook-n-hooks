@@ -166,6 +166,23 @@ The log line adds about 80 characters to every wrapped command. Real projects
 produce far longer outputs than these small fixtures, so the savings grow with
 the size of the suite. Run `hk stats` to see your own numbers.
 
+## Java, Kotlin and .NET: what works differently
+
+These stacks get the same hooks as Python and TypeScript, but each step works
+its own way:
+
+| Step | Java / Kotlin (Maven, Gradle) | C# / F# (.NET) |
+| --- | --- | --- |
+| Stack detection | `pom.xml`, `build.gradle(.kts)`; `./mvnw`/`./gradlew` win over a global install | one `.sln`/`.slnx` or project file at the root |
+| Format on edit | `google-java-format --replace` / `ktlint --format`, only if installed | `csharpier`, only if installed |
+| Type check per edit | none: a per-file check would mean compiling the module | none, same reason |
+| `hk affected` | test classes chosen **by name** (`FooTest`, `FooTests`, `FooIT`), per module, not by imports | `dotnet test --filter FullyQualifiedName~…` per test project |
+| Nothing selected | proves it compiles: `mvn -q compile` / `gradle classes` | `dotnet build` of the changed projects |
+| Coverage | JaCoCo injected by hk, no project setup; credits only each module's own tests | needs `coverlet.collector` in the test project; without it, no coverage report |
+
+Not yet tried in a real project: Gradle, the three formatters and multi-module
+Maven builds. Unit tests cover them.
+
 ## Install
 
 In Claude Code:
