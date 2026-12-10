@@ -76,7 +76,9 @@ pub fn render_with(root: &Path, short: bool) -> String {
         // frontend side by side) has no manifest at its root: name the stack
         // of each folder instead of saying "unknown".
         let by_folder = stacks_by_folder(root);
-        if by_folder.is_empty() {
+        if by_folder.is_empty() && root.join("index.html").is_file() {
+            out.push_str("stack: static html, no build (open index.html)\n");
+        } else if by_folder.is_empty() {
             out.push_str("stack: unknown\n");
         } else {
             out.push_str("stack by folder:\n");
@@ -484,6 +486,12 @@ mod tests {
         }
         let m = render(&f);
         assert!(m.contains("folder with 2 repositories"), "{m}");
+        // A static site: no manifest, an index.html at the root.
+        let w = d.join("site");
+        std::fs::create_dir_all(&w).unwrap();
+        std::fs::write(w.join("index.html"), "<!DOCTYPE html>").unwrap();
+        let m = render(&w);
+        assert!(m.contains("stack: static html"), "{m}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -129,27 +129,24 @@ pub fn run(args: RunArgs) -> i32 {
     let whole = cleaned.trim_end();
     let frame = log_path.as_os_str().len() + FRAME_CHARS;
     // Nothing hidden, or the whole output no longer than summary + frame:
-    // print it as it is, and drop the log, which would only repeat it.
-    if diff.is_none() && (!c.changed || whole.chars().count() <= c.text.chars().count() + frame) {
-        if header.finish(false) {
-            let _ = writeln!(stdout, "{whole}");
-            let _ = stdout.flush();
-            drop(log);
+    // print it as it is. A diff against the last run or a header the timer
+    // already printed is no reason to wrap a short output: the frame alone
+    // would make it longer. The log goes when its path was never printed.
+    if !c.changed || whole.chars().count() <= c.text.chars().count() + frame {
+        let header_printed = !header.finish(false);
+        let _ = writeln!(stdout, "{whole}");
+        let _ = stdout.flush();
+        drop(log);
+        let shown = if header_printed {
+            whole.chars().count() + frame
+        } else {
             let _ = std::fs::remove_file(&log_path);
-            record(
-                &args,
-                &raw,
-                whole.chars().count(),
-                &project,
-                exit,
-                started,
-                "",
-            );
-            return exit;
-        }
-    } else {
-        header.finish(true);
+            whole.chars().count()
+        };
+        record(&args, &raw, shown, &project, exit, started, "");
+        return exit;
     }
+    header.finish(true);
     let _ = writeln!(stdout, "{}", c.text);
     if let Some(d) = &diff {
         let _ = writeln!(stdout, "{d}");
