@@ -550,6 +550,13 @@ enabled = true
 max_chars = 8000
 skip = ["mcp__myserver__*"]
 
+[[mcp.tools]]            # per-tool rule; the first matching name wins
+name = "mcp__browser__get_page_text"
+max_chars = 30000        # budget instead of mcp.max_chars
+head = 150               # lines kept from a long text (default limits.head)
+tail = 20                # (default limits.tail)
+# skip = true            # never shorten this tool
+
 [misses]                 # record large outputs hk did not wrap
 enabled = true
 min_chars = 2000
@@ -597,8 +604,10 @@ pytest                1           72
 ```
 
 `hk stats` breaks the savings down per filter, project and session;
-`--project NAME`, `--session ID` and `--json` narrow or reshape it. MCP
-results count under `mcp`.
+`--project NAME`, `--session ID` and `--json` narrow or reshape it, and
+`--since` keeps only runs from a date (`2026-12-01`, midnight UTC) or a
+duration back from now (`30m`, `12h`, `7d`, `2w`). MCP results count under
+`mcp`.
 
 `hk misses` shows the other side: large Bash outputs hk did *not* wrap, grouped
 by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`) and

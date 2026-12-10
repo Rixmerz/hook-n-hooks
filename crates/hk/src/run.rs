@@ -143,7 +143,15 @@ pub fn run(args: RunArgs) -> i32 {
             let _ = std::fs::remove_file(&log_path);
             whole.chars().count()
         };
-        record(&args, &raw, shown, &project, exit, started, "");
+        record(
+            &args,
+            &raw,
+            shown,
+            &project,
+            exit,
+            started,
+            &format!("passthrough:{filter_name}"),
+        );
         return exit;
     }
     header.finish(true);
@@ -188,21 +196,22 @@ fn record(
     started: std::time::Instant,
     filter: &str,
 ) {
+    // `passthrough:<filter tried>`: printed unchanged.
+    let (filter, kind) = match filter.split_once(':') {
+        Some((p, _)) => (p, filter.to_string()),
+        None => (filter, String::new()),
+    };
     let rec = Record {
         ts: now(),
         session: args.session.clone(),
-        filter: if filter.is_empty() {
-            "passthrough"
-        } else {
-            filter
-        }
-        .to_string(),
+        filter: filter.to_string(),
         raw: raw.chars().count(),
         out,
         project: project.display().to_string(),
         exit: Some(exit),
         ms: Some(started.elapsed().as_millis() as u64),
-        kind: String::new(),
+        // Which filter a passthrough went through, to tell which wraps never pay.
+        kind,
     };
     let _ = stats::append(&crate::paths::stats_file(), &rec);
     prune_logs(&crate::paths::logs_dir(), &args.session);

@@ -233,6 +233,8 @@ pub struct Mcp {
     pub max_chars: usize,
     /// Tool names never shortened (`mcp__server__*` matches a whole server).
     pub skip: Vec<String>,
+    /// Per-tool rules (`[[mcp.tools]]`); the first whose `name` matches wins.
+    pub tools: Vec<McpTool>,
 }
 
 impl Default for Mcp {
@@ -241,8 +243,25 @@ impl Default for Mcp {
             enabled: true,
             max_chars: 8000,
             skip: Vec::new(),
+            tools: Vec::new(),
         }
     }
+}
+
+/// One `[[mcp.tools]]` rule. Unset fields fall back to `[mcp]` and `[limits]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct McpTool {
+    /// Tool name; `*` at the end matches any suffix.
+    pub name: String,
+    /// Never shorten this tool's results.
+    pub skip: bool,
+    /// Budget in characters for this tool instead of `mcp.max_chars`.
+    pub max_chars: Option<usize>,
+    /// Lines kept at the start of a long text instead of `limits.head`.
+    pub head: Option<usize>,
+    /// Lines kept at the end of a long text instead of `limits.tail`.
+    pub tail: Option<usize>,
 }
 
 /// Recording of Bash outputs hk did not wrap (`hk misses`).

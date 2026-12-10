@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-10
+
+### Added
+
+- Per-tool rules for MCP results (`[[mcp.tools]]` in `hk.toml`): a tool name (or `mcp__server__*`) gets its own `max_chars` budget, its own `head`/`tail` lines, or `skip = true`. Tools without a rule keep the generic compaction.
+- `hk stats --since <YYYY-MM-DD|30m|12h|7d|2w>` counts only the runs from that date or within that duration, so savings after a change can be told apart from older history.
+- A run printed unchanged (`passthrough`) now records which filter was tried, and `hk stats` lists passthroughs by that filter. Commands no filter knows were already left unwrapped; the passthroughs are commands a filter does know (mostly short `ls`, `git` and `find` outputs) whose output was too short to shorten, and this shows which wraps never pay before deciding to stop them.
+
 ## [1.14.0] - 2026-12-10
 
 ### Changed

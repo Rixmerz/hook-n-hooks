@@ -674,6 +674,9 @@ fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> Str
         .args(["hook", event])
         .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
+        // The temp-dir guard prints live free disk space, which changes between two
+        // calls on a nearly full disk; keep it out of compared hook output.
+        .env("CLAUDE_CODE_TMPDIR", "/nonexistent/claude-tmp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
