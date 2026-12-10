@@ -106,13 +106,52 @@ pub struct Scope<'a> {
     pub session: Option<&'a str>,
     /// Matches when the record's project ends with this text.
     pub project: Option<&'a str>,
+    /// Only records at or after this Unix time (`--since`).
+    pub since: Option<u64>,
 }
 
 impl Scope<'_> {
     fn keep(&self, r: &Record) -> bool {
         self.session.is_none_or(|s| r.session == s)
             && self.project.is_none_or(|p| r.project.ends_with(p))
+            && self.since.is_none_or(|t| r.ts >= t)
     }
+}
+
+/// Parse `--since`: a duration back from `now` (`30m`, `12h`, `7d`, `2w`)
+/// or a date `YYYY-MM-DD` (midnight UTC). Returns a Unix time.
+pub fn parse_since(s: &str, now: u64) -> Option<u64> {
+    let s = s.trim();
+    if let Some((y, rest)) = s.split_once('-') {
+        let (m, d) = rest.split_once('-')?;
+        let (y, m, d): (i64, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return None;
+        }
+        let days = days_from_civil(y, m, d);
+        return u64::try_from(days).ok().map(|d| d * 86_400);
+    }
+    let unit = s.chars().last()?;
+    let n: u64 = s[..s.len() - unit.len_utf8()].parse().ok()?;
+    let secs = match unit {
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 604_800,
+        _ => return None,
+    };
+    Some(now.saturating_sub(n.checked_mul(secs)?))
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn is_miss(r: &Record) -> bool {
@@ -126,6 +165,7 @@ pub fn report(records: &[Record], session: Option<&str>) -> String {
         &Scope {
             session,
             project: None,
+            since: None,
         },
     )
 }
@@ -288,6 +328,19 @@ pub fn misses(records: &[Record], scope: &Scope) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_parses_dates_and_durations() {
+        assert_eq!(parse_since("1970-01-02", 0), Some(86_400));
+        assert_eq!(parse_since("2026-12-10", 0), Some(1_796_860_800));
+        assert_eq!(parse_since("7d", 1_000_000), Some(1_000_000 - 7 * 86_400));
+        assert_eq!(parse_since("12h", 100_000), Some(100_000 - 12 * 3_600));
+        assert_eq!(parse_since("30m", 10), Some(0));
+        assert_eq!(parse_since("2w", 2_000_000), Some(2_000_000 - 1_209_600));
+        assert_eq!(parse_since("yesterday", 0), None);
+        assert_eq!(parse_since("2026-13-01", 0), None);
+        assert_eq!(parse_since("5y", 0), None);
+    }
 
     fn rec(session: &str, filter: &str, raw: usize, out: usize) -> Record {
         Record {

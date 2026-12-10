@@ -11,8 +11,9 @@ Usage:
       path last, for output that goes through `| tail` or `| head`.
   hk hook <pre-tool-use|post-tool-use|session-start|user-prompt-submit|stop>
       Hook entry points (read the hook JSON on stdin).
-  hk stats [--session ID] [--project NAME] [--json]
+  hk stats [--session ID] [--project NAME] [--since DATE|DURATION] [--json]
       Estimated tokens saved, per filter, project and session (local only).
+      --since keeps runs from YYYY-MM-DD (UTC) or the last 30m, 12h, 7d, 2w.
   hk misses [--session ID] [--project NAME]
       Large Bash outputs hk did not wrap, grouped by reason.
   hk explain \"<command line>\"
@@ -118,9 +119,22 @@ fn main() {
         Some("stats") => {
             let session = flag(&args[1..], "--session");
             let project = flag(&args[1..], "--project");
+            let since = match flag(&args[1..], "--since") {
+                None => None,
+                Some(v) => match stats::parse_since(&v, hk::paths::now()) {
+                    Some(t) => Some(t),
+                    None => {
+                        eprintln!(
+                            "hk: --since takes YYYY-MM-DD or a duration like 30m, 12h, 7d, 2w"
+                        );
+                        return_code(2)
+                    }
+                },
+            };
             let scope = stats::Scope {
                 session: session.as_deref(),
                 project: project.as_deref(),
+                since,
             };
             let recs = stats::load(&hk::paths::stats_file());
             if args.iter().any(|a| a == "--json") {
@@ -136,6 +150,7 @@ fn main() {
             let scope = stats::Scope {
                 session: session.as_deref(),
                 project: project.as_deref(),
+                since: None,
             };
             println!(
                 "{}",
