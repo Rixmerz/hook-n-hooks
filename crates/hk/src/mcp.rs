@@ -27,17 +27,23 @@ pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
     if cfg.mcp.skip.iter().any(|p| matches(p, tool)) {
         return None;
     }
+    let rule = cfg.mcp.tools.iter().find(|r| matches(&r.name, tool));
+    if rule.is_some_and(|r| r.skip) {
+        return None;
+    }
+    let budget = rule.and_then(|r| r.max_chars).unwrap_or(cfg.mcp.max_chars);
+    let head = rule.and_then(|r| r.head).unwrap_or(cfg.limits.head);
+    let tail = rule.and_then(|r| r.tail).unwrap_or(cfg.limits.tail);
     let resp = input.get("tool_response")?;
     let raw = serde_json::to_string(resp).ok()?;
     let raw_chars = raw.chars().count();
-    if raw_chars <= cfg.mcp.max_chars {
+    if raw_chars <= budget {
         return None;
     }
     let log = save_log(tool, resp);
     let mut first = true;
-    let budget = cfg.mcp.max_chars;
     let shrunk = walk(resp, budget, &mut |s: &str| {
-        let mut t = shrink_text(s, cfg);
+        let mut t = shrink_text(s, cfg, budget, head, tail);
         if first {
             if let Some(p) = &log {
                 t = format!("[hk] MCP result shortened; full result: {p}\n{t}");
@@ -97,7 +103,7 @@ fn walk(v: &Value, budget: usize, f: &mut dyn FnMut(&str) -> String) -> Value {
     }
 }
 
-fn shrink_text(s: &str, cfg: &Config) -> String {
+fn shrink_text(s: &str, cfg: &Config, budget: usize, head: usize, tail: usize) -> String {
     let t = s.trim_start();
     if t.starts_with('{') || t.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<Value>(t) {
@@ -109,16 +115,12 @@ fn shrink_text(s: &str, cfg: &Config) -> String {
             }
         }
     }
-    if let Some(t) = head_tail(
-        s,
-        cfg.limits.generic_max_lines,
-        cfg.limits.head,
-        cfg.limits.tail,
-    ) {
+    let max_lines = cfg.limits.generic_max_lines.max(head + tail);
+    if let Some(t) = head_tail(s, max_lines, head, tail) {
         return t;
     }
     // One huge line: cut by characters.
-    let keep = cfg.mcp.max_chars / 2;
+    let keep = budget / 2;
     let total = s.chars().count();
     if total <= keep {
         return s.to_string();
@@ -180,6 +182,52 @@ mod tests {
         assert!(post_tool_use(&small, &Config::default()).is_none());
         let bash = json!({"tool_name": "Bash", "tool_response": text});
         assert!(post_tool_use(&bash, &Config::default()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_tool_rules_override_defaults() {
+        let dir = std::env::temp_dir().join(format!("hk-mcp-rules-{}", std::process::id()));
+        std::env::set_var("HK_DATA_DIR", &dir);
+        let cfg = Config::parse(
+            r#"
+[[mcp.tools]]
+name = "mcp__browser__get_page_text"
+max_chars = 50000
+head = 200
+tail = 5
+
+[[mcp.tools]]
+name = "mcp__raw__*"
+skip = true
+"#,
+        )
+        .unwrap();
+        let lines: Vec<String> = (0..3000)
+            .map(|i| format!("line {i} {}", "z".repeat(20)))
+            .collect();
+        let text = lines.join("\n");
+        let page = |tool: &str| json!({"tool_name": tool, "tool_response": [{"type": "text", "text": text}]});
+        // Excluded tool: left alone.
+        assert!(post_tool_use(&page("mcp__raw__dump"), &cfg).is_none());
+        // Its own head/tail instead of the default 30/30.
+        let out = post_tool_use(&page("mcp__browser__get_page_text"), &cfg).unwrap();
+        let t = out["hookSpecificOutput"]["updatedToolOutput"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(t.contains("line 199 "), "{t}");
+        assert!(!t.contains("line 200 "), "{t}");
+        assert!(t.contains("line 2995 "), "{t}");
+        // A larger budget leaves a mid-sized result alone.
+        let mid: String = "y".repeat(20_000);
+        let r = json!({"tool_name": "mcp__browser__get_page_text", "tool_response": mid});
+        assert!(post_tool_use(&r, &cfg).is_none());
+        // Other tools keep the default behaviour.
+        let out = post_tool_use(&page("mcp__other__x"), &cfg).unwrap();
+        let t = out["hookSpecificOutput"]["updatedToolOutput"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(!t.contains("line 100 "), "{t}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

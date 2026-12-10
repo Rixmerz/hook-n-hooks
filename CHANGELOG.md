@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0]
+
+### Added
+
+- Per-tool rules for MCP results (`[[mcp.tools]]` in `hk.toml`): a tool name (or `mcp__server__*`) gets its own `max_chars` budget, its own `head`/`tail` lines, or `skip = true`. Tools without a rule keep the generic compaction.
+
 ## [1.14.0] - 2026-12-10
 
 ### Changed

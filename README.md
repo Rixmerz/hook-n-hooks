@@ -550,6 +550,13 @@ enabled = true
 max_chars = 8000
 skip = ["mcp__myserver__*"]
 
+[[mcp.tools]]            # per-tool rule; the first matching name wins
+name = "mcp__browser__get_page_text"
+max_chars = 30000        # budget instead of mcp.max_chars
+head = 150               # lines kept from a long text (default limits.head)
+tail = 20                # (default limits.tail)
+# skip = true            # never shorten this tool
+
 [misses]                 # record large outputs hk did not wrap
 enabled = true
 min_chars = 2000
