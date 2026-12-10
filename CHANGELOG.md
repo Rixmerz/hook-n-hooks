@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-10
+
+### Changed
+
+- A short output is printed as it is even when there is a diff against the last run or the slow-command header was already printed. The `generic` filter used to wrap such outputs in a frame longer than the output itself: it lost tokens on every one of its 55 recorded runs.
+- `hk doctor` counts hook errors from older hk versions apart and ignores them, so its ✗ only reports errors of the running version.
+- `hk map` names a repository with only an `index.html` at its root as `static html` instead of `unknown`.
+
+### Fixed
+
+- The requests kept for after a compaction no longer include background-task notifications, system reminders or hk's own notes, and a request resent (or extended and resent) is kept once.
+
 ## [1.13.1] - 2026-12-09
 
 ### Fixed
