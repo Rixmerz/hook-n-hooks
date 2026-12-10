@@ -158,6 +158,20 @@ fn is_miss(r: &Record) -> bool {
     r.kind.starts_with("miss:")
 }
 
+/// Passthrough runs per filter tried, most first. Records written before
+/// 1.15 carry no filter and are left out.
+fn passthrough_by_filter(recs: &[&Record]) -> Vec<(String, usize)> {
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    for r in recs {
+        if let Some(f) = r.kind.strip_prefix("passthrough:") {
+            *by.entry(f.to_string()).or_default() += 1;
+        }
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v
+}
+
 /// Render the `hk stats` report.
 pub fn report(records: &[Record], session: Option<&str>) -> String {
     report_scoped(
@@ -225,6 +239,14 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
     filters.sort_by_key(|f| std::cmp::Reverse(f.1.net_tokens()));
     for (name, a) in filters {
         out.push(format!("{name:<16} {:>6} {:>12}", a.runs, a.net_tokens()));
+    }
+    let through = passthrough_by_filter(&recs);
+    if !through.is_empty() {
+        let list: Vec<String> = through.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        out.push(format!(
+            "passthrough = wrapped but printed unchanged; by filter tried: {}",
+            list.join(", ")
+        ));
     }
     out.push(String::new());
     out.push(format!(
@@ -383,6 +405,21 @@ mod tests {
         let r = report(&rs, None);
         assert!(r.starts_with("Estimated tokens saved: 1200 over 2 run(s)"));
         assert!(report(&rs, Some("b")).contains("200 over 1 run(s)"));
+    }
+
+    #[test]
+    fn report_names_the_filter_behind_passthroughs() {
+        let mut a = rec("a", "passthrough", 40, 40);
+        a.kind = "passthrough:listing".into();
+        let mut b = a.clone();
+        b.raw = 10;
+        let mut c = rec("a", "passthrough", 5, 5);
+        c.kind = "passthrough:git".into();
+        let old = rec("a", "passthrough", 5, 5);
+        let r = report(&[a, b, c, old], None);
+        assert!(r.contains("passthrough") && r.contains("4 run(s)"), "{r}");
+        assert!(r.contains("by filter tried: listing 2, git 1"), "{r}");
+        assert!(!report(&[rec("a", "pytest", 400, 0)], None).contains("filter tried"));
     }
 
     #[test]
