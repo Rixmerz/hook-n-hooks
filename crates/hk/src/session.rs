@@ -50,7 +50,7 @@ pub fn note_edit(session: &str, path: &Path) {
 /// masked per line before the cut, so a cut cannot leave half of one.
 fn prompt_record(prompt: &str) -> Option<String> {
     let t = prompt.trim();
-    if t.chars().count() < MIN_PROMPT_CHARS || t.starts_with('/') {
+    if t.chars().count() < MIN_PROMPT_CHARS || t.starts_with('/') || not_the_user(t) {
         return None;
     }
     let masked: Vec<String> = t
@@ -68,10 +68,22 @@ fn prompt_record(prompt: &str) -> Option<String> {
     })
 }
 
+/// Text the harness or hk submits in the user's place: a background task's
+/// notification, a system reminder, or hk's own note to itself.
+fn not_the_user(t: &str) -> bool {
+    ["<task-notification>", "<system-reminder>", "[hk] "]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
 /// `records` (one per line) with `new` appended, keeping the last
 /// [`MAX_PROMPTS`].
 fn push_record(records: &str, new: &str) -> String {
     let mut all: Vec<&str> = records.lines().filter(|l| !l.is_empty()).collect();
+    // A prompt sent twice, or extended and resent, keeps only its last form.
+    if all.last().is_some_and(|l| new.starts_with(l)) {
+        all.pop();
+    }
     all.push(new);
     let from = all.len().saturating_sub(MAX_PROMPTS);
     let mut out = all[from..].join("\n");
@@ -176,6 +188,27 @@ mod tests {
         assert_eq!(prompt_record("  go "), None);
         assert_eq!(prompt_record("/compact now please"), None);
         assert_eq!(prompt_record("fix the login"), Some("fix the login".into()));
+    }
+
+    #[test]
+    fn skips_what_the_user_did_not_write() {
+        assert_eq!(
+            prompt_record("<task-notification> <task-id>b1</task-id>"),
+            None
+        );
+        assert_eq!(
+            prompt_record("[hk] your own prompt to yourself: wait"),
+            None
+        );
+        assert_eq!(prompt_record("<system-reminder>x</system-reminder>"), None);
+    }
+
+    #[test]
+    fn a_resent_prompt_keeps_only_its_last_form() {
+        let r = push_record("fix the login\n", "fix the login and the logout");
+        assert_eq!(r, "fix the login and the logout\n");
+        let r = push_record("fix the login\n", "fix the login");
+        assert_eq!(r, "fix the login\n");
     }
 
     #[test]

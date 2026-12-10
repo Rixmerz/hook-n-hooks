@@ -194,9 +194,20 @@ pub fn report(cwd: &Path) -> String {
         }
     ));
     // Errors.
-    let errs = load_errors();
+    // Errors from an older hk were fixed or not by an upgrade, but they say
+    // nothing about this binary: count them apart so the ✗ means something.
+    let mine = parse_version(env!("CARGO_PKG_VERSION"));
+    let (errs, old): (Vec<ErrorRec>, Vec<ErrorRec>) = load_errors()
+        .into_iter()
+        .partition(|e| parse_version(&e.version) >= mine);
+    if !old.is_empty() {
+        out.push(format!(
+            "· {} hook error(s) from older hk versions, ignored",
+            old.len()
+        ));
+    }
     if errs.is_empty() {
-        out.push("✓ no hook errors recorded".into());
+        out.push("✓ no hook errors recorded for this version".into());
     } else {
         out.push(format!("✗ {} hook error(s) recorded; latest:", errs.len()));
         for e in errs.iter().rev().take(5) {
