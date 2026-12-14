@@ -111,6 +111,10 @@ pub struct Scope<'a> {
 }
 
 impl Scope<'_> {
+    pub fn keeps(&self, r: &Record) -> bool {
+        self.keep(r)
+    }
+
     fn keep(&self, r: &Record) -> bool {
         self.session.is_none_or(|s| r.session == s)
             && self.project.is_none_or(|p| r.project.ends_with(p))

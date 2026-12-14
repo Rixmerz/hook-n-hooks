@@ -15,6 +15,7 @@ pub mod find;
 pub mod format;
 pub mod history;
 pub mod hook;
+pub mod learn;
 pub mod logcmd;
 pub mod mcp;
 pub mod memory;

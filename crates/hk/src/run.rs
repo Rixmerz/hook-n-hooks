@@ -98,6 +98,26 @@ pub fn run(args: RunArgs) -> i32 {
             .and_then(filters::by_name),
     };
     let filter_name = filter.map_or(generic::NAME, |f| f.name());
+    // Limits follow how often the agent re-read this filter's logs here.
+    let factor = if cfg.adapt.loosen || cfg.adapt.tighten {
+        let f = crate::learn::scale(
+            &crate::paths::stats_file(),
+            &crate::paths::project_root(&cwd).display().to_string(),
+            filter_name,
+            cfg.adapt.tighten,
+            now(),
+        );
+        if f > 1.0 && !cfg.adapt.loosen {
+            1.0
+        } else {
+            f
+        }
+    } else {
+        1.0
+    };
+    if factor != 1.0 {
+        cfg.limits = crate::learn::scaled(&cfg.limits, factor);
+    }
     let log_path = new_log_path(&args.session, filter_name);
     let mut log = open_log(&log_path, &args.argv, &cwd);
 
@@ -167,6 +187,10 @@ pub fn run(args: RunArgs) -> i32 {
         "[hk] filter={} exit={exit} time={secs:.1}s omitted={omitted}",
         c.filter
     );
+    if factor != 1.0 {
+        // Say so: the agent and the person can tell why the summary is longer.
+        let _ = write!(stdout, " limits=x{factor}");
+    }
     if args.piped && log.is_some() {
         let _ = write!(stdout, " log={}", log_path.display());
     }

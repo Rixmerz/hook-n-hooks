@@ -351,7 +351,12 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
     match tool {
         "Edit" | "Write" | "MultiEdit" => post_edit(input, tool, &cwd, &cfg),
         "Bash" => {
+            record_reread(input, &cwd);
             record_miss(input, &cwd, &cfg);
+            None
+        }
+        "Read" => {
+            record_reread(input, &cwd);
             None
         }
         t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg),
@@ -551,6 +556,28 @@ pub fn explain(command: &str, cwd: &Path, cfg: &Config) -> String {
         reasons.push(format!("`{body}`: {r}"));
     }
     format!("not wrapped:\n  {}", reasons.join("\n  "))
+}
+
+/// A Read or command that goes back to a saved log: the summary hid too much
+/// (see [`crate::learn`]).
+fn record_reread(input: &Value, cwd: &Path) {
+    let Some(filter) = crate::learn::reread_filter(input) else {
+        return;
+    };
+    let _ = crate::stats::append(
+        &crate::paths::stats_file(),
+        &crate::stats::Record {
+            ts: crate::paths::now(),
+            session: session_of(input),
+            filter,
+            raw: 0,
+            out: 0,
+            project: crate::paths::project_root(cwd).display().to_string(),
+            exit: None,
+            ms: None,
+            kind: "reread".into(),
+        },
+    );
 }
 
 /// Short machine reason for `hk misses`.

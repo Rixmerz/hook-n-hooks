@@ -33,6 +33,7 @@ pub struct Config {
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
+    pub adapt: Adapt,
 }
 
 /// PostToolUse formatting of touched files.
@@ -264,6 +265,26 @@ pub struct McpTool {
     pub tail: Option<usize>,
 }
 
+/// Limits that follow re-reads of saved logs (see [`crate::learn`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Adapt {
+    /// Show more lines of a filter whose logs the agent keeps re-reading.
+    pub loosen: bool,
+    /// Show fewer lines of a filter whose logs are never re-read. Off by
+    /// default: it hides more.
+    pub tighten: bool,
+}
+
+impl Default for Adapt {
+    fn default() -> Self {
+        Adapt {
+            loosen: true,
+            tighten: false,
+        }
+    }
+}
+
 /// Recording of Bash outputs hk did not wrap (`hk misses`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -337,6 +358,7 @@ impl Default for Config {
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),
+            adapt: Adapt::default(),
         }
     }
 }

@@ -226,14 +226,16 @@ pub struct Economics {
     /// What each later turn saves by reading `tokens - after` fewer cached
     /// tokens.
     pub per_turn: f64,
+    /// The context size after compacting that these numbers assume.
+    pub after: u64,
     /// `cost` as the number of turns of reading this context.
     pub cost_in_turns: f64,
     /// Turns until the saving pays for the cost; `None` when nothing is saved.
     pub payback: Option<u64>,
 }
 
-/// Pure arithmetic over the documented weights. `after` is the assumed size
-/// after the compaction ([`AFTER_TOKENS`]).
+/// Pure arithmetic over the documented weights. `after` is the size after
+/// the compaction: measured ([`learned_after`]) or assumed ([`AFTER_TOKENS`]).
 pub fn economics(tokens: u64, after: u64, warm: bool) -> Economics {
     let c = tokens as f64;
     let read = if warm { READ_W } else { 1.0 };
@@ -242,6 +244,7 @@ pub fn economics(tokens: u64, after: u64, warm: bool) -> Economics {
     Economics {
         cost,
         per_turn,
+        after,
         cost_in_turns: cost / (c * READ_W).max(1.0),
         payback: (per_turn > 0.0).then(|| (cost / per_turn).ceil() as u64),
     }
@@ -265,8 +268,114 @@ pub fn numbers(tokens: u64, window: u64, cache: Cache, e: &Economics) -> String 
         k(window),
         e.cost_in_turns,
         SUMMARY_OUT as u64 / 1000,
-        k(AFTER_TOKENS),
+        k(e.after),
     )
+}
+
+// --- the size after a compaction, measured -----------------------------------
+
+/// Measured samples used by [`learned_after`]; fewer means [`AFTER_TOKENS`].
+const MIN_AFTER_SAMPLES: usize = 3;
+/// The most recent samples kept.
+const MAX_AFTER_SAMPLES: usize = 20;
+
+/// The first context size after the last compaction in `tail`, with the
+/// compaction entry's uuid: the boundary is a `system` entry with subtype
+/// `compact_boundary` (or the user entry flagged `isCompactSummary`), and the
+/// size is the first main-conversation assistant usage after it.
+pub fn after_of(tail: &[u8]) -> Option<(String, u64)> {
+    let mut boundary: Option<String> = None;
+    let mut found: Option<(String, u64)> = None;
+    for line in tail.split(|b| *b == b'\n') {
+        let is_boundary = line.windows(16).any(|w| w == b"compact_boundary")
+            || line.windows(16).any(|w| w == b"isCompactSummary");
+        let has_usage = line.windows(7).any(|w| w == b"\"usage\"");
+        if !is_boundary && !(has_usage && boundary.is_some()) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let compacted = v.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            || v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+        if compacted {
+            let id = v
+                .get("uuid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if boundary.is_none() || !id.is_empty() {
+                boundary = Some(id);
+            }
+            continue;
+        }
+        if v.get("type").and_then(Value::as_str) != Some("assistant")
+            || v.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let tokens = v.pointer("/message/usage").map(size).unwrap_or(0);
+        if tokens > 0 {
+            if let Some(id) = boundary.take() {
+                found = Some((id, tokens));
+            }
+        }
+    }
+    found
+}
+
+fn after_file() -> PathBuf {
+    crate::paths::data_dir().join("compact-after.jsonl")
+}
+
+fn after_samples() -> Vec<(String, u64)> {
+    std::fs::read_to_string(after_file())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<(String, u64)>(l).ok())
+        .collect()
+}
+
+/// Record the size after the transcript's last compaction, once per compaction.
+pub fn observe_after(transcript: &Path) {
+    let Some((id, tokens)) = tail(transcript).as_deref().and_then(after_of) else {
+        return;
+    };
+    let mut rows = after_samples();
+    if !id.is_empty() && rows.iter().any(|(i, _)| *i == id) {
+        return;
+    }
+    rows.push((id, tokens));
+    let start = rows.len().saturating_sub(MAX_AFTER_SAMPLES);
+    let body: String = rows[start..]
+        .iter()
+        .filter_map(|r| serde_json::to_string(r).ok())
+        .map(|l| l + "\n")
+        .collect();
+    if let Some(dir) = after_file().parent() {
+        let _ = crate::paths::create_private_dir(dir);
+    }
+    let _ = std::fs::write(after_file(), body);
+}
+
+/// The median measured context size after a compaction, or [`AFTER_TOKENS`]
+/// until [`MIN_AFTER_SAMPLES`] compactions were seen.
+pub fn learned_after() -> u64 {
+    median_after(
+        &after_samples()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn median_after(v: &[u64]) -> u64 {
+    if v.len() < MIN_AFTER_SAMPLES {
+        return AFTER_TOKENS;
+    }
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v[v.len() / 2]
 }
 
 // --- the decision ---------------------------------------------------------
@@ -538,7 +647,7 @@ pub fn facts(path: &Path, session: &str, now: u64) -> Option<String> {
     let known = load_state(session).map_or(0, |s| s.peak);
     let window = window_of(ctx.model.as_deref(), ctx.peak.max(known));
     let cache = cache_of(&ctx, now);
-    let e = economics(ctx.tokens, AFTER_TOKENS, cache == Cache::Warm);
+    let e = economics(ctx.tokens, learned_after(), cache == Cache::Warm);
     Some(numbers(ctx.tokens, window, cache, &e))
 }
 
@@ -554,7 +663,9 @@ pub fn ask(input: &Value, session: &str, cfg: &Config, tree: Tree, now: u64) -> 
     if mode == Mode::Off || stop_active || tree == Tree::Blocked {
         return None;
     }
-    let ctx = read_context(Path::new(input.get("transcript_path")?.as_str()?))?;
+    let transcript = Path::new(input.get("transcript_path")?.as_str()?);
+    observe_after(transcript);
+    let ctx = read_context(transcript)?;
     let mut state = load_state(session).unwrap_or_default();
     let window = window_of(ctx.model.as_deref(), ctx.peak.max(state.peak));
     let level = level_of(ctx.tokens, window, &cfg.compact);
@@ -570,7 +681,7 @@ pub fn ask(input: &Value, session: &str, cfg: &Config, tree: Tree, now: u64) -> 
         dirty = true;
     }
     let cache = cache_of(&ctx, now);
-    let econ = economics(ctx.tokens, AFTER_TOKENS, cache == Cache::Warm);
+    let econ = economics(ctx.tokens, learned_after(), cache == Cache::Warm);
     // An agent that already chose is not advised again.
     let chose = load_request(session).is_some_and(|r| r.phase != "compacted");
     let go = match level {
@@ -1172,5 +1283,29 @@ mod tests {
         assert_eq!(context_of(format!("{a}\n{c}").as_bytes()).unwrap().ttl, 300);
         assert_eq!(context_of(b.as_bytes()).unwrap().ttl, 300);
         assert_eq!(context_of(b.as_bytes()).unwrap().at, Some(1_796_724_000));
+    }
+
+    #[test]
+    fn size_after_a_compaction_is_the_next_assistant_usage() {
+        let tail = [
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":150000}}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"b1"}"#,
+            r#"{"type":"user","isCompactSummary":true,"uuid":"u1","message":{}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":5}}}"#,
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":17000}}}"#,
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":40000}}}"#,
+        ]
+        .join("\n");
+        assert_eq!(after_of(tail.as_bytes()), Some(("u1".to_string(), 18_000)));
+        assert_eq!(
+            after_of(b"{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":9}}}"),
+            None
+        );
+    }
+
+    #[test]
+    fn learned_after_needs_three_samples() {
+        assert_eq!(median_after(&[30_000, 31_000]), AFTER_TOKENS);
+        assert_eq!(median_after(&[30_000, 50_000, 31_000]), 31_000);
     }
 }
