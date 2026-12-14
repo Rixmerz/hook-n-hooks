@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The prompt hook no longer rebuilds the semantic skill index itself. A stale or missing index (older than a day, or a changed catalog) was rebuilt inside `UserPromptSubmit`, which takes ~30 s and hit the hook's 10 s timeout ("UserPromptSubmit hook timed out"). The hook now reads the saved index and starts a detached `hk find reindex` (at most one per 180 s); suggestions resume from the next prompt.
+
 ## [1.15.0] - 2026-12-10
 
 ### Added
