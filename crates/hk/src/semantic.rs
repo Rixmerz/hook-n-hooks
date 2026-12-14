@@ -253,7 +253,8 @@ pub fn saved(model: &str, entries: &[Entry]) -> Option<(Index, bool)> {
         .ok()
         .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
         .filter(|i| i.model == model)?;
-    let fresh = idx.fingerprint == fp && crate::paths::now().saturating_sub(idx.built) < MAX_AGE_SECS;
+    let fresh =
+        idx.fingerprint == fp && crate::paths::now().saturating_sub(idx.built) < MAX_AGE_SECS;
     Some((idx, fresh))
 }
 
