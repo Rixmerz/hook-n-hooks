@@ -306,13 +306,46 @@ pub fn render(project: &Path, query: &str, top: usize) -> String {
 /// A short hint for a prompt, for the UserPromptSubmit hook: up to three
 /// skills, plugins or MCP servers that clearly match it, or None. Kept small
 /// on purpose: it is paid on every prompt that triggers it.
+fn reindex_detached(project: &Path) {
+    use std::process::{Command, Stdio};
+    // A rebuild takes ~30 s; prompts sent meanwhile must not start more.
+    let mark = crate::paths::data_dir().join("reindex.started");
+    let busy = std::fs::metadata(&mark)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 180));
+    if busy || std::fs::write(&mark, b"").is_err() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // Null stdio: Claude Code waits for the hook's pipes to close.
+        let _ = Command::new(exe)
+            .args(["find", "reindex"])
+            .current_dir(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 pub fn suggest(project: &Path, prompt: &str) -> Option<String> {
     let p = prompt.trim();
     if p.starts_with('<') || p.starts_with('/') || p.split_whitespace().count() < 4 {
         return None;
     }
     let entries = catalog(project);
-    let idx = crate::semantic::index(&crate::semantic::model(), &entries)?;
+    // Rebuilding embeds every skill and takes far longer than the prompt
+    // hook's 10 s timeout, so the hook only reads the saved index; a stale or
+    // missing one is rebuilt by a detached `hk find` and used from next prompt.
+    let (idx, fresh) = crate::semantic::saved(&crate::semantic::model(), &entries)
+        .map_or((None, false), |(i, f)| (Some(i), f));
+    if !fresh {
+        reindex_detached(project);
+    }
+    let idx = idx?;
+    if idx.len() != entries.len() {
+        return None; // positions would not line up with this catalog
+    }
     let ranked = crate::semantic::rank(&idx, p)?;
     let mut by_z = ranked.clone();
     by_z.sort_by(|a, b| b.2.total_cmp(&a.2));

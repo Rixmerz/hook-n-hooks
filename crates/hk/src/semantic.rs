@@ -246,18 +246,23 @@ fn build(model: &str, entries: &[Entry], fp: u64) -> Option<Index> {
 }
 
 /// The cached index for `entries`, rebuilt when stale; None without Ollama.
-pub fn index(model: &str, entries: &[Entry]) -> Option<Index> {
+/// The saved index, if any, and whether it is still current for `entries`.
+pub fn saved(model: &str, entries: &[Entry]) -> Option<(Index, bool)> {
     let fp = fingerprint(model, entries);
-    let file = index_file();
-    if let Some(idx) = std::fs::read(&file)
+    let idx = std::fs::read(index_file())
         .ok()
         .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
-        .filter(|i| {
-            i.fingerprint == fp && crate::paths::now().saturating_sub(i.built) < MAX_AGE_SECS
-        })
-    {
+        .filter(|i| i.model == model)?;
+    let fresh = idx.fingerprint == fp && crate::paths::now().saturating_sub(idx.built) < MAX_AGE_SECS;
+    Some((idx, fresh))
+}
+
+pub fn index(model: &str, entries: &[Entry]) -> Option<Index> {
+    if let Some((idx, true)) = saved(model, entries) {
         return Some(idx);
     }
+    let fp = fingerprint(model, entries);
+    let file = index_file();
     let idx = build(model, entries, fp)?;
     let _ = crate::paths::create_private_dir(&crate::paths::data_dir());
     if let Ok(bytes) = serde_json::to_vec(&idx) {
@@ -286,6 +291,13 @@ pub fn rank(idx: &Index, query: &str) -> Option<Vec<(usize, f32, f32)>> {
 impl Index {
     pub fn name(&self, i: usize) -> &str {
         &self.names[i]
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
     }
     pub fn threshold(&self) -> f32 {
         self.threshold
