@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-14
+
 ### Added
 
 - `hk rereads`: per filter, how often the agent went back to a saved log after a summary (a Read of the log, `hk log`, or a command naming its path), with a 90% interval and a verdict (`too tight`, `room to cut`, `ok`). Re-reads are recorded by the PostToolUse hook, which now also matches `Read`.
