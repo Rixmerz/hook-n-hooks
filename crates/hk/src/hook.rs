@@ -375,12 +375,13 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     if cfg.session_start.enabled {
         crate::session::note_edit(&session_of(input), &path);
     }
-    if !cfg.format.enabled && !cfg.check.enabled {
+    if !cfg.format.enabled && !cfg.check.enabled && !cfg.similar.enabled {
         return None;
     }
     let notes = [
         format_after_edit(input, ti, tool, &path, cfg),
         crate::check::process(&path, cfg),
+        crate::similar::process(&path, cfg, edited_snippets(ti, tool).as_deref()),
     ];
     let ctx: Vec<String> = notes.into_iter().flatten().collect();
     if ctx.is_empty() {
@@ -392,6 +393,21 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
             "additionalContext": ctx.join("\n"),
         }
     }))
+}
+
+/// What an Edit or MultiEdit wrote; None for a Write (the whole file).
+fn edited_snippets(ti: &Value, tool: &str) -> Option<Vec<String>> {
+    match tool {
+        "Write" => None,
+        "MultiEdit" => Some(
+            ti.get("edits")?
+                .as_array()?
+                .iter()
+                .filter_map(|e| e.get("new_string")?.as_str().map(String::from))
+                .collect(),
+        ),
+        _ => Some(vec![ti.get("new_string")?.as_str()?.to_string()]),
+    }
 }
 
 /// The format step of an edit; with `format.when = "stop"` it only records

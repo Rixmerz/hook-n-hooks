@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Similar code (`[similar]`): after an Edit or Write of a Python file, the PostToolUse hook names any touched function whose calls, attributes, capitalised names, parameters, raised exceptions and paths overlap 70% or more (Jaccard) with a function elsewhere in the project, so it can be reused instead of duplicated. It only advises. The index is cached per project and refreshed by modification time; no process is spawned. On a 1,291-function project, 25 pairs reach 0.7, and they are copies (the same `sh()` in three modules, two `/proc` parsers).
+
 ## [1.16.0] - 2026-12-14
 
 ### Added

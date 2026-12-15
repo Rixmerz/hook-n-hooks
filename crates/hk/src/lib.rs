@@ -30,6 +30,7 @@ pub mod scripts;
 pub mod semantic;
 pub mod session;
 pub mod shell;
+pub mod similar;
 pub mod stack;
 pub mod stats;
 pub mod text;

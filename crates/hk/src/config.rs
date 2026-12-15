@@ -34,6 +34,9 @@ pub struct Config {
     pub mcp: Mcp,
     pub misses: Misses,
     pub adapt: Adapt,
+    /// PostToolUse: name a function that looks like one the project has
+    /// (see [`crate::similar`]).
+    pub similar: Similar,
 }
 
 /// PostToolUse formatting of touched files.
@@ -321,6 +324,22 @@ pub struct Limits {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct Similar {
+    pub enabled: bool,
+    /// Share of facts two functions must have in common (Jaccard).
+    pub threshold: f64,
+    /// Functions with fewer facts are too small to compare.
+    pub min_facts: usize,
+}
+
+impl Default for Similar {
+    fn default() -> Self {
+        Similar { enabled: true, threshold: 0.7, min_facts: 6 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Toggle {
     pub enabled: bool,
 }
@@ -359,6 +378,7 @@ impl Default for Config {
             mcp: Mcp::default(),
             misses: Misses::default(),
             adapt: Adapt::default(),
+            similar: Similar::default(),
         }
     }
 }

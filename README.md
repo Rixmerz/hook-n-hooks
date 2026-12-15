@@ -534,6 +534,11 @@ exclude = ["docs/"]
 enabled = true           # check touched files (deno check/lint, pyright, clippy, tsc)
 timeout_secs = 20        # give up on a checker that runs longer
 
+[similar]
+enabled = true           # name a touched Python function that looks like one the project has
+threshold = 0.7          # share of calls, names and params in common (Jaccard)
+min_facts = 6            # smaller functions are not compared
+
 [verify]
 enabled = true           # at Stop, run the tests of the changes; send failures back
 commands = []            # instead of `hk affected`, e.g. ["npm run typecheck", "npm test"]
