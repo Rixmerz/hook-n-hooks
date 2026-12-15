@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-15
+
 ### Added
 
 - Request ledger (`[requests]`, `hk requests`): every prompt that carries a request is kept per project, verbatim with its time and session, until it is closed with evidence (`done <id> --evidence`) or dropped with a reason (`drop <id> --reason`). SessionStart lists the open ones, oldest first (15 shown, plus a count), and Stop reminds of this session's open ones when that list changed, without blocking. Slash commands, bare acknowledgements ("ok", "si hazlo") and harness-injected text are not recorded.
