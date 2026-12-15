@@ -436,7 +436,15 @@ fn session_of(input: &Value) -> String {
 /// UserPromptSubmit: remember what the user asked, for the note after a
 /// compaction. Independent of `[suggest]`.
 pub fn note_prompt(input: &Value) {
-    if !Config::load(&cwd_of(input)).session_start.enabled {
+    let cwd = cwd_of(input);
+    let cfg = Config::load(&cwd);
+    if cfg.requests.enabled {
+        if let Some(p) = input.get("prompt").and_then(Value::as_str) {
+            let ledger = crate::requests::ledger(&cwd);
+            crate::requests::record(&ledger, &session_of(input), p, crate::paths::now());
+        }
+    }
+    if !cfg.session_start.enabled {
         return;
     }
     if let Some(p) = input.get("prompt").and_then(Value::as_str) {
@@ -481,6 +489,13 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
         }
         Some(crate::compact::Advice::Say(m)) => notes.push(m),
         None => {}
+    }
+    if cfg.requests.enabled {
+        let seen = crate::session::file(&session, "requests");
+        if let Some(n) = crate::requests::stop_note(&crate::requests::ledger(&cwd), &session, &seen)
+        {
+            notes.push(n);
+        }
     }
     if !notes.is_empty() {
         out["systemMessage"] = json!(notes.join("\n"));
@@ -690,6 +705,12 @@ pub fn session_start(input: &Value) -> Option<String> {
         if let Some(n) = crate::verify::session_note(&crate::paths::project_root(&cwd)) {
             notes.push_str(&n);
             notes.push('\n');
+        }
+    }
+    if cfg.requests.enabled {
+        let ledger = crate::requests::ledger(&cwd);
+        if let Some(n) = crate::requests::session_note(&ledger, &session_of(input)) {
+            notes.push_str(&n);
         }
     }
     if let Some(n) = prune_note(&cwd, &cfg, input) {

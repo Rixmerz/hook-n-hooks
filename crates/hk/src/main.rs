@@ -73,6 +73,11 @@ Usage:
       How full the home file system is, and the caches under it that rebuild
       themselves (CACHEDIR.TAG folders such as Cargo's target, plus uv, pip,
       npm, pnpm, Gradle and pacman caches), largest first. Deletes nothing.
+  hk requests [list [--all] | show <id> | done <id> --evidence TEXT |
+              drop <id> --reason TEXT] [--json]
+      The current project's request ledger: every request the user made,
+      open until closed with evidence (a commit, a URL or text) or dropped
+      with a reason. Open ones are shown at SessionStart and at Stop.
   hk version
 ";
 
@@ -200,6 +205,10 @@ fn main() {
             0
         }
         Some("tmp") => tmp_cmd(&args[1..]),
+        Some("requests") => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            hk::requests::cli(&args[1..], &cwd, &mut std::io::stdout())
+        }
         Some("disk") => {
             print!("{}", hk::disk::report(20));
             0

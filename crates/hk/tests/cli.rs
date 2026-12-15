@@ -1732,3 +1732,80 @@ fn prune_deletes_the_compaction_files_with_the_rest() {
     assert!(session_files(&repo).contains(&"s.module".to_string()));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// Run `hk <args>` in `cwd` with its own data dir, `stdin` as hook input.
+fn hk_ledger(cwd: &std::path::Path, data: &std::path::Path, args: &[&str], stdin: &str) -> String {
+    let mut child = Command::new(HK)
+        .args(args)
+        .current_dir(cwd)
+        .env("HK_DATA_DIR", data)
+        .env("HK_CONFIG", data.join("hk.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn requests_are_recorded_shown_and_closed() {
+    let base = data_dir("requests");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let ev = |session: &str, prompt: &str| {
+        serde_json::json!({"session_id": session, "cwd": repo.join("sub"), "prompt": prompt})
+            .to_string()
+    };
+    let hook = |e: &str, input: &str| hk_ledger(&repo, &data, &["hook", e], input);
+    hook("user-prompt-submit", &ev("s1", "add an export button"));
+    hook("user-prompt-submit", &ev("s1", "ok"));
+    hook(
+        "user-prompt-submit",
+        &ev("s1", "and fix the footer on mobile"),
+    );
+
+    let stop: serde_json::Value = serde_json::from_str(&hook("stop", &ev("s1", ""))).unwrap();
+    let msg = stop["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.contains("2 request(s) from this session still open: #1 #2"),
+        "{msg}"
+    );
+    assert_eq!(stop.get("decision"), None, "the reminder never blocks");
+
+    let start = hook("session-start", &ev("s2", ""));
+    assert!(
+        start.contains("open requests in this project (2, oldest first)"),
+        "{start}"
+    );
+    assert!(
+        start.contains("#1 (") && start.contains(") add an export button"),
+        "{start}"
+    );
+    assert!(!start.contains("this session"), "{start}");
+
+    let req = |args: &[&str]| {
+        let mut a = vec!["requests"];
+        a.extend_from_slice(args);
+        hk_ledger(&repo.join("sub"), &data, &a, "")
+    };
+    assert!(req(&["done", "1"]).contains("needs --evidence"));
+    assert_eq!(req(&["done", "1", "--evidence", "abc1234"]), "#1 done\n");
+    assert_eq!(
+        req(&["drop", "2", "--reason", "moved to v2"]),
+        "#2 dropped\n"
+    );
+    let list: serde_json::Value = serde_json::from_str(&req(&["list", "--all", "--json"])).unwrap();
+    assert_eq!(list[0]["status"], "done");
+    assert_eq!(list[1]["note"], "moved to v2");
+    assert!(!hook("session-start", &ev("s2", "")).contains("open requests"));
+}

@@ -25,6 +25,7 @@ pub mod prune;
 pub mod prune_sources;
 pub mod redact;
 pub mod repomap;
+pub mod requests;
 pub mod run;
 pub mod scripts;
 pub mod semantic;
