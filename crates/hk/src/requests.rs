@@ -176,6 +176,9 @@ impl Request {
 /// The ledger file of the project that holds `cwd`.
 pub fn ledger(cwd: &Path) -> PathBuf {
     let root = crate::paths::project_root(cwd);
+    // Hooks get `cwd` from Claude Code and the CLI from the shell; one may be a
+    // symlink of the other (macOS /var -> /private/var), so key on the real path.
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
     let name = crate::prune_sources::encode_project(&root.to_string_lossy());
     crate::paths::data_dir()
         .join("requests")
