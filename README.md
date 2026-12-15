@@ -52,7 +52,13 @@ Test filters keep the coverage totals (the istanbul `All files` row, Jest's
 `text-summary`, coverage.py's `TOTAL`) even when every test passes. Build
 filters keep the warning count and the warnings. When the same test command
 runs again in the same project, a `[hk] vs last run: 1 new, 2 fixed` line lists
-the failures that appeared and the ones that went away.
+the failures that appeared and the ones that went away. When the working tree
+is the same as at the last run (same `HEAD`, same diff, same untracked files),
+a test that changed result did so without a code change, and hk says so
+(`[hk] same code as last run: 1 test(s) changed result without a code change
+(flaky?)`); a failing test that did this twice before is named as known flaky,
+so it is not chased as a regression. That check costs two `git` calls per test
+run.
 
 `hide exec NAME -- 'npm test'` is recognised by its inner command, and the
 whole `hide` call is wrapped, so the log only ever holds hide's masked output.
@@ -402,9 +408,11 @@ what must survive and what to go on with.
   price list and never states a dollar figure: it works in input-token
   equivalents with the published ratios (cache read 0.1x, cache write 1.25x,
   output 5x). Cost of compacting now = context x (0.1 warm, 1.0 cold) + a
-  summary assumed at 3,000 output tokens + a new context assumed at 20,000
-  tokens written to the cache. Each later turn then saves (context - 20,000) x
-  0.1. Turns to pay for itself = ceil(cost / saving). At `worth` hk advises only
+  summary assumed at 3,000 output tokens + the new context written to the
+  cache. The new context is measured: after each compaction hk reads the first
+  context size in the transcript and uses the median of the last 20 (stored in
+  `compact-after.jsonl` in its data folder), and 20,000 tokens until it has
+  seen 3. Each later turn then saves (context - new context) x 0.1. Turns to pay for itself = ceil(cost / saving). At `worth` hk advises only
   with a warm cache and a payback within `compact.max_payback_turns` (10); at
   `pressing` it advises either way and says when the cache is cold. These
   constants are named in `compact.rs` (`AFTER_TOKENS`, `SUMMARY_OUT`, `READ_W`,
@@ -561,6 +569,10 @@ tail = 20                # (default limits.tail)
 enabled = true
 min_chars = 2000
 
+[adapt]                  # limits that follow re-reads of saved logs (see Stats)
+loosen = true            # show more lines of a filter whose logs the agent keeps re-reading
+tighten = false          # show fewer lines of a filter whose logs are never re-read
+
 [session_start]
 enabled = true
 ```
@@ -612,6 +624,27 @@ duration back from now (`30m`, `12h`, `7d`, `2w`). MCP results count under
 `hk misses` shows the other side: large Bash outputs hk did *not* wrap, grouped
 by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`) and
 program, so the next filter is chosen from data.
+
+`hk rereads` shows what a summary cost. When the agent goes back to a saved
+log after a summary (a Read of the log, `hk log`, or a command that names the
+log's path), hk records a re-read against the filter that wrote it. Per
+filter it prints the compacted runs, the re-reads, the re-read rate with a 90%
+interval, and a verdict: `too tight` when the interval's lower bound is above
+15%, `room to cut` after 40 runs with an upper bound under 3%.
+
+```text
+filter              runs  rereads  rate (90% interval)   saved tokens  verdict
+generic               10        6    60% ( 35- 81%)           2760  too tight: limits loosen on their own
+```
+
+The limits follow the same numbers, per filter and project, from the last 30
+days and at least 8 compacted runs: a filter that is too tight shows 1.5x
+more lines (2x above 30%), on its own. Showing fewer lines when a filter is
+never re-read is opt-in (`adapt.tighten = true`, 0.75x), since it hides more.
+A run with scaled limits says so on its status line (`limits=x1.5`). hk
+reads only the last 512 KiB of the stats file for this, and `[adapt] loosen =
+false` turns it off. A re-read is only a sign: the agent may open a log for a
+reason the summary did not cause.
 
 The estimate is characters / 4. Raw output is capped at 30,000 characters, the
 length at which Claude Code truncates Bash output itself. The printed log and

@@ -47,6 +47,16 @@
         ]
       },
       {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/hk\" hook post-tool-use",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "mcp__.*",
         "hooks": [
           {

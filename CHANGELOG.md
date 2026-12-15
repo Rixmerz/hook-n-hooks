@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk rereads`: per filter, how often the agent went back to a saved log after a summary (a Read of the log, `hk log`, or a command naming its path), with a 90% interval and a verdict (`too tight`, `room to cut`, `ok`). Re-reads are recorded by the PostToolUse hook, which now also matches `Read`.
+- Limits that follow re-reads (`[adapt]`): a filter whose logs are re-read too often in a project shows 1.5x (or 2x) more lines on its own, and says so on its status line (`limits=x1.5`). Showing fewer lines for a filter that is never re-read is opt-in (`adapt.tighten`).
+- Flaky tests: when a test changes result while the working tree is the same as at the last run of that command, hk says so, and a failing test that did this twice before is named as known flaky.
+
+### Changed
+
+- Compaction advice uses the measured context size after a compaction (the median of the last 20 seen in transcripts) instead of the fixed 20,000 tokens, once 3 compactions were seen.
+
 ## [1.15.1] - 2026-12-14
 
 ### Fixed

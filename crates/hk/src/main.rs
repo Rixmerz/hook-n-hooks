@@ -16,6 +16,9 @@ Usage:
       --since keeps runs from YYYY-MM-DD (UTC) or the last 30m, 12h, 7d, 2w.
   hk misses [--session ID] [--project NAME]
       Large Bash outputs hk did not wrap, grouped by reason.
+  hk rereads [--session ID] [--project NAME]
+      Per filter: how often the agent went back to the full log after a
+      summary, and whether the filter hides too much or could hide more.
   hk explain \"<command line>\"
       Which filter would wrap the command, or why it would not.
   hk log [last|list|path] [--session ID] [--grep TEXT] [--lines A:B]
@@ -155,6 +158,20 @@ fn main() {
             println!(
                 "{}",
                 stats::misses(&stats::load(&hk::paths::stats_file()), &scope)
+            );
+            0
+        }
+        Some("rereads") => {
+            let session = flag(&args[1..], "--session");
+            let project = flag(&args[1..], "--project");
+            let scope = stats::Scope {
+                session: session.as_deref(),
+                project: project.as_deref(),
+                since: None,
+            };
+            println!(
+                "{}",
+                hk::learn::report(&stats::load(&hk::paths::stats_file()), &scope)
             );
             0
         }
