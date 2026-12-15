@@ -30,6 +30,9 @@ pub struct Config {
     /// SessionStart: mention a home file system 90% full or more (see
     /// [`crate::disk`]).
     pub disk_guard: Toggle,
+    /// Keep every request the user makes in a per-project ledger, and show
+    /// the open ones at SessionStart and Stop (see [`crate::requests`]).
+    pub requests: Toggle,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
@@ -355,6 +358,7 @@ impl Default for Config {
             suggest: Toggle { enabled: true },
             tmp_guard: Toggle { enabled: true },
             disk_guard: Toggle { enabled: true },
+            requests: Toggle { enabled: true },
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),

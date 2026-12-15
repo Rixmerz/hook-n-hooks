@@ -816,6 +816,35 @@ listing, MCP server instructions, deferred tool names, rule files, each hook's
 output and each tool's output. Sizes are characters / 4, an estimate for
 ranking sources, not for billing.
 
+## Request ledger
+
+Requests stacked while Claude is busy get forgotten, by Claude and by you.
+hk keeps every request you make, per project, until it is closed:
+
+- **UserPromptSubmit** records each prompt verbatim (secrets masked, cut at
+  4,000 characters) with its time and session, as open. Prompts that carry no
+  request are skipped: slash commands, bare acknowledgements ("ok", "si
+  hazlo", "dale gracias", "2"), and text the harness or an agent submits
+  (task notifications, system reminders, command echoes).
+- **SessionStart** (startup, resume, compact, clear) lists the project's open
+  requests, oldest first, 15 at most plus how many more, with how to close
+  them.
+- **Stop** shows a one-line reminder of this session's open requests
+  (`systemMessage`, never blocking), only when that list changed since the
+  last reminder.
+
+```sh
+hk requests                          # open requests (list --all for every one)
+hk requests show 3                   # one request, whole
+hk requests done 3 --evidence 1a2b3c # closing needs a commit, a URL or text
+hk requests drop 4 --reason "not needed after #3"
+hk requests list --json
+```
+
+The ledger is an append-only file per project root (the folder with `.git`)
+in the data directory, `requests/<project path>.jsonl`; ids never change.
+Turn it off with `[requests] enabled = false`.
+
 ## Prune what a project never calls
 
 Every MCP server, claude.ai connector, plugin and user skill costs context in
