@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-21
+
 ### Added
 
 - `[requests] stale_days` (7 by default): SessionStart lists only the open requests younger than that, plus this session's, and one line saying how many older ones are hidden, that `hk requests list` shows them and how to close them in bulk; `0` lists them all. `hk requests drop --older <12h|7d|2w|YYYY-MM-DD> [--session <id>] --reason "..."` drops every matching open request at once (one `drop` line per request; ids never change).
