@@ -32,6 +32,24 @@ test('the compact tool stores the request with hk and answers with its numbers',
   expect(ran.some(a => a.includes('loaded'))).toBe(true)
 })
 
+test('park and its title are handed to hk only when park has text', async ($, on) => {
+  const ran: string[][] = []
+  engine(on, 'agent', ran)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: TOOL, why: 'other topic', keep: 'this project only', park: 'notes on the trip', park_title: 'trip' })
+  const parked = ran.find(a => a.includes('request'))
+  for (const part of ['--park', 'notes on the trip', '--park-title', 'trip']) {
+    expect(parked).toContain(part)
+  }
+  ran.length = 0
+  await $.tool.call({ tool: TOOL, why: 'x', park: '  ', park_title: 'empty' })
+  const bare = ran.find(a => a.includes('request'))
+  expect(bare).toBeDefined()
+  expect(bare).not.toContain('--park')
+  expect(bare).not.toContain('--park-title')
+})
+
 test('with mode suggest the tool is never registered nor reported loaded', async ($, on) => {
   const ran: string[][] = []
   engine(on, 'suggest', ran)

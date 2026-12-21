@@ -267,16 +267,26 @@ fn kill_group(child: &mut std::process::Child) {
 
 /// The commands to run: `verify.commands`, else the tests of `hk affected`
 /// plus, for changed files no test covers, a command that proves they
-/// compile. Also returns those untested files (none with `verify.commands`,
-/// where the user said what checks the project).
-fn commands(root: &Path, cfg: &Config) -> (Vec<String>, Vec<String>) {
+/// compile. Also returns those untested files and the languages skipped for
+/// a missing manifest (none with `verify.commands`, where the user said what
+/// checks the project).
+fn commands(root: &Path, cfg: &Config) -> (Vec<String>, Vec<String>, Vec<String>) {
     if !cfg.verify.commands.is_empty() {
-        return (cfg.verify.commands.clone(), Vec::new());
+        return (cfg.verify.commands.clone(), Vec::new(), Vec::new());
     }
     let plan = crate::affected::plan(root);
     let mut cmds = plan.tests;
     cmds.extend(plan.checks);
-    (cmds, plan.untested)
+    (cmds, plan.untested, plan.skipped)
+}
+
+/// The untested note and the skipped languages, one line each.
+fn notes(untested: Option<String>, skipped: &[String]) -> Option<String> {
+    let lines: Vec<String> = untested
+        .into_iter()
+        .chain(skipped.iter().map(|s| format!("hk verify: {s}")))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The notice for changed source files that no test covers. Passing with
@@ -401,8 +411,8 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
         println!("No changed files to check.");
         return 0;
     }
-    let (cmds, untested) = commands(root, cfg);
-    if let Some(n) = untested_note(&untested, !cmds.is_empty()) {
+    let (cmds, untested, skipped) = commands(root, cfg);
+    if let Some(n) = notes(untested_note(&untested, !cmds.is_empty()), &skipped) {
         println!("{n}");
     }
     if cmds.is_empty() && cfg.verify.also.is_empty() {
@@ -442,8 +452,8 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if files.is_empty() {
         return None;
     }
-    let (mut cmds, untested) = commands(root, cfg);
-    if cmds.is_empty() && untested.is_empty() && cfg.verify.also.is_empty() {
+    let (mut cmds, untested, skipped) = commands(root, cfg);
+    if cmds.is_empty() && untested.is_empty() && skipped.is_empty() && cfg.verify.also.is_empty() {
         return None;
     }
     // Opt-in: measure which changed lines the tests execute. Anything that
@@ -456,7 +466,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if let Some(c) = &cov {
         cmds = c.cmds.clone();
     }
-    let note = untested_note(&untested, !cmds.is_empty());
+    let note = notes(untested_note(&untested, !cmds.is_empty()), &skipped);
     let fp = fingerprint(&files, &all_commands(&cmds, cfg));
     let last = load(session).unwrap_or_default();
     if last.fingerprint == fp {

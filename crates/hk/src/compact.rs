@@ -100,7 +100,7 @@ pub struct Context {
 
 /// The last [`TAIL_BYTES`] of `path`, from the first whole line on. Seeks to
 /// the end: the file is never read whole.
-fn tail(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn tail(path: &Path) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);
@@ -752,6 +752,16 @@ fn parse_iso(s: &str) -> Option<u64> {
 }
 
 // --- the tool, the module and the compaction ------------------------------
+
+/// Whether the module registered the `compact` tool in this session.
+pub fn module_loaded(session: &str) -> bool {
+    module_path(session).is_file()
+}
+
+/// Whether the agent already asked for a compaction that has not happened.
+pub fn pending(session: &str) -> bool {
+    load_request(session).is_some_and(|r| r.phase != "compacted")
+}
 
 /// `hk compact loaded`: the module registered its tool in this session.
 pub fn loaded(session: &str) {

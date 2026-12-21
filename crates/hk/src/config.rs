@@ -18,6 +18,7 @@ pub struct Config {
     pub check: Check,
     pub verify: Verify,
     pub compact: Compact,
+    pub drift: Drift,
     pub commits: Commits,
     pub prune: Prune,
     pub session_start: Toggle,
@@ -32,7 +33,7 @@ pub struct Config {
     pub disk_guard: Toggle,
     /// Keep every request the user makes in a per-project ledger, and show
     /// the open ones at SessionStart and Stop (see [`crate::requests`]).
-    pub requests: Toggle,
+    pub requests: Requests,
     pub rewrite: Rewrite,
     pub mcp: Mcp,
     pub misses: Misses,
@@ -170,6 +171,46 @@ impl Default for Compact {
     }
 }
 
+/// The request ledger (see [`crate::requests`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Requests {
+    pub enabled: bool,
+    /// SessionStart lists only the open requests younger than this many
+    /// days (and this session's), plus one line counting the older ones.
+    /// `0` lists them all.
+    pub stale_days: u64,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Requests {
+            enabled: true,
+            stale_days: 7,
+        }
+    }
+}
+
+/// Stop-time notice that the session works outside its project (see
+/// [`crate::drift`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Drift {
+    pub enabled: bool,
+    /// How many of the latest tool calls that name a path must all point
+    /// outside the project before the compaction is offered.
+    pub turns: usize,
+}
+
+impl Default for Drift {
+    fn default() -> Self {
+        Drift {
+            enabled: true,
+            turns: 8,
+        }
+    }
+}
+
 /// How Claude is asked to write commits.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -202,6 +243,10 @@ pub struct Prune {
     /// Plugin id or name -> marker file in the project root. The plugin is
     /// on only where that file exists, e.g. `po-agent = "product-context.md"`.
     pub require: BTreeMap<String, String>,
+    /// SessionStart: one line suggesting `hk prune --apply` when what this
+    /// project never calls costs at least this many tokens per session
+    /// (estimated in the background, see [`crate::prune_hint`]). `0` = off.
+    pub hint_tokens: u64,
 }
 
 impl Default for Prune {
@@ -213,6 +258,7 @@ impl Default for Prune {
             min_sessions: 5,
             keep: Vec::new(),
             require: BTreeMap::new(),
+            hint_tokens: 3_000,
         }
     }
 }
@@ -352,13 +398,14 @@ impl Default for Config {
             check: Check::default(),
             verify: Verify::default(),
             compact: Compact::default(),
+            drift: Drift::default(),
             commits: Commits::default(),
             prune: Prune::default(),
             session_start: Toggle { enabled: true },
             suggest: Toggle { enabled: true },
             tmp_guard: Toggle { enabled: true },
             disk_guard: Toggle { enabled: true },
-            requests: Toggle { enabled: true },
+            requests: Requests::default(),
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
             misses: Misses::default(),

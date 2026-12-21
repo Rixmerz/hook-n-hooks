@@ -55,14 +55,18 @@ Usage:
       Audit the auto-memory folders: index lines to missing files, notes
       the index does not list, notes untouched for 90+ days, and feedback
       notes that state a standing rule. A report; it edits nothing.
+  hk memory --promote <note.md> --to <path/CLAUDE.md|AGENTS.md> [--dry-run]
+      Move a note into the instructions file as a requirement, under
+      `## Promoted from memory`, then delete the note and its index line.
   hk context [DIR] [--sessions N]
       Where DIR's context went in its newest sessions: skill listing, MCP
       instructions, rule files, each hook, each tool's output.
-  hk prune [--apply | --restore] [DIR]
+  hk prune [--apply | --restore | --hint] [DIR]
       Audit what DIR's sessions load and call: MCP servers, claude.ai
       connectors, .mcp.json servers, plugins and user skills. --apply switches
       off what is never called, for that project only; --restore switches
-      back on what hk switched off.
+      back on what hk switched off. --hint estimates the tokens per session
+      of what --apply would switch off and caches it for SessionStart.
   hk tmp clean [--dry-run] [--hours N] [--session ID]
       Delete files older than N hours (default 3) under Claude Code's temp
       dir (/tmp/claude-<uid> or $CLAUDE_CODE_TMPDIR), skipping the current
@@ -78,6 +82,12 @@ Usage:
       The current project's request ledger: every request the user made,
       open until closed with evidence (a commit, a URL or text) or dropped
       with a reason. Open ones are shown at SessionStart and at Stop.
+  hk requests drop [--older DURATION] [--session ID] --reason TEXT [--json]
+      Drop every open request older than DURATION (12h, 7d, 2w) and/or from
+      one session, with one reason. Ids never change.
+  hk park [list | show <id> | drop <id> | add --title TITLE [--file FILE]]
+      Context set aside per project (the `compact` tool's `park`, or text
+      from FILE or stdin): listed at SessionStart, brought back with show.
   hk version
 ";
 
@@ -100,6 +110,24 @@ fn main() {
             let dir = std::env::current_dir().unwrap_or_default();
             print!("{}", hk::find::render(&dir, &query, 5));
             0
+        }
+        Some("memory") if args.iter().any(|a| a == "--promote") => {
+            let (Some(note), Some(to)) = (flag(&args[1..], "--promote"), flag(&args[1..], "--to"))
+            else {
+                eprintln!("usage: hk memory --promote <note.md> --to <path/CLAUDE.md> [--dry-run]");
+                return_code(2);
+            };
+            let dry = args.iter().any(|a| a == "--dry-run");
+            match hk::memory::promote(std::path::Path::new(&note), std::path::Path::new(&to), dry) {
+                Ok(report) => {
+                    print!("{report}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("hk memory: {e}");
+                    1
+                }
+            }
         }
         Some("memory") => {
             let audits: Vec<hk::memory::Audit> = hk::memory::dirs()
@@ -208,6 +236,15 @@ fn main() {
         Some("requests") => {
             let cwd = std::env::current_dir().unwrap_or_default();
             hk::requests::cli(&args[1..], &cwd, &mut std::io::stdout())
+        }
+        Some("park") => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            hk::park::cli(
+                &args[1..],
+                &cwd,
+                &mut std::io::stdin(),
+                &mut std::io::stdout(),
+            )
         }
         Some("disk") => {
             print!("{}", hk::disk::report(20));
@@ -441,12 +478,33 @@ fn compact_cmd(args: &[String]) -> i32 {
                 eprintln!("hk compact: {e}");
                 return 1;
             }
+            // Parked before the compaction, so it survives whether or not it runs.
+            let parked = match get("--park") {
+                p if p.trim().is_empty() => String::new(),
+                p => match hk::park::add(
+                    &hk::park::file(&cwd),
+                    &session,
+                    &get("--park-title"),
+                    &p,
+                    now,
+                ) {
+                    Ok((id, was_cut)) => format!(
+                        " Parked as #{id}{}: `hk park show {id}` brings it back.",
+                        if was_cut {
+                            " (cut to 8000 characters)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Err(e) => format!(" Not parked: {e}."),
+                },
+            };
             let facts = flag(args, "--transcript")
                 .and_then(|t| hk::compact::facts(std::path::Path::new(&t), &session, now))
                 .map(|f| format!(" Now: {f}."))
                 .unwrap_or_default();
             println!(
-                "ok: the compaction runs when this turn ends; hk puts `keep` back after it.{facts}"
+                "ok: the compaction runs when this turn ends; hk puts `keep` back after it.{parked}{facts}"
             );
             0
         }
@@ -497,7 +555,17 @@ fn prune_cmd(args: &[String]) -> i32 {
     let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     let opts = hk::config::Config::load(&dir).prune.opts();
     let has = |f: &str| args.iter().any(|a| a == f);
-    let result = if has("--restore") {
+    let result = if has("--hint") {
+        let min = hk::config::Config::load(&dir).prune.hint_tokens;
+        hk::prune_hint::refresh(&dir, &opts).map(|h| {
+            hk::prune_hint::line(&h, min).unwrap_or_else(|| {
+                format!(
+                    "~{} tokens per session never called here (hint from {min})",
+                    h.tokens
+                )
+            })
+        })
+    } else if has("--restore") {
         hk::prune::restore(&dir).map(|back| {
             if back.is_empty() {
                 "Nothing to restore.".to_string()

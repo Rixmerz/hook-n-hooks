@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `[requests] stale_days` (7 by default): SessionStart lists only the open requests younger than that, plus this session's, and one line saying how many older ones are hidden, that `hk requests list` shows them and how to close them in bulk; `0` lists them all. `hk requests drop --older <12h|7d|2w|YYYY-MM-DD> [--session <id>] --reason "..."` drops every matching open request at once (one `drop` line per request; ids never change).
+- Off-topic work at Stop (`[drift]`, on by default): when the last `drift.turns` (8) tool calls that name a path all point outside the project root and nothing inside it was edited in the transcript's tail, hk offers once per session to compact keeping only what concerns the project, through the `compact` tool and under the same guards as the compaction advice (never after a block or a verify send-back, not while a compaction is pending; only a `systemMessage` without the module or with `compact.mode = "suggest"`). Calls that name no path (most Bash commands, web and MCP calls) do not count either way.
+- Parked context: the `compact` tool takes `park` (up to 8,000 characters) and `park_title`, and `hk park add --title T [--file F]` (or stdin), `list`, `show <id>`, `drop <id>` manage it by hand. Stored per project like the request ledger, secrets masked; every SessionStart lists what is parked (id, title, age; 10 at most) with `hk park show <id>` to bring one back.
+- `hk memory --promote <note.md> --to <CLAUDE.md|AGENTS.md> [--dry-run]`: appends a note's text (frontmatter stripped) as a list item under `## Promoted from memory` (created when missing), then deletes the note and its `MEMORY.md` line. Any other target is refused.
+- `[prune] hint_tokens` (3,000 by default; `0` turns it off): with `prune.enabled = false`, a fresh SessionStart prints one line suggesting `hk prune --apply` when what the project never calls costs at least that many tokens per session, estimated from the newest transcript. The audit takes 0.2 to 0.7 s on projects with a long history, so SessionStart only reads a cached estimate and a detached `hk prune --hint` refreshes it when it is missing or older than a day.
+
+### Fixed
+
+- Verify no longer pushes the agent to create a project it was not asked for: a changed `.go` file with no `go.mod`/`go.work` in the project root or above (or a `.rs` file with no `Cargo.toml` above it) is not tested, and the Stop says so in one line (`hk verify: no go.mod: not a Go module, tests skipped`) instead of sending back the failure of `go test`, after which an agent created an unrequested `go.mod`.
+
 ## [1.17.0] - 2026-12-15
 
 ### Added

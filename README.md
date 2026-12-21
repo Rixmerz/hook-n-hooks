@@ -315,6 +315,15 @@ the full log is saved.
   it compiles instead (`tsc --noEmit`, `node --check`, `deno check`, a Python
   parse) and, when that passes, tells you once which files no test covers. A
   silent pass always means tests ran.
+- **Not a project of that language:** a changed `.go` file with no `go.mod`
+  or `go.work` in the project root or above it, or a `.rs` file with no
+  `Cargo.toml` above it, is not tested: `go test` or `cargo test` would fail
+  on the missing manifest, and a failure sent back invites the agent to
+  create a `go.mod` nobody asked for. You get one line instead
+  (`hk verify: no go.mod: not a Go module, tests skipped`), once per tree.
+  The other languages already need their manifest to run anything (a
+  `package.json` with vitest or jest, a Deno config, a Maven, Gradle or .NET
+  project); Python runs `pytest` on test files, which needs no manifest.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them. The message ends with one line asking
   Claude to add the cause to the project's instructions as a requirement when
@@ -426,7 +435,9 @@ what must survive and what to go on with.
   must survive: decisions, what the person said word for word, dead ends, what
   is done and what is left; up to 4,000 characters) and `then` (its prompt to
   itself afterwards; up to 2,000). The tool is never refused on cost grounds:
-  its answer repeats the numbers and the request stands.
+  its answer repeats the numbers and the request stands. Optionally, `park`
+  (up to 8,000 characters) and `park_title` set text aside instead of
+  keeping it: see [Park context](#park-context).
 - **What happens next.** The request is stored per session in hk's data folder
   with secrets masked. When the turn is over, the module (polling every 5
   seconds while something is due) first calls the engine's `$.session.compact`
@@ -493,6 +504,61 @@ whether a compaction followed, so the thresholds can be judged by data. Its
 `ignored` line counts the advice the agent let pass (no `compact` call before
 the next advice or within 6 hours), derived from the same log at no cost.
 
+### Park context
+
+What is not in `keep` is lost to the summary. Some of it should leave the
+conversation without being lost: notes on another topic, a long reference
+the next task does not need yet. `park` sets such text aside per project:
+
+- The `compact` tool's `park` argument (and a short `park_title`) stores it
+  when the agent asks for the compaction, so it survives whether or not the
+  compaction runs. Its answer names the id.
+- `hk park add --title "release notes draft" --file notes.md` (or the text on
+  stdin) does the same by hand.
+- Every SessionStart lists what is parked in the project, newest first, one
+  line each (id, title, age; 10 at most plus how many more), with how to
+  bring one back: `hk park show <id>` prints the whole text.
+- `hk park list` lists them, `hk park drop <id>` takes one off the list.
+
+Secrets are masked, as in `keep`, before anything is written; text longer
+than 8,000 characters is cut and the answer says so. Items live in an
+append-only file per project root in the data directory,
+`park/<project path>.jsonl`, laid out like the request ledger; ids never
+change, and a dropped item stays readable with `hk park show`.
+
+### Off-topic work
+
+Sometimes a session in one project ends up on an unrelated topic (a question
+asked in the wrong window, a detour into another folder), and every later
+turn of that project's session pays for the detour. At Stop, hk reads the
+end of the transcript and looks at the main conversation's tool calls. When
+the last `drift.turns` (8) calls that name a path all point outside the
+project root, and nothing inside the project was edited in that stretch of
+transcript, it offers, once per session, to compact keeping only what
+concerns this project, with the same `compact` tool (and `park` for the
+other topic). It follows the guards of the compaction advice: never in a
+stop that follows a block, never after verify sent the stop back, not while
+a requested compaction is pending, not in the same Stop as a size advice,
+and only with the module loaded and `compact.mode = "agent"`; otherwise (or
+with `mode = "suggest"`) the person gets a one-line `systemMessage` and
+nothing blocks. `compact.enabled = false` or `drift.enabled = false` turns it
+off.
+
+The test is deliberately narrow, so it misses more than it misfires:
+
+- A call counts only when it names a path: `file_path`, `notebook_path` or
+  `path` (relative paths are inside the project), or an absolute path
+  (`/…`, `~/…`) in a Bash command. A command that names no absolute path
+  (`git status`, `curl https://…`), a web search or an MCP call does not
+  count either way, so a detour made only of those is never noticed.
+- `Grep` and `Glob` without a path search the project, so they count as
+  inside. Paths in temp folders, hk's data folder, `~/.claude`, and the
+  folders above the project root are neutral.
+- Working on a sibling repository on purpose (a library next to the app)
+  looks the same as a detour: answer by stopping again; hk does not ask
+  twice in a session.
+- Only the last 2 MiB of the transcript are read, like the size advice.
+
 ## Configuration
 
 `hk` works without configuration. Settings come from two optional files, the
@@ -549,6 +615,10 @@ mode = "agent"           # or "suggest" (only the person is told) or "off"
 worth_tokens = 150000    # from this size (or 50% of the window), at a clean break
 pressing_tokens = 300000 # from this size (or 80%), whatever the tree
 max_payback_turns = 10   # at the first level, only when compacting pays for itself within this many turns
+
+[drift]
+enabled = true           # at Stop, offer to compact when the latest tool calls all work outside the project
+turns = 8                # how many of the latest calls that name a path must all be outside
 
 [commits]
 intent = true            # SessionStart: ask for the request and its reason in commit bodies
@@ -808,6 +878,20 @@ state a standing rule ("always", "never", "siempre", "nunca"). A rule works
 better in CLAUDE.md, which loads in every folder, than in a note that has to be
 opened. The command only reports; it changes nothing.
 
+To move such a note into the instructions file:
+
+```sh
+hk memory --promote ~/.claude/projects/<project>/memory/use-rg.md --to ./CLAUDE.md --dry-run
+hk memory --promote ~/.claude/projects/<project>/memory/use-rg.md --to ./CLAUDE.md
+```
+
+The note's text (frontmatter stripped) is appended as one list item under a
+`## Promoted from memory` heading, created at the end of the file the first
+time. Then the note is deleted, and so is its line in that folder's
+`MEMORY.md`. The target must be a `CLAUDE.md` or an `AGENTS.md`; anything else
+is refused. `--dry-run` prints what would change and writes nothing. Reword
+the item as a requirement afterwards if the note was written as a story.
+
 ## See where the context goes
 
 `hk context [DIR] [--sessions N]` reads the project's newest session
@@ -827,8 +911,12 @@ hk keeps every request you make, per project, until it is closed:
   hazlo", "dale gracias", "2"), and text the harness or an agent submits
   (task notifications, system reminders, command echoes).
 - **SessionStart** (startup, resume, compact, clear) lists the project's open
-  requests, oldest first, 15 at most plus how many more, with how to close
-  them.
+  requests from the last `stale_days` days (7 by default) and this session's,
+  oldest first, 15 at most plus how many more, with how to close them. Older
+  open requests are not listed one by one: a single line says how many there
+  are, that `hk requests list` shows them, and how to close them in bulk. A
+  project that collects requests from many sessions and topics no longer pays
+  for all of them in every session.
 - **Stop** shows a one-line reminder of this session's open requests
   (`systemMessage`, never blocking), only when that list changed since the
   last reminder.
@@ -838,12 +926,23 @@ hk requests                          # open requests (list --all for every one)
 hk requests show 3                   # one request, whole
 hk requests done 3 --evidence 1a2b3c # closing needs a commit, a URL or text
 hk requests drop 4 --reason "not needed after #3"
+hk requests drop --older 7d --reason "stale"      # every open one older than 7 days
+hk requests drop --session 1f2e --reason "other topic"  # every open one of a session
 hk requests list --json
 ```
 
+`--older` takes `12h`, `7d`, `2w` or a `YYYY-MM-DD` date, as `hk stats
+--since` does; with both flags, a request must match both. A bulk drop appends
+one `drop` per request, like a single one.
+
 The ledger is an append-only file per project root (the folder with `.git`)
 in the data directory, `requests/<project path>.jsonl`; ids never change.
-Turn it off with `[requests] enabled = false`.
+
+```toml
+[requests]
+enabled = true     # false: no ledger, no notes
+stale_days = 7     # SessionStart lists only open requests younger than this; 0 lists all
+```
 
 ## Prune what a project never calls
 
@@ -875,7 +974,19 @@ auto_apply = false   # also switch them off
 sessions = 10        # newest sessions audited
 min_sessions = 5     # fewer sessions than this: nothing goes off for lack of use
 keep = []            # names never switched off (server, plugin or skill)
+hint_tokens = 3000   # one SessionStart line when the never-called set costs this much; 0 = off
 
 [prune.require]      # name -> file: on only where the file exists
 po-agent = "product-context.md"
 ```
+
+With `enabled = false` (the default), a fresh SessionStart still prints one
+line when what the project never calls costs at least `hint_tokens` tokens
+per session, naming the first few and suggesting `hk prune --apply`. The
+estimate is the size of each never-called item's skill listing line, server
+instructions and deferred tool names in the newest session's transcript
+(characters / 4, as `hk context` counts). Auditing takes 0.2 to 0.7 s on a
+project with a long history, too slow for SessionStart, so SessionStart only
+reads a cached estimate; when it is missing or older than a day, a detached
+`hk prune --hint` recomputes it, and the line shows from the next session.
+Run `hk prune --hint` to refresh it by hand.

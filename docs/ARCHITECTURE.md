@@ -20,6 +20,9 @@ crates/hk/                       the binary
   src/format.rs                  per-file format and autofix
   src/repomap.rs, src/stack.rs   SessionStart map, stack detection
   src/compact.rs                 Stop-time advice to compact, the agent's request, its put-back
+  src/drift.rs                   Stop-time offer to compact when the latest tool calls work outside the project
+  src/park.rs                    `hk park`: context set aside per project, listed at SessionStart
+  src/prune_hint.rs              cached estimate of what `hk prune` would switch off, for SessionStart
   hooks/hk.tsx                   mod: the `compact` tool and the idle-time compaction (calls `hk compact`)
   src/stats.rs, src/paths.rs     local stats and data directory
   src/learn.rs                   re-reads of saved logs: `hk rereads` and limits that follow them

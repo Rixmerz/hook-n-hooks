@@ -175,17 +175,22 @@ impl Request {
 
 /// The ledger file of the project that holds `cwd`.
 pub fn ledger(cwd: &Path) -> PathBuf {
+    project_file(cwd, "requests")
+}
+
+/// `<data>/<folder>/<project>.jsonl` for the project that holds `cwd`.
+pub fn project_file(cwd: &Path, folder: &str) -> PathBuf {
     let root = crate::paths::project_root(cwd);
     // Hooks get `cwd` from Claude Code and the CLI from the shell; one may be a
     // symlink of the other (macOS /var -> /private/var), so key on the real path.
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     let name = crate::prune_sources::encode_project(&root.to_string_lossy());
     crate::paths::data_dir()
-        .join("requests")
+        .join(folder)
         .join(format!("{name}.jsonl"))
 }
 
-fn append(file: &Path, event: &Value) -> std::io::Result<()> {
+pub(crate) fn append(file: &Path, event: &Value) -> std::io::Result<()> {
     if let Some(d) = file.parent() {
         crate::paths::create_private_dir(d)?;
     }
@@ -280,15 +285,61 @@ pub fn close(file: &Path, id: usize, done: bool, note: &str, now: u64) -> Result
         .map_err(|e| format!("could not write the ledger: {e}"))
 }
 
-/// The SessionStart note: the project's open requests, oldest first, or
-/// `None` when there are none.
-pub fn session_note(file: &Path, session: &str) -> Option<String> {
-    let open: Vec<Request> = load(file)
+/// Drop every open request older than `before` (when given) and from
+/// `session` (when given), with one `reason`. Appends one `drop` per request,
+/// so ids stay what they were. Returns the ids dropped, oldest first.
+pub fn drop_many(
+    file: &Path,
+    before: Option<u64>,
+    session: Option<&str>,
+    reason: &str,
+    now: u64,
+) -> Result<Vec<usize>, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("dropping requests needs --reason".into());
+    }
+    if before.is_none() && session.is_none() {
+        return Err("say which: --older <duration> and/or --session <id>".into());
+    }
+    let ids: Vec<usize> = load(file)
+        .iter()
+        .filter(|r| r.status == Status::Open)
+        .filter(|r| before.is_none_or(|t| r.ts < t))
+        .filter(|r| session.is_none_or(|s| r.session == s))
+        .map(|r| r.id)
+        .collect();
+    for id in &ids {
+        append(
+            file,
+            &json!({"op": "drop", "id": id, "ts": now, "note": reason}),
+        )
+        .map_err(|e| format!("could not write the ledger: {e}"))?;
+    }
+    Ok(ids)
+}
+
+/// The SessionStart note: the project's open requests younger than
+/// `stale_days` (all of them with `0`) and this session's, oldest first,
+/// then one line counting the older ones; `None` when there are none.
+pub fn session_note(file: &Path, session: &str, now: u64, stale_days: u64) -> Option<String> {
+    let cutoff = now.saturating_sub(stale_days.saturating_mul(86_400));
+    let (open, old): (Vec<Request>, Vec<Request>) = load(file)
         .into_iter()
         .filter(|r| r.status == Status::Open)
-        .collect();
-    if open.is_empty() {
+        .partition(|r| stale_days == 0 || r.ts >= cutoff || r.session == session);
+    if open.is_empty() && old.is_empty() {
         return None;
+    }
+    let hidden = (!old.is_empty()).then(|| {
+        format!(
+            "[hk] {} open request(s) older than {stale_days} days not shown: `hk requests list` \
+             shows them; `hk requests drop --older {stale_days}d --reason \"...\"` closes them.\n",
+            old.len()
+        )
+    });
+    if open.is_empty() {
+        return hidden;
     }
     let mut out = format!(
         "[hk] open requests in this project ({}, oldest first). When one is done, run \
@@ -315,6 +366,7 @@ pub fn session_note(file: &Path, session: &str) -> Option<String> {
             open.len() - MAX_SHOWN
         ));
     }
+    out.push_str(&hidden.unwrap_or_default());
     Some(out)
 }
 
@@ -341,11 +393,11 @@ pub fn stop_note(file: &Path, session: &str, seen: &Path) -> Option<String> {
     })
 }
 
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -355,7 +407,7 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// `YYYY-MM-DD HH:MM` in UTC (Howard Hinnant's civil-from-days).
-fn date(ts: u64) -> String {
+pub(crate) fn date(ts: u64) -> String {
     let days = (ts / 86_400) as i64;
     let secs = ts % 86_400;
     let z = days + 719_468;
@@ -375,7 +427,8 @@ fn date(ts: u64) -> String {
 }
 
 pub const USAGE: &str = "\
-Usage: hk requests [list [--all]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT] [--json]";
+Usage: hk requests [list [--all]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
+drop [--older DURATION] [--session ID] --reason TEXT] [--json]";
 
 /// `hk requests ...` for the project that holds `cwd`. Returns the exit code.
 pub fn cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
@@ -451,6 +504,40 @@ fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
                 );
             }
             0
+        }
+        Some("drop")
+            if id.is_none() && (flag("--older").is_some() || flag("--session").is_some()) =>
+        {
+            let before = match flag("--older") {
+                None => None,
+                Some(d) => match crate::stats::parse_since(&d, now) {
+                    Some(t) => Some(t),
+                    None => {
+                        return fail(
+                            out,
+                            "--older takes a duration like 12h, 7d, 2w (or a YYYY-MM-DD date)",
+                        )
+                    }
+                },
+            };
+            let session = flag("--session").map(|s| crate::hook::sanitize_session(&s));
+            let reason = flag("--reason").unwrap_or_default();
+            match drop_many(file, before, session.as_deref(), &reason, now) {
+                Ok(ids) if json_out => {
+                    let _ = writeln!(out, "{}", json!({"dropped": ids}));
+                    0
+                }
+                Ok(ids) if ids.is_empty() => {
+                    let _ = writeln!(out, "No open request matches.");
+                    0
+                }
+                Ok(ids) => {
+                    let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+                    let _ = writeln!(out, "dropped {}: {}", ids.len(), list.join(" "));
+                    0
+                }
+                Err(e) => fail(out, &e),
+            }
         }
         Some(cmd @ ("done" | "drop")) => {
             let Some(id) = id else {
@@ -570,7 +657,7 @@ mod tests {
     #[test]
     fn session_note_lists_open_oldest_first_and_caps() {
         let f = tmp("note");
-        assert!(session_note(&f, "s1").is_none());
+        assert!(session_note(&f, "s1", 86_400, 0).is_none());
         for i in 0..18 {
             record(
                 &f,
@@ -580,7 +667,7 @@ mod tests {
             );
         }
         close(&f, 2, true, "done", 999).unwrap();
-        let n = session_note(&f, "s1").unwrap();
+        let n = session_note(&f, "s1", 86_400 + 100, 7).unwrap();
         assert!(n.contains("(17, oldest first)"), "{n}");
         assert!(
             n.contains("#1 (1970-01-02 00:00, this session) request number 0"),
@@ -592,6 +679,78 @@ mod tests {
             MAX_SHOWN
         );
         assert!(n.contains("+2 more: hk requests list"), "{n}");
+    }
+
+    #[test]
+    fn session_note_hides_old_requests_behind_one_line() {
+        const DAY: u64 = 86_400;
+        let f = tmp("stale");
+        let now = 30 * DAY;
+        record(
+            &f,
+            "old",
+            "an old request from another topic",
+            now - 9 * DAY,
+        );
+        record(&f, "s1", "mine, from long ago", now - 20 * DAY);
+        record(&f, "s2", "a recent request", now - 2 * DAY);
+        record(&f, "s2", "exactly at the limit", now - 7 * DAY);
+        let n = session_note(&f, "s1", now, 7).unwrap();
+        assert!(n.contains("(3, oldest first)"), "{n}");
+        assert!(n.contains("mine, from long ago") && n.contains("exactly at the limit"));
+        assert!(!n.contains("an old request"), "{n}");
+        assert!(
+            n.ends_with(
+                "[hk] 1 open request(s) older than 7 days not shown: `hk requests list` shows them; \
+                 `hk requests drop --older 7d --reason \"...\"` closes them.\n"
+            ),
+            "{n}"
+        );
+        // 0 shows everything; only old ones left: the one line alone.
+        assert!(session_note(&f, "s1", now, 0)
+            .unwrap()
+            .contains("(4, oldest first)"));
+        let only_old = session_note(&f, "nobody", 100 * DAY, 7).unwrap();
+        assert!(
+            only_old.starts_with("[hk] 4 open request(s) older than 7 days"),
+            "{only_old}"
+        );
+        assert_eq!(only_old.lines().count(), 1);
+    }
+
+    #[test]
+    fn drop_many_closes_by_age_and_session_and_keeps_ids() {
+        let f = tmp("bulk");
+        record(&f, "a", "first old one", 100);
+        record(&f, "b", "second old one", 200);
+        record(&f, "a", "a newer one", 1_000);
+        close(&f, 2, true, "shipped", 300).unwrap();
+        assert!(drop_many(&f, Some(500), None, " ", 2_000)
+            .unwrap_err()
+            .contains("--reason"));
+        assert!(drop_many(&f, None, None, "x", 2_000)
+            .unwrap_err()
+            .contains("--older"));
+        // Closed ones are not dropped again.
+        assert_eq!(drop_many(&f, Some(500), None, "stale", 2_000), Ok(vec![1]));
+        assert_eq!(
+            drop_many(&f, None, Some("a"), "other topic", 2_000),
+            Ok(vec![3])
+        );
+        assert_eq!(drop_many(&f, None, Some("a"), "again", 2_000), Ok(vec![]));
+        let all = load(&f);
+        assert_eq!(
+            all.iter()
+                .map(|r| (r.id, r.status.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, Status::Dropped("stale".into())),
+                (2, Status::Done("shipped".into())),
+                (3, Status::Dropped("other topic".into())),
+            ]
+        );
+        record(&f, "c", "after the bulk drop", 3_000);
+        assert_eq!(load(&f)[3].id, 4);
     }
 
     #[test]
@@ -641,6 +800,26 @@ mod tests {
             .contains("\"note\":\"https://x/pr/1\""));
         assert_eq!(run(&["show", "7"]).0, 1);
         assert_eq!(run(&["frob"]).0, 1);
+        record(&file, "s2", "second request here", 120);
+        record(&file, "s3", "third request here", crate::paths::now());
+        assert_eq!(
+            run(&["drop", "--older", "soon", "--reason", "x"]).0,
+            1,
+            "a bad duration"
+        );
+        assert!(run(&["drop", "--older", "1d"]).1.contains("needs --reason"));
+        assert_eq!(
+            run(&["drop", "--older", "1d", "--reason", "stale"]),
+            (0, "dropped 1: #2\n".into())
+        );
+        assert_eq!(
+            run(&["drop", "--session", "s3", "--reason", "x", "--json"]),
+            (0, "{\"dropped\":[3]}\n".into())
+        );
+        assert_eq!(
+            run(&["drop", "--session", "s3", "--reason", "x"]),
+            (0, "No open request matches.\n".into())
+        );
     }
 
     #[test]

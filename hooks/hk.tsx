@@ -140,7 +140,9 @@ export const register: Register = (on) => {
           "not in the middle of work that still needs it. hk also tells you when it sees a good moment, with the " +
           "numbers: the call is yours. It runs when this turn ends, so finish the turn with what the person needs to " +
           "know now. Put in `keep` what must survive the summary: decisions, what the person said word for word, " +
-          "dead ends, what is done and what is left; hk puts it back after the compaction, once. With nothing of yours " +
+          "dead ends, what is done and what is left; hk puts it back after the compaction, once. Put in `park` what " +
+          "the summary should drop but must not be lost (another topic, a long reference): hk stores it for this " +
+          "project and lists it at every session start, and `hk park show <id>` brings it back. With nothing of yours " +
           "running, nothing would start your next turn: say in `then` what you go on with, and it reaches you as your " +
           "own prompt once the compaction finished.",
         inputSchema: {
@@ -156,6 +158,15 @@ export const register: Register = (on) => {
               type: "string",
               description:
                 "your prompt to yourself once the compaction finished: the task to continue (about 2000 characters at most)",
+            },
+            park: {
+              type: "string",
+              description:
+                "context to set aside outside the summary, kept per project until dropped (8000 characters at most)",
+            },
+            park_title: {
+              type: "string",
+              description: "a short title for `park`, shown in the list of parked items",
             },
           },
           required: ["why"],
@@ -201,6 +212,9 @@ export const register: Register = (on) => {
     ];
     if (text(e.keep)) args.push("--keep", text(e.keep));
     if (text(e.then)) args.push("--then", text(e.then));
+    if (text(e.park)) args.push("--park", text(e.park));
+    if (text(e.park) && text(e.park_title))
+      args.push("--park-title", text(e.park_title));
     try {
       const path = (await $.session.info()).transcriptPath;
       if (path) args.push("--transcript", path);

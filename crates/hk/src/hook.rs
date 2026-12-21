@@ -482,7 +482,11 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     } else {
         crate::compact::Tree::Clean
     };
-    match crate::compact::ask(input, &session, &cfg, tree, crate::paths::now()) {
+    // Off-topic work is offered the same compaction, only when the size
+    // advice said nothing in this Stop.
+    let advice = crate::compact::ask(input, &session, &cfg, tree, crate::paths::now())
+        .or_else(|| crate::drift::ask(input, &session, &cfg, tree, &cwd));
+    match advice {
         Some(crate::compact::Advice::Block(reason)) => {
             out["decision"] = json!("block");
             out["reason"] = json!(reason);
@@ -709,9 +713,17 @@ pub fn session_start(input: &Value) -> Option<String> {
     }
     if cfg.requests.enabled {
         let ledger = crate::requests::ledger(&cwd);
-        if let Some(n) = crate::requests::session_note(&ledger, &session_of(input)) {
+        if let Some(n) = crate::requests::session_note(
+            &ledger,
+            &session_of(input),
+            crate::paths::now(),
+            cfg.requests.stale_days,
+        ) {
             notes.push_str(&n);
         }
+    }
+    if let Some(n) = crate::park::session_note(&crate::park::file(&cwd), crate::paths::now()) {
+        notes.push_str(&n);
     }
     if let Some(n) = prune_note(&cwd, &cfg, input) {
         notes.push_str(&n);
@@ -750,8 +762,18 @@ pub fn session_start(input: &Value) -> Option<String> {
 /// Runs only on a fresh start: after a compaction or a resume the session
 /// has already loaded everything.
 fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
-    if !cfg.prune.enabled || input.get("source").and_then(Value::as_str) != Some("startup") {
+    if input.get("source").and_then(Value::as_str) != Some("startup") {
         return None;
+    }
+    if !cfg.prune.enabled {
+        // Without the full audit, only the cached estimate (never computed here).
+        let project = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        return crate::prune_hint::session_note(
+            &project,
+            cfg.prune.hint_tokens,
+            crate::paths::now(),
+        )
+        .map(|l| l.trim_end().to_string());
     }
     let opts = cfg.prune.opts();
     let report = match crate::prune::run(cwd, &opts, cfg.prune.auto_apply) {

@@ -111,7 +111,22 @@ fn rust(files: &[PathBuf], root: &Path) -> Option<String> {
     })
 }
 
+/// Whether `go test` run in `root` finds a module: a `go.mod` or `go.work`
+/// in `root` or a folder above it.
+fn go_module(root: &Path) -> bool {
+    root.ancestors()
+        .any(|d| d.join("go.mod").is_file() || d.join("go.work").is_file())
+}
+
+/// Said instead of running a language's tests when its manifest is missing:
+/// a loose file is not a project, and a failure would invite creating one.
+const NO_GO_MOD: &str = "no go.mod: not a Go module, tests skipped";
+const NO_CARGO_TOML: &str = "no Cargo.toml: not a Cargo crate, tests skipped";
+
 fn go(files: &[PathBuf], root: &Path) -> Option<String> {
+    if !go_module(root) {
+        return None;
+    }
     let pkgs: BTreeSet<String> = files
         .iter()
         .filter(|f| ext(f) == "go")
@@ -508,6 +523,9 @@ pub struct Plan {
     /// Changed source files, relative to the root, that no test command
     /// covers.
     pub untested: Vec<String>,
+    /// One line per language whose project manifest is missing (a `main.go`
+    /// without `go.mod`): its tests are skipped, never reported as failing.
+    pub skipped: Vec<String>,
 }
 
 const TS_ONLY: &[&str] = &["ts", "tsx", "mts", "cts"];
@@ -552,8 +570,23 @@ pub fn plan(root: &Path) -> Plan {
     if files.is_empty() {
         return plan;
     }
-    plan.tests.extend(rust(&files, root));
-    plan.tests.extend(go(&files, root));
+    let has = |e: &str| files.iter().any(|f| ext(f) == e);
+    match rust(&files, root) {
+        Some(c) => plan.tests.push(c),
+        None if has("rs")
+            && !files
+                .iter()
+                .any(|f| f.ancestors().any(|d| d.join("Cargo.toml").is_file())) =>
+        {
+            plan.skipped.push(NO_CARGO_TOML.into())
+        }
+        None => {}
+    }
+    match go(&files, root) {
+        Some(c) => plan.tests.push(c),
+        None if has("go") => plan.skipped.push(NO_GO_MOD.into()),
+        None => {}
+    }
 
     let is_deno = crate::check::deno_root(root).is_some();
     let js_files: Vec<&PathBuf> = files.iter().filter(|f| JS_EXTS.contains(&ext(f))).collect();
@@ -759,6 +792,26 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn go_without_a_module_is_skipped_not_run() {
+        let d = tree("go-nomod", &[("main.go", "package main"), ("lib.rs", "")]);
+        assert_eq!(go(&[d.join("main.go")], &d), None);
+        std::fs::write(d.join("go.mod"), "module x\n").unwrap();
+        assert_eq!(go(&[d.join("main.go")], &d).as_deref(), Some("go test ."));
+        std::fs::remove_file(d.join("go.mod")).unwrap();
+        // Through `plan`: one note per language, no command.
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d)
+            .status()
+            .unwrap()
+            .success());
+        let plan = plan(&d);
+        assert!(plan.tests.is_empty() && plan.checks.is_empty(), "{plan:?}");
+        assert_eq!(plan.skipped, [NO_CARGO_TOML, NO_GO_MOD]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

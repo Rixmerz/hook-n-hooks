@@ -1809,3 +1809,181 @@ fn requests_are_recorded_shown_and_closed() {
     assert_eq!(list[1]["note"], "moved to v2");
     assert!(!hook("session-start", &ev("s2", "")).contains("open requests"));
 }
+
+#[cfg(unix)]
+#[test]
+fn stop_skips_go_tests_without_a_go_mod_instead_of_failing() {
+    // A loose `main.go` is not a Go module: `go test` would fail on the
+    // missing go.mod and push the agent to create one nobody asked for.
+    let repo = verify_repo("verify-nogomod", "[verify]\nenabled = true\n");
+    std::fs::write(repo.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert_eq!(
+        v["systemMessage"],
+        "hk verify: no go.mod: not a Go module, tests skipped"
+    );
+    // Said once for this tree, not after every stop.
+    assert!(stop_hook(&repo).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+fn drift_transcript(repo: &std::path::Path) -> std::path::PathBuf {
+    let lines: Vec<String> = (0..8)
+        .map(|i| {
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+                "name": "Read", "input": {"file_path": format!("/srv/elsewhere/note-{i}.md")}}]}})
+            .to_string()
+        })
+        .collect();
+    transcript(repo, &lines)
+}
+
+#[cfg(unix)]
+#[test]
+fn off_topic_work_is_offered_the_compaction_once() {
+    let repo = compact_repo("drift-agent", "");
+    let t = drift_transcript(&repo);
+    let v = stop_with(&repo, "s", &t, false);
+    assert_eq!(v["decision"], "block", "{v}");
+    let r = v["reason"].as_str().unwrap();
+    assert!(r.starts_with("hk drift: the last 8 tool calls"), "{r}");
+    assert!(
+        r.contains("/srv/elsewhere/note-0.md") && r.contains("`park`"),
+        "{r}"
+    );
+    // The stop after the block, and any later one in this session: through.
+    assert!(stop_with(&repo, "s", &t, true).is_null());
+    assert!(stop_with(&repo, "s", &t, false).is_null());
+    // Off: nothing.
+    let off = compact_repo("drift-off", "[drift]\nenabled = false\n");
+    assert!(stop_with(&off, "s", &drift_transcript(&off), false).is_null());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    let _ = std::fs::remove_dir_all(off.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn off_topic_work_without_the_module_only_tells_the_person() {
+    let repo = verify_repo("drift-nomod", "[verify]\nenabled = false\n");
+    let v = stop_with(&repo, "s", &drift_transcript(&repo), false);
+    assert!(v.get("decision").is_none(), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .starts_with("hk: the last 8 tool calls worked outside this project"),
+        "{v}"
+    );
+    let suggest = compact_repo("drift-suggest", "[compact]\nmode = \"suggest\"\n");
+    let v = stop_with(&suggest, "s", &drift_transcript(&suggest), false);
+    assert!(
+        v.get("decision").is_none() && v["systemMessage"].is_string(),
+        "{v}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    let _ = std::fs::remove_dir_all(suggest.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_compact_tool_parks_text_listed_at_the_next_session_start() {
+    let repo = compact_repo("park", "");
+    let (code, out, _) = hk_in(
+        &repo,
+        &[
+            "compact",
+            "request",
+            "--session",
+            "s",
+            "--why",
+            "other topic",
+            "--keep",
+            "this project only",
+            "--park",
+            "notes on another topic",
+            "--park-title",
+            "another topic",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Parked as #1: `hk park show 1` brings it back."),
+        "{out}"
+    );
+    let start = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s2", "cwd": repo, "source": "startup"}),
+    );
+    assert!(
+        start.contains("[hk] parked context in this project (1); bring one back with `hk park show <id>`:\n  #1 another topic ("),
+        "{start}"
+    );
+    let (_, shown, _) = hk_in(&repo, &["park", "show", "1"]);
+    assert!(shown.ends_with("notes on another topic\n"), "{shown}");
+    assert_eq!(hk_in(&repo, &["park", "drop", "1"]).1, "#1 dropped\n");
+    let start = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s3", "cwd": repo, "source": "startup"}),
+    );
+    assert!(!start.contains("parked context"), "{start}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn session_start_shows_the_cached_prune_hint_and_refreshes_a_missing_one() {
+    let repo = verify_repo("prune-hint", "");
+    let data = repo.parent().unwrap().join("data");
+    let start = || {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "s", "cwd": repo, "source": "startup"}),
+        )
+    };
+    // No cache: nothing shown, a background refresh is started.
+    assert!(!start().contains("never calls"));
+    assert!(data.join("prune-hint.started").is_file());
+    let real = std::fs::canonicalize(&repo).unwrap();
+    let name: String = real
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let cache = data.join("prune-hint").join(format!("{name}.json"));
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write = |tokens: u64| {
+        std::fs::write(
+            &cache,
+            serde_json::json!({"ts": now, "tokens": tokens, "names": ["idle-server"]}).to_string(),
+        )
+        .unwrap()
+    };
+    write(4_500);
+    let out = start();
+    assert!(
+        out.contains("[hk] this project loads ~5k tokens per session it never calls (idle-server): `hk prune` lists them, `hk prune --apply`"),
+        "{out}"
+    );
+    // Below the threshold, or after a resume: nothing.
+    write(2_000);
+    assert!(!start().contains("never calls"));
+    write(4_500);
+    let resumed = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s", "cwd": repo, "source": "resume"}),
+    );
+    assert!(!resumed.contains("never calls"));
+    std::fs::write(repo.join(".claude/hk.toml"), "[prune]\nhint_tokens = 0\n").unwrap();
+    assert!(!start().contains("never calls"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
