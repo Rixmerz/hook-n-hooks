@@ -1820,14 +1820,10 @@ fn an_answer_to_a_question_is_not_a_request() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
-    let t = transcript(
-        &repo,
-        &[
-            serde_json::json!({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "Which license?\n\n- MIT\n- AGPL"}]}})
-            .to_string(),
-        ],
-    );
+    let t = base.join("transcript.jsonl");
+    let asked = serde_json::json!({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "Which license?\n\n- MIT\n- AGPL"}]}});
+    std::fs::write(&t, format!("{asked}\n")).unwrap();
     for prompt in ["AGPL", "fix the footer too"] {
         let ev = serde_json::json!({"session_id": "s", "cwd": repo, "prompt": prompt, "transcript_path": t});
         hk_ledger(
