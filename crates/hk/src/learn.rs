@@ -5,7 +5,8 @@
 //! command that names a log under hk's logs folder, soon after the summary.
 //! Each one is recorded in `stats.jsonl` as `kind = "reread"` against the
 //! filter that wrote the log (the filter is the last part of the log's file
-//! name).
+//! name). So does running the same `git diff`, `git show` or `git log` again
+//! into a file, which gets past the summary without opening the log.
 //!
 //! `hk rereads` reports, per filter, the compacted runs, the re-reads and a
 //! 90% Wilson interval of the re-read rate: a lower bound above
@@ -68,6 +69,68 @@ pub fn reread_filter(input: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The filter whose runs [`rerun_filter`] looks for. Only git's read-only
+/// commands: a test run again into a file usually follows a fix.
+pub const RERUN_FILTER: &str = "git";
+/// A run again later than this is about something else.
+const RERUN_WINDOW_S: u64 = 600;
+
+/// The filter whose summary this Bash call gets past by running the command
+/// again with its output sent to a file. `runs` holds the session's compacted
+/// runs ([`crate::session::note_run`]); the one matched is taken out, so a
+/// summary counts as re-read once.
+pub fn rerun_filter(command: &str, runs: &Path, now: u64) -> Option<String> {
+    if !command.contains("git") || !command.contains('>') {
+        return None;
+    }
+    let text = std::fs::read_to_string(runs).ok()?;
+    let again: Vec<Vec<String>> = crate::shell::split_chain(command)?
+        .iter()
+        .filter_map(|p| crate::shell::sent_to_file(p.text))
+        .filter_map(crate::shell::split_words)
+        .collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let (at, filter) = lines.iter().enumerate().rev().find_map(|(i, l)| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        let argv: Vec<String> = serde_json::from_value(v["argv"].clone()).ok()?;
+        (now.saturating_sub(v["ts"].as_u64()?) <= RERUN_WINDOW_S
+            && again.iter().any(|w| same_git_query(w, &argv)))
+        .then(|| Some((i, v["filter"].as_str()?.to_string())))?
+    })?;
+    lines.remove(at);
+    crate::session::write(
+        runs,
+        &lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    );
+    Some(filter)
+}
+
+/// The same git subcommand about the same thing: a revision or path in
+/// common, or neither names one. Flags and other paths may differ, since the
+/// agent often narrows the command when it asks again.
+fn same_git_query(a: &[String], b: &[String]) -> bool {
+    fn query(words: &[String]) -> Option<(String, Vec<&str>)> {
+        let cmd = crate::filters::Cmd::from_argv(words)?;
+        if cmd.program != "git" {
+            return None;
+        }
+        let (sub, _) = crate::filters::git::subcommand(&cmd.args)?;
+        let at = words.iter().position(|w| w == sub)?;
+        let named = words[at + 1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-') && *w != ".")
+            .collect();
+        Some((sub.to_string(), named))
+    }
+    let (Some((sa, a)), Some((sb, b))) = (query(a), query(b)) else {
+        return false;
+    };
+    sa == sb
+        && matches!(sa.as_str(), "diff" | "show" | "log")
+        && ((a.is_empty() && b.is_empty()) || a.iter().any(|w| b.contains(w)))
 }
 
 fn is_log_path(p: &str, logs: &str) -> bool {
@@ -258,6 +321,7 @@ pub fn scaled(limits: &crate::config::Limits, f: f64) -> crate::config::Limits {
     let s = |n: usize| ((n as f64 * f).round() as usize).max(1);
     let mut l = limits.clone();
     l.generic_max_lines = s(l.generic_max_lines);
+    l.diff_lines = s(l.diff_lines);
     l.head = s(l.head);
     l.tail = s(l.tail);
     l.max_errors = s(l.max_errors);
@@ -312,6 +376,44 @@ mod tests {
         assert_eq!(reread_filter(&i).as_deref(), Some("build"));
         let i = json!({"tool_name": "Bash", "tool_input": {"command": "hk log list"}});
         assert_eq!(reread_filter(&i), None);
+    }
+
+    #[test]
+    fn a_git_command_run_again_into_a_file_is_a_reread_once() {
+        let runs = std::env::temp_dir().join(format!("hk-rerun-{}", std::process::id()));
+        let argv = "git diff -U2 main...feat/auth -- . :!tests";
+        let words: Vec<&str> = argv.split(' ').collect();
+        let line = json!({"ts": 1000, "filter": "git", "argv": words}).to_string();
+        let hit = |cmd: &str, now: u64| {
+            std::fs::write(&runs, format!("{line}\n")).unwrap();
+            rerun_filter(cmd, &runs, now)
+        };
+        for cmd in [
+            "git diff -U2 main...feat/auth -- . :!tests > /tmp/d",
+            "cd app && git -C . diff -U1 main...feat/auth -- lib >\"$S/19\"; cat $S/19",
+            "for f in a b; do git diff main...feat/auth -- $f >> out.txt; done",
+        ] {
+            assert_eq!(hit(cmd, 1060).as_deref(), Some("git"), "{cmd}");
+        }
+        assert_eq!(rerun_filter(argv, &runs, 1060), None);
+        assert_eq!(
+            rerun_filter("git diff main...feat/auth > d", &runs, 1060),
+            None,
+            "the run was already counted"
+        );
+        for cmd in [
+            "git diff main...feat/auth",
+            "git diff main...feat/auth 2>/dev/null",
+            "git diff main...feat/auth > /dev/null",
+            "git diff main...feat/auth | grep x > d",
+            "git diff main...other > d",
+            "git show main...feat/auth > d",
+            "echo 'git diff main...feat/auth > d'",
+        ] {
+            assert_eq!(hit(cmd, 1060), None, "{cmd}");
+        }
+        assert_eq!(hit("git diff main...feat/auth > d", 2000), None, "too late");
+        let _ = std::fs::remove_file(&runs);
     }
 
     #[test]

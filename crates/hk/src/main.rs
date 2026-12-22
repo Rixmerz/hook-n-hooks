@@ -78,11 +78,12 @@ Usage:
       themselves (CACHEDIR.TAG folders such as Cargo's target, plus uv, pip,
       npm, pnpm, Gradle and pacman caches), largest first. Deletes nothing.
   hk requests [list [--all] | show <id> | done <id> --evidence TEXT |
-              drop <id> --reason TEXT] [--json]
-      The current project's request ledger: every request the user made,
+              drop <id> --reason TEXT] [--here] [--json]
+      The request ledger of the project this session started in (--here,
+      or outside a session: the current one): every request the user made,
       open until closed with evidence (a commit, a URL or text) or dropped
       with a reason. Open ones are shown at SessionStart and at Stop.
-  hk requests drop [--older DURATION] [--session ID] --reason TEXT [--json]
+  hk requests drop [--older DURATION] [--session ID] --reason TEXT [--here] [--json]
       Drop every open request older than DURATION (12h, 7d, 2w) and/or from
       one session, with one reason. Ids never change.
   hk park [list | show <id> | drop <id> | add --title TITLE [--file FILE]]

@@ -116,6 +116,22 @@ pub fn note_test(session: &str, argv: &[String], summary: &str, log: Option<&Pat
     );
 }
 
+/// Compacted git runs kept per session for [`crate::learn::rerun_filter`].
+const MAX_RUNS: usize = 20;
+
+/// Record a run whose output the agent saw summarised: when, its filter and
+/// its command. Secrets are masked.
+pub fn note_run(session: &str, filter: &str, argv: &[String], now: u64) {
+    let argv: Vec<String> = argv.iter().map(|a| crate::redact::line(a)).collect();
+    let rec = serde_json::json!({"ts": now, "filter": filter, "argv": argv}).to_string();
+    let f = file(session, "runs");
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    lines.push(&rec);
+    let from = lines.len().saturating_sub(MAX_RUNS);
+    write(&f, &(lines[from..].join("\n") + "\n"));
+}
+
 /// The lines to add after a compaction, or `None` when nothing was recorded.
 pub fn resume_note(session: &str, root: &Path) -> Option<String> {
     let mut out = String::new();

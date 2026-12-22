@@ -1735,11 +1735,24 @@ fn prune_deletes_the_compaction_files_with_the_rest() {
 
 /// Run `hk <args>` in `cwd` with its own data dir, `stdin` as hook input.
 fn hk_ledger(cwd: &std::path::Path, data: &std::path::Path, args: &[&str], stdin: &str) -> String {
+    hk_as("", cwd, data, args, stdin)
+}
+
+/// `hk` as Claude Code's Bash tool runs it in `session` (empty: a terminal).
+fn hk_as(
+    session: &str,
+    cwd: &std::path::Path,
+    data: &std::path::Path,
+    args: &[&str],
+    stdin: &str,
+) -> String {
     let mut child = Command::new(HK)
         .args(args)
         .current_dir(cwd)
         .env("HK_DATA_DIR", data)
         .env("HK_CONFIG", data.join("hk.toml"))
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        .env_remove("CLAUDE_SESSION_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1752,6 +1765,119 @@ fn hk_ledger(cwd: &std::path::Path, data: &std::path::Path, args: &[&str], stdin
         .unwrap();
     let out = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_session_keeps_its_ledger_when_its_shell_moves() {
+    let base = data_dir("requests-moved");
+    let (home, other, data) = (base.join("home"), base.join("other"), base.join("data"));
+    for d in [&home, &other] {
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+    }
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let ask = |cwd: &std::path::Path, session: &str, prompt: &str| {
+        let ev = serde_json::json!({"session_id": session, "cwd": cwd, "prompt": prompt});
+        hk_ledger(cwd, &data, &["hook", "user-prompt-submit"], &ev.to_string());
+    };
+    ask(&other, "s2", "a request of the other project");
+    ask(&home, "s1", "update everything");
+    ask(&other, "s1", "and publish the release");
+    let list = |cwd: &std::path::Path, session: &str, args: &[&str]| {
+        let mut a = vec!["requests"];
+        a.extend_from_slice(args);
+        hk_as(session, cwd, &data, &a, "")
+    };
+    let mine = list(&other, "s1", &[]);
+    assert!(
+        mine.contains("#1 ") && mine.contains("update everything"),
+        "{mine}"
+    );
+    assert!(mine.contains("#2 ") && mine.contains("publish the release"));
+    assert_eq!(
+        list(&other, "s1", &["done", "2", "--evidence", "v1"]),
+        "#2 done\n"
+    );
+    // The project's own ledger: with --here, from a terminal, or from a
+    // session no hook has seen.
+    for (session, args) in [("s1", &["--here"][..]), ("", &[]), ("unknown", &[])] {
+        let here = list(&other, session, args);
+        assert!(
+            here.contains("#1 ") && here.contains("of the other project"),
+            "{session}: {here}"
+        );
+        assert!(!here.contains("update everything"), "{here}");
+    }
+    // A pinned project that was deleted falls back to the current one.
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(list(&other, "s1", &[]).contains("of the other project"));
+}
+
+#[test]
+fn an_answer_to_a_question_is_not_a_request() {
+    let base = data_dir("requests-answer");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let t = base.join("transcript.jsonl");
+    let asked = serde_json::json!({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "Which license?\n\n- MIT\n- AGPL"}]}});
+    std::fs::write(&t, format!("{asked}\n")).unwrap();
+    for prompt in ["AGPL", "fix the footer too"] {
+        let ev = serde_json::json!({"session_id": "s", "cwd": repo, "prompt": prompt, "transcript_path": t});
+        hk_ledger(
+            &repo,
+            &data,
+            &["hook", "user-prompt-submit"],
+            &ev.to_string(),
+        );
+    }
+    let list = hk_ledger(&repo, &data, &["requests"], "");
+    assert!(
+        !list.contains("AGPL") && list.contains("#1 ") && list.contains("fix the footer too"),
+        "{list}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_diff_run_again_into_a_file_counts_as_a_reread() {
+    let base = data_dir("rerun");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let body: String = (0..900).map(|i| format!("a changed line {i}\n")).collect();
+    std::fs::write(repo.join("a.txt"), body).unwrap();
+    let shown = hk_ledger(
+        &repo,
+        &data,
+        &["run", "--session", "s", "--", "git", "diff", "HEAD"],
+        "",
+    );
+    assert!(shown.contains("more diff lines of a.txt"), "{shown}");
+    let ev = serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Bash",
+        "tool_input": {"command": "git diff -U1 HEAD > /tmp/d.txt"}, "tool_response": {"stdout": ""}})
+    .to_string();
+    for _ in 0..2 {
+        hk_ledger(&repo, &data, &["hook", "post-tool-use"], &ev);
+    }
+    let stats = std::fs::read_to_string(data.join("stats.jsonl")).unwrap();
+    assert_eq!(stats.matches("\"reread\"").count(), 1, "{stats}");
 }
 
 #[test]
