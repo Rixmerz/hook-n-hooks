@@ -142,6 +142,56 @@ fn injected(t: &str) -> bool {
     .any(|p| t.starts_with(p))
 }
 
+/// Words of a reply to a question ("AGPL", "the second") and of a question
+/// asked back ("payment problem?"). Longer ones are kept: losing a request is
+/// worse than keeping an answer.
+const ANSWER_WORDS: usize = 2;
+const ASKED_BACK_WORDS: usize = 4;
+/// Lines at the end of a message where a question still waits for an answer:
+/// its options are often listed after it.
+const QUESTION_LINES: usize = 8;
+
+/// Whether `prompt` only answers the question that ends Claude's last message
+/// in `tail` (the end of the transcript).
+pub fn is_answer(prompt: &str, tail: &[u8]) -> bool {
+    let words = prompt.split_whitespace().count();
+    let max = if prompt.trim_end().ends_with('?') {
+        ASKED_BACK_WORDS
+    } else {
+        ANSWER_WORDS
+    };
+    words <= max && last_message(tail).is_some_and(|m| asks(&m))
+}
+
+fn asks(message: &str) -> bool {
+    message
+        .lines()
+        .rev()
+        .map(|l| l.trim().trim_end_matches(['*', '_', '`', ')', '"']))
+        .filter(|l| !l.is_empty())
+        .take(QUESTION_LINES)
+        .any(|l| l.ends_with(['?', '？']))
+}
+
+/// The text of the main conversation's last assistant message with any.
+fn last_message(tail: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(tail).lines().rev().find_map(|l| {
+        if !l.contains("\"assistant\"") {
+            return None; // most lines; not worth parsing
+        }
+        let v: Value = serde_json::from_str(l).ok()?;
+        if v["type"] != "assistant" || v["isSidechain"].as_bool() == Some(true) {
+            return None;
+        }
+        let text: Vec<&str> = v["message"]["content"]
+            .as_array()?
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        (!text.is_empty()).then(|| text.join("\n"))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Open,
@@ -176,6 +226,33 @@ impl Request {
 /// The ledger file of the project that holds `cwd`.
 pub fn ledger(cwd: &Path) -> PathBuf {
     project_file(cwd, "requests")
+}
+
+/// The ledger of `session`: the one of the project it started in, wherever its
+/// shell has moved since. Outside a session [`pin`] knows, that of `cwd`.
+pub fn session_ledger(session: &str, cwd: &Path) -> PathBuf {
+    match pinned(&crate::session::file(session, "project")) {
+        Some(root) => ledger(&root),
+        None => ledger(cwd),
+    }
+}
+
+/// Remember the project `session` started in: that of `cwd` the first time.
+/// Later calls only refresh the file, so [`crate::session::prune`] keeps it
+/// while the session is in use.
+pub fn pin(session: &str, cwd: &Path) {
+    if session.is_empty() {
+        return;
+    }
+    let file = crate::session::file(session, "project");
+    let root = pinned(&file).unwrap_or_else(|| crate::paths::project_root(cwd));
+    crate::session::write(&file, &root.display().to_string());
+}
+
+/// The project a session was pinned to, unless it is gone.
+fn pinned(pin: &Path) -> Option<PathBuf> {
+    let root = PathBuf::from(std::fs::read_to_string(pin).ok()?);
+    root.is_dir().then_some(root)
 }
 
 /// `<data>/<folder>/<project>.jsonl` for the project that holds `cwd`.
@@ -428,11 +505,18 @@ pub(crate) fn date(ts: u64) -> String {
 
 pub const USAGE: &str = "\
 Usage: hk requests [list [--all]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
-drop [--older DURATION] [--session ID] --reason TEXT] [--json]";
+drop [--older DURATION] [--session ID] --reason TEXT] [--here] [--json]";
 
-/// `hk requests ...` for the project that holds `cwd`. Returns the exit code.
+/// `hk requests ...` for the ledger of the running session, or, outside one
+/// or with `--here`, of the project that holds `cwd`. Returns the exit code.
 pub fn cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
-    cli_with(args, &ledger(cwd), out)
+    let here = args.iter().any(|a| a == "--here");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--here").cloned().collect();
+    let ledger = match crate::tmpguard::current_session().filter(|_| !here) {
+        Some(s) => session_ledger(&crate::hook::sanitize_session(&s), cwd),
+        None => ledger(cwd),
+    };
+    cli_with(&args, &ledger, out)
 }
 
 fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
@@ -604,6 +688,26 @@ mod tests {
         ] {
             assert!(is_request(p), "{p:?} should be kept");
         }
+    }
+
+    #[test]
+    fn a_short_reply_to_a_question_is_an_answer() {
+        let said = |text: &str| {
+            let a = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}});
+            let tool = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}});
+            let user = json!({"type": "user", "message": {"content": "AGPL"}});
+            format!("{a}\n{tool}\n{user}\n").into_bytes()
+        };
+        let options = said("Ready.\n\nWhich license?\n\n- **MIT**: simple\n- **AGPL**: strict");
+        assert!(is_answer("AGPL", &options));
+        assert!(is_answer("payment problem?", &options));
+        assert!(is_answer("main", &said("**Which branch?**")));
+        assert!(!is_answer("fix the footer", &options));
+        assert!(!is_answer("can you also fix the footer?", &options));
+        assert!(!is_answer("fix footer", &said("Done, all merged.")));
+        let far = format!("Why?\n{}", "- a line\n".repeat(QUESTION_LINES));
+        assert!(!is_answer("fix footer", &said(&far)));
+        assert!(!is_answer("fix footer", b""));
     }
 
     #[test]

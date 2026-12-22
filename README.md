@@ -37,7 +37,7 @@ The Bash filters:
 | `build` | `cargo build/check`, `tsc`, `go build/vet` | `✓ build ok` | one `file:line: msg` per diagnostic, de-duplicated, max 20 + `+N more` |
 | `lint` | `cargo clippy`, `eslint`, `ruff check`, `biome check/lint/ci`, `mypy`, `pyright`, `golangci-lint run` | `✓ lint clean` | count line, then one `file:line: msg` per issue, de-duplicated, max 20 + `+N more` |
 | `install` | `npm/pnpm/yarn/bun install`, `cargo fetch`, `pip`, `uv`, `poetry` | the result lines | errors kept; progress bars and deprecation noise dropped |
-| `git` | `git diff`, `git show`, unbounded `git log` | unchanged if short | long: stat summary + first diff lines, or the first commits |
+| `git` | `git diff`, `git show`, unbounded `git log` | unchanged up to `limits.diff_lines` (300) | long: stat summary + the start of every file's diff, or the first commits |
 | `docker` | `docker build`, `docker buildx build`, `docker compose build`, `docker compose up -d` | the result (image, tags, containers) | the failing step, the tail of its output, the error lines |
 | `logs` | `docker logs`, `docker compose logs`, `kubectl logs`, `journalctl`, `curl -v` | unchanged if short | repeated lines collapsed (`(x120 similar)`), then head/tail; curl's TLS noise dropped |
 | `angular` | `ng build`, `ng test --watch=false` | `✓ ng build ok: N warning(s); Initial total …` or `✓ Executed N of N SUCCESS` | `file:line:col: TS…/NG…` errors, budget warnings first, failing Karma specs |
@@ -576,6 +576,7 @@ install = false
 
 [limits]
 generic_max_lines = 80   # generic filter: truncate above this many lines
+diff_lines = 300         # git diff/show: whole up to this long, then shared among the files
 head = 30
 tail = 30
 max_errors = 20          # diagnostics/failures listed before "+N more"
@@ -697,7 +698,10 @@ program, so the next filter is chosen from data.
 
 `hk rereads` shows what a summary cost. When the agent goes back to a saved
 log after a summary (a Read of the log, `hk log`, or a command that names the
-log's path), hk records a re-read against the filter that wrote it. Per
+log's path), hk records a re-read against the filter that wrote it. Running a
+compacted `git diff`, `git show` or `git log` again within 10 minutes with its
+output sent to a file counts too, once per summary, when both name a revision
+or path in common. Per
 filter it prints the compacted runs, the re-reads, the re-read rate with a 90%
 interval, and a verdict: `too tight` when the interval's lower bound is above
 15%, `room to cut` after 40 runs with an upper bound under 3%.
@@ -908,7 +912,8 @@ hk keeps every request you make, per project, until it is closed:
 - **UserPromptSubmit** records each prompt verbatim (secrets masked, cut at
   4,000 characters) with its time and session, as open. Prompts that carry no
   request are skipped: slash commands, bare acknowledgements ("ok", "si
-  hazlo", "dale gracias", "2"), and text the harness or an agent submits
+  hazlo", "dale gracias", "2"), a reply of one or two words (or a question of up
+  to four) when Claude's last message ends by asking something, and text the harness or an agent submits
   (task notifications, system reminders, command echoes).
 - **SessionStart** (startup, resume, compact, clear) lists the project's open
   requests from the last `stale_days` days (7 by default) and this session's,
@@ -937,6 +942,9 @@ one `drop` per request, like a single one.
 
 The ledger is an append-only file per project root (the folder with `.git`)
 in the data directory, `requests/<project path>.jsonl`; ids never change.
+A session keeps the ledger of the project it started in, for the hooks and
+for `hk requests`, wherever its shell moves; `--here` uses the current
+folder's project, as a terminal outside Claude Code does.
 
 ```toml
 [requests]

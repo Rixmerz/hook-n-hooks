@@ -1,9 +1,10 @@
 //! `git diff`, `git show` and unbounded `git log`.
 //!
-//! Short output passes through untouched. Long output becomes a stat summary
-//! (computed from the diff text itself, git is not run twice) plus the head
-//! of the diff, or the first commits of the log. Everything else is in the
-//! full log, whose path `hk run` prints first.
+//! Short output passes through untouched, and so does a diff of up to
+//! `limits.diff_lines`: a review needs all of it. A longer diff becomes a stat
+//! summary (computed from the diff text itself, git is not run twice) plus the
+//! start of every file's diff, and a long log its first commits. Everything
+//! else is in the full log, whose path `hk run` prints first.
 //!
 //! Output that a script may parse is never wrapped: `--porcelain`, `-z`,
 //! `--format`, `--pretty=format:`, `--stat`/`--numstat`/`--name-only` and
@@ -80,7 +81,7 @@ impl Filter for Git {
             return None; // short: the generic filter passes it through as is
         }
         if lines.iter().any(|l| l.starts_with("diff --git ")) {
-            Some(diff_summary(&lines, limits))
+            Some(diff_summary(output.trim_end(), &lines, limits))
         } else if lines.first().is_some_and(|l| l.starts_with("commit ")) {
             Some(log_summary(&lines, limits))
         } else {
@@ -91,7 +92,7 @@ impl Filter for Git {
 
 /// Skip git's global options (`-C dir`, `-c k=v`, `--no-pager`...) and return
 /// the subcommand and its arguments.
-pub(super) fn subcommand(args: &[String]) -> Option<(&str, &[String])> {
+pub(crate) fn subcommand(args: &[String]) -> Option<(&str, &[String])> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -108,9 +109,34 @@ struct FileStat {
     path: String,
     added: usize,
     removed: usize,
+    /// Lines of its diff, from the `diff --git` line on.
+    lines: usize,
 }
 
-fn diff_summary(lines: &[&str], limits: &Limits) -> String {
+/// Fewer lines than this of a file show little more than its diff header.
+const MIN_FILE_LINES: usize = 12;
+
+/// Split `budget` lines among files whose diffs have `sizes` lines: a short
+/// diff is shown whole and what it leaves goes to the longer ones, so one big
+/// file cannot hide the others. With too many files for [`MIN_FILE_LINES`]
+/// each, the first ones share the budget and the rest get 0.
+fn shares(sizes: &[usize], budget: usize) -> Vec<usize> {
+    let shown = sizes.len().min((budget / MIN_FILE_LINES).max(1));
+    let mut out = vec![0; sizes.len()];
+    let mut order: Vec<usize> = (0..shown).collect();
+    order.sort_by_key(|&i| sizes[i]);
+    let mut left = budget;
+    for (k, &i) in order.iter().enumerate() {
+        out[i] = sizes[i].min(left / (shown - k));
+        left -= out[i];
+    }
+    out
+}
+
+fn diff_summary(whole: &str, lines: &[&str], limits: &Limits) -> String {
+    if lines.len() <= limits.diff_lines {
+        return whole.to_string();
+    }
     let first_diff = lines
         .iter()
         .position(|l| l.starts_with("diff --git "))
@@ -127,8 +153,10 @@ fn diff_summary(lines: &[&str], limits: &Limits) -> String {
                 path,
                 added: 0,
                 removed: 0,
+                lines: 1,
             });
         } else if let Some(f) = files.last_mut() {
+            f.lines += 1;
             if l.starts_with('+') && !l.starts_with("+++ ") {
                 f.added += 1;
             } else if l.starts_with('-') && !l.starts_with("--- ") {
@@ -167,16 +195,40 @@ fn diff_summary(lines: &[&str], limits: &Limits) -> String {
         .collect();
     push_capped(&mut out, stats, limits.max_errors);
     let diff = &lines[first_diff..];
-    let head = limits.head.min(diff.len());
-    out.push(format!("--- first {head} of {} diff lines", diff.len()));
-    out.extend(diff[..head].iter().map(|s| s.to_string()));
-    if diff.len() > head {
+    let sizes: Vec<usize> = files.iter().map(|f| f.lines).collect();
+    let shares = shares(&sizes, limits.diff_lines);
+    out.push(format!(
+        "--- {} of {} diff lines",
+        shares.iter().sum::<usize>(),
+        diff.len()
+    ));
+    let mut at = 0;
+    let mut hidden = (0, 0);
+    for (f, &n) in files.iter().zip(&shares) {
+        out.extend(diff[at..at + n].iter().map(|s| s.to_string()));
+        at += f.lines;
+        if n == 0 {
+            hidden = (hidden.0 + 1, hidden.1 + f.lines);
+        } else if n < f.lines {
+            out.push(format!(
+                "[hk] ... {} more diff lines of {} in the full log",
+                f.lines - n,
+                f.path
+            ));
+        }
+    }
+    if hidden.0 > 0 {
         out.push(format!(
-            "[hk] ... {} more diff lines in the full log",
-            diff.len() - head
+            "[hk] ... {} more file(s), {} diff lines, in the full log",
+            hidden.0, hidden.1
         ));
     }
-    out.join("\n")
+    let text = out.join("\n");
+    // Just over the limit, the stat lines can cost more than what they hide.
+    if text.chars().count() >= whole.chars().count() {
+        return whole.to_string();
+    }
+    text
 }
 
 fn log_summary(lines: &[&str], limits: &Limits) -> String {
@@ -251,5 +303,67 @@ mod tests {
         ] {
             assert!(!detect(c), "{c}");
         }
+    }
+
+    fn diff(files: &[(&str, usize)]) -> String {
+        files
+            .iter()
+            .map(|(f, n)| {
+                let body: String = (0..n - 1).map(|i| format!("+{f} line {i}\n")).collect();
+                format!("diff --git a/{f} b/{f}\n{body}")
+            })
+            .collect()
+    }
+
+    fn filter(text: &str) -> String {
+        Git.filter(text, 0, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn a_medium_diff_is_shown_whole() {
+        let d = diff(&[("a.rs", 150), ("b.rs", 150)]);
+        assert_eq!(filter(&d), d.trim_end());
+        let c = crate::run::compact(Some(&Git), &d, 0, &crate::config::Config::default());
+        assert_eq!((c.filter, c.changed), ("git", false));
+    }
+
+    #[test]
+    fn a_long_diff_shows_every_file() {
+        let t = filter(&diff(&[
+            ("big.lock", 2000),
+            ("auth.rs", 20),
+            ("api.rs", 400),
+        ]));
+        assert!(t.contains("--- 300 of 2420 diff lines"), "{t}");
+        assert!(t.contains("+auth.rs line 18"), "the short file is whole");
+        assert!(t.contains("+api.rs line 100"), "{t}");
+        assert!(t.contains("[hk] ... 1860 more diff lines of big.lock in the full log"));
+        assert!(t.contains("[hk] ... 260 more diff lines of api.rs in the full log"));
+    }
+
+    #[test]
+    fn too_many_files_are_counted_not_dropped() {
+        let names: Vec<String> = (0..60).map(|i| format!("f{i}.rs")).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 50)).collect();
+        let t = filter(&diff(&files));
+        assert!(t.contains("+f24.rs line 0") && !t.contains("+f25.rs line 0"));
+        assert!(
+            t.contains("[hk] ... 35 more file(s), 1750 diff lines, in the full log"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_summary_never_costs_more_than_the_diff() {
+        let d = diff(&[("a.rs", 301)]);
+        assert_eq!(filter(&d), d.trim_end());
+    }
+
+    #[test]
+    fn shares_spend_the_budget_and_no_more() {
+        assert_eq!(shares(&[10, 500, 500], 110), vec![10, 50, 50]);
+        assert_eq!(shares(&[5, 5], 100), vec![5, 5]);
+        assert_eq!(shares(&[90], 1), vec![1]);
+        assert_eq!(shares(&[], 100), Vec::<usize>::new());
     }
 }

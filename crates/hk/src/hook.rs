@@ -440,8 +440,17 @@ pub fn note_prompt(input: &Value) {
     let cfg = Config::load(&cwd);
     if cfg.requests.enabled {
         if let Some(p) = input.get("prompt").and_then(Value::as_str) {
-            let ledger = crate::requests::ledger(&cwd);
-            crate::requests::record(&ledger, &session_of(input), p, crate::paths::now());
+            let session = session_of(input);
+            crate::requests::pin(&session, &cwd);
+            let ledger = crate::requests::session_ledger(&session, &cwd);
+            let answer = input
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .and_then(|t| crate::compact::tail(Path::new(t)))
+                .is_some_and(|tail| crate::requests::is_answer(p, &tail));
+            if !answer {
+                crate::requests::record(&ledger, &session, p, crate::paths::now());
+            }
         }
     }
     if !cfg.session_start.enabled {
@@ -496,8 +505,8 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     }
     if cfg.requests.enabled {
         let seen = crate::session::file(&session, "requests");
-        if let Some(n) = crate::requests::stop_note(&crate::requests::ledger(&cwd), &session, &seen)
-        {
+        let ledger = crate::requests::session_ledger(&session, &cwd);
+        if let Some(n) = crate::requests::stop_note(&ledger, &session, &seen) {
             notes.push(n);
         }
     }
@@ -577,10 +586,16 @@ pub fn explain(command: &str, cwd: &Path, cfg: &Config) -> String {
     format!("not wrapped:\n  {}", reasons.join("\n  "))
 }
 
-/// A Read or command that goes back to a saved log: the summary hid too much
+/// A Read or command that goes back to a saved log, or runs the command again
+/// into a file: the summary hid too much
 /// (see [`crate::learn`]).
 fn record_reread(input: &Value, cwd: &Path) {
-    let Some(filter) = crate::learn::reread_filter(input) else {
+    let rerun = || {
+        let command = input.get("tool_input")?.get("command")?.as_str()?;
+        let runs = crate::session::file(&session_of(input), "runs");
+        crate::learn::rerun_filter(command, &runs, crate::paths::now())
+    };
+    let Some(filter) = crate::learn::reread_filter(input).or_else(rerun) else {
         return;
     };
     let _ = crate::stats::append(
@@ -712,7 +727,8 @@ pub fn session_start(input: &Value) -> Option<String> {
         }
     }
     if cfg.requests.enabled {
-        let ledger = crate::requests::ledger(&cwd);
+        crate::requests::pin(&session_of(input), &cwd);
+        let ledger = crate::requests::session_ledger(&session_of(input), &cwd);
         if let Some(n) = crate::requests::session_note(
             &ledger,
             &session_of(input),

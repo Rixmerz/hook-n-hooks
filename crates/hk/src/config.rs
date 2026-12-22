@@ -357,6 +357,9 @@ impl Default for Misses {
 pub struct Limits {
     /// The generic filter truncates outputs longer than this many lines.
     pub generic_max_lines: usize,
+    /// Diff lines shown by `git diff`/`git show`: a diff up to this long is
+    /// shown whole, a longer one shares them among its files.
+    pub diff_lines: usize,
     pub head: usize,
     pub tail: usize,
     /// Maximum diagnostics/failures listed before `+N more`.
@@ -418,6 +421,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             generic_max_lines: 80,
+            diff_lines: 300,
             head: 30,
             tail: 30,
             max_errors: 20,

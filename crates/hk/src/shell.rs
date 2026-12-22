@@ -258,6 +258,46 @@ pub fn split_chain(s: &str) -> Option<Vec<Part<'_>>> {
     Some(parts)
 }
 
+/// The command of a list part whose output goes to a file (`cmd > f`,
+/// `cmd >> f`, `cmd &> f`), without the redirection. `None` when it goes
+/// anywhere else (`/dev/null`, another descriptor) or through a pipe first.
+/// A leading `do`, `then` or `else` is dropped.
+pub fn sent_to_file(part: &str) -> Option<&str> {
+    let s = part.trim();
+    let s = ["do ", "then ", "else "]
+        .iter()
+        .find_map(|k| s.strip_prefix(k))
+        .unwrap_or(s);
+    let b = s.as_bytes();
+    let (mut sq, mut dq) = (false, false);
+    let mut end = None;
+    let mut to_file = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if !sq => i += 1,
+            b'\'' if !dq => sq = !sq,
+            b'"' if !sq => dq = !dq,
+            b'|' if !sq && !dq => return None,
+            b'>' if !sq && !dq => {
+                let fd = i.checked_sub(1).map(|j| b[j]);
+                let start = if matches!(fd, Some(b'1' | b'2' | b'&')) {
+                    i - 1
+                } else {
+                    i
+                };
+                end.get_or_insert(start);
+                let target = s[i + 1..].trim_start_matches('>').trim_start();
+                let named = !target.is_empty() && !target.starts_with('&');
+                to_file |= fd != Some(b'2') && named && !target.starts_with("/dev/null");
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    end.filter(|_| to_file).map(|e| s[..e].trim_end())
+}
+
 /// Split `cd some/dir && cmd` into (`cd some/dir && `, `cmd`).
 fn split_cd_prefix(command: &str) -> (&str, &str) {
     if let Some(after_cd) = command.strip_prefix("cd ") {

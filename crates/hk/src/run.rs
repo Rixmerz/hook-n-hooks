@@ -63,8 +63,11 @@ pub fn compact(
     let specific =
         filter.and_then(|f| f.filter(&cleaned, exit, &cfg.limits).map(|t| (f.name(), t)));
     let (name, text) = match specific {
-        // A "summary" longer than the output itself is no summary.
-        Some((n, t)) if t.chars().count() < cleaned_trim.chars().count() => (n, t),
+        // A "summary" longer than the output itself is no summary. The output
+        // itself is an answer: the filter wants it shown whole.
+        Some((n, t)) if t == cleaned_trim || t.chars().count() < cleaned_trim.chars().count() => {
+            (n, t)
+        }
         _ => (generic::NAME, generic::filter(&cleaned, &cfg.limits)),
     };
     let changed = text != cleaned_trim || raw.trim_end() != cleaned_trim;
@@ -197,6 +200,9 @@ pub fn run(args: RunArgs) -> i32 {
     let _ = writeln!(stdout);
     let _ = stdout.flush();
 
+    if c.filter == crate::learn::RERUN_FILTER {
+        crate::session::note_run(&args.session, c.filter, &args.argv, now());
+    }
     // The log is kept even when nothing was hidden: its path was already printed.
     record(
         &args,

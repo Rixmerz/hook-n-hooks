@@ -4,13 +4,13 @@ expression: report
 ---
 used: git
 raw chars: 24457
-compact chars: 1230
+compact chars: 13110
 --- final output
 3 file(s) changed, +546 -1
  CONTRIBUTING.md | +98 -0
  README.md | +211 -1
  docs/ARCHITECTURE.md | +237 -0
---- first 30 of 566 diff lines
+--- 300 of 566 diff lines
 diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
 new file mode 100644
 index 0000000..60ecf89
@@ -41,13 +41,285 @@ index 0000000..60ecf89
 +   save both outputs with stderr merged and colours off:
 +
 +   ```sh
-[hk] ... 536 more diff lines in the full log
++   NO_COLOR=1 mytool test > crates/hk/tests/fixtures/mytool/pass.txt 2>&1
++   NO_COLOR=1 mytool test > crates/hk/tests/fixtures/mytool/fail.txt 2>&1
++   ```
++
++   Replace personal paths (`/home/you/...`) with `/work`, and remove tokens and
++   hostnames. Do not hand-edit anything else. Fixtures are stored byte-exact
++   (see `.gitattributes`).
++
++2. **Write the module** `crates/hk/src/filters/mytool.rs`:
++
++   ```rust
++   use super::{Cmd, Filter};
++   use crate::config::Limits;
++
++   pub struct MyTool;
++
++   impl Filter for MyTool {
++       fn name(&self) -> &'static str { "mytool" }
++
++       fn detect(&self, cmd: &Cmd) -> bool {
++           cmd.program == "mytool" && cmd.subcommand() == Some("test")
++       }
++
++       fn filter(&self, output: &str, exit: i32, limits: &Limits) -> Option<String> {
++           // `output` is already ANSI-stripped with CRLF normalised.
++           // Return None if you do not recognise it.
++           todo!()
++       }
++   }
++   ```
++
++   Conventions: on success, print one line (`✓ N passed`). On failure, print a
++   `✗` summary line, then one `FAIL <name>` block per failure, with at most
++   `limits.stack_lines` indented lines. Cap lists at `limits.max_errors` with
++   `text::push_capped` (`+N more`).
++
++3. **Register it.** Add `pub mod mytool;` and `&mytool::MyTool` to `registry()`
++   in `crates/hk/src/filters/mod.rs`. Add a line to the
++   `registry_routes_commands` test.
++
++4. **Add the fixture cases** to `CASES` in `crates/hk/tests/fixtures.rs`. Each
++   case is the fixture directory, the case name, the command line that
++   produced it, and its exit code.
++
++5. **Review the snapshots:**
++
++   ```sh
++   cargo test               # new snapshots are written as .snap.new
++   cargo insta review       # or: INSTA_UPDATE=always cargo test
++   ```
++
++   Read each snapshot. Would you be able to fix the failure from the compact
++   output alone? If not, keep more lines.
++
++6. Update the filter table in `README.md` and add a line to `CHANGELOG.md`
++   under `Unreleased`.
++
++## Before opening a PR
++
++```sh
++cargo fmt --all
++cargo clippy --workspace --all-targets -- -D warnings
++cargo test --workspace
++```
++
++CI runs these on Linux, macOS and Windows.
++
++## Releasing (maintainers)
++
++1. Bump the version in `Cargo.toml`, `.claude-plugin/plugin.json` and `bin/hk`
+[hk] ... 4 more diff lines of CONTRIBUTING.md in the full log
+diff --git a/README.md b/README.md
+index 15953dc..700dfe8 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,213 @@
+ # hook-n-hooks
+
+-Token-saving hooks for Claude Code. Work in progress.
++Token-saving hooks for Claude Code. `hook-n-hooks` is a Claude Code plugin
++backed by one small Rust binary, `hk`. It cuts the tokens Claude spends reading
++test runs, build errors and package installs. It formats the files Claude edits,
++and it gives Claude a compact map of the repository at session start. It does
++not block anything: blocking and safety are what Claude Code's own permission
++modes are for.
++
++Nothing is hidden without a trace. Whenever output is compacted, the first line
++Claude sees is the path to the full log on your disk. There is no telemetry, and
++stats stay on your machine.
++
++## What it saves
++
++| Hook | What it does |
++| --- | --- |
++| **PreToolUse (Bash)** | Rewrites a known command to `hk run -- <cmd>`. `hk run` runs it, saves the full log and prints a compact result. The exit code is kept exactly. |
++| **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome or prettier/eslint, if installed. It reports only the issues it could not fix. |
++| **SessionStart** | Adds a repo map: a 2-level tree, the detected stack, and the resolved build/test/lint commands. |
++
++The Bash filters:
++
++| Filter | Commands | On success | On failure |
++| --- | --- | --- | --- |
++| `cargo_test` | `cargo test` | `✓ 342 passed` | each failing test, its panic location and assertion |
++| `pytest` | `pytest`, `python -m pytest`, `uv run pytest` | `✓ 2 passed` | each failing test, `>`/`E` lines, `file:line` |
++| `js_test` | `vitest run`, `jest`, `npm/pnpm/yarn test` | `✓ 1 passed` | test name, assertion, diff, first stack frame |
++| `go_test` | `go test` | `✓ 3 package(s) ok` | `--- FAIL` names plus `t.Errorf` lines |
++| `deno_bun_test` | `deno test`, `bun test` | `✓ 1 passed` | test name, error, diff, location |
++| `build` | `cargo build/check/clippy`, `tsc`, `go build/vet` | `✓ build ok` | one `file:line: msg` per diagnostic, de-duplicated, max 20 + `+N more` |
++| `install` | `npm/pnpm/yarn/bun install`, `cargo fetch`, `pip`, `uv`, `poetry` | the result lines | errors kept; progress bars and deprecation noise dropped |
++| `generic` | fallback, or commands listed in `rewrite.generic_commands` | output unchanged if short | head 30 + tail 30 lines |
++
++ANSI colours are always stripped. If a filter does not recognise an output, the
++generic filter is used instead. A "summary" that would be longer than the
++original output is never used.
++
++### Before and after
++
++These numbers come from the snapshot tests over real captured outputs
++(`crates/hk/tests/snapshots/`). Tokens are estimated as characters / 4.
++
++`cargo test` with two failing tests: 909 chars (~227 tokens) become 250 chars
++(~62 tokens), plus the log line.
++
++```
++running 4 tests
++test tests::fails_one ... FAILED
++test tests::adds_neg ... ok
++...
++---- tests::fails_one stdout ----
++
++thread 'tests::fails_one' (12345) panicked at src/lib.rs:7:30:
++assertion `left == right` failed: math is broken
++  left: 4
++ right: 5
++note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
++...
++test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
++```
++
++becomes
++
++```
++[hk] log: ~/.local/share/hk/logs/1795487589516338550-1540218-cargo_test.log
++✗ 2 failed, 2 passed
++FAIL tests::fails_one
++  panicked at src/lib.rs:7:30:
++  assertion `left == right` failed: math is broken
++  left: 4
++  right: 5
++FAIL tests::panics
++  panicked at src/lib.rs:8:62:
++  index out of bounds: the len is 0 but the index is 3
++```
++
++More examples from the fixtures:
++
++| Fixture | Raw chars | Compact chars |
++| --- | ---: | ---: |
++| `cargo test`, passing | 663 | 10 |
++| `pytest`, passing | 369 | 10 |
++| `pytest`, 1 failure | 810 | 163 |
++| `cargo build`, 3 errors | 1249 | 168 |
++| `vitest run`, 1 failure | 726 | 183 |
++| `pnpm install` with progress bars | 1519 | 136 |
++
++The log line adds about 80 characters to every wrapped command. Real projects
++produce far longer outputs than these small fixtures, so the savings grow with
++the size of the suite. Run `hk stats` to see your own numbers.
++
++## Install
++
+[hk] ... 119 more diff lines of README.md in the full log
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+new file mode 100644
+index 0000000..b706182
+--- /dev/null
++++ b/docs/ARCHITECTURE.md
+@@ -0,0 +1,237 @@
++# Architecture
++
++`hook-n-hooks` is a Claude Code plugin made of two parts. One is a few JSON
++manifests. The other is a single Rust binary, `hk`, that every hook calls. The
++binary parses JSON in-process and never spawns `jq`, `grep` or a shell to make
++its decisions. A hook invocation takes about 1 ms plus process start-up.
++
++```
++.claude-plugin/plugin.json       plugin manifest
++.claude-plugin/marketplace.json  this repo is also its own marketplace
++hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit)
++bin/hk                           POSIX sh launcher: find or download the binary, then exec it
++crates/hk/                       the binary
++  src/filters/                   one module per tool family, plus the registry
++  src/run.rs                     `hk run`: execute, tee the log, compact, keep the exit code
++  src/hook.rs                    hook handlers (all fail open)
++  src/permissions.rs             mirrors the user's Bash rules for the original command
++  src/shell.rs                   conservative parsing of simple Bash commands
++  src/format.rs                  per-file format and autofix
++  src/repomap.rs, src/stack.rs   SessionStart map, stack detection
++  src/stats.rs, src/paths.rs     local stats and data directory
++  tests/fixtures/<tool>/         real captured outputs
++  tests/snapshots/               insta snapshots of the compacted outputs
++```
++
++## What the docs say (verified)
++
++The design rests on the official documentation, read on 2026-11-23 at
++<https://code.claude.com/docs/en/hooks> (docs.claude.com redirects there),
++<https://code.claude.com/docs/en/plugins-reference> and
++<https://code.claude.com/docs/en/plugin-marketplaces>.
++
++Not everything was read. The last ~14k characters of the hooks page were not,
++and neither was the separate marketplace-reference page (the full `owner` and
++`source` schemas). Anything below that relies on those parts is marked
++*unverified*.
++
++### PreToolUse
++
++- Output: `hookSpecificOutput` with `hookEventName: "PreToolUse"`,
++  `permissionDecision` (`allow|deny|ask|defer`), `permissionDecisionReason`,
++  `updatedInput` and `additionalContext`.
++- **`updatedInput` exists, and it replaces the whole input object.** For Bash we
++  therefore copy every field (`command`, `description`, `timeout`,
++  `run_in_background`) and change only `command`.
++- `permissionDecision` is not required alongside `updatedInput`.
++- **Permission rules are evaluated against the input the hook returns.** We
++  checked this end to end with `claude -p --plugin-dir`. With
++  `--allowedTools 'Bash(cargo test:*)'`, the rewritten command was refused with
++  "This command requires approval". The same run with a project
++  `allow: ["Bash(cargo test:*)"]` succeeded, because `hk` restated the allow.
++  Auto mode accepted the rewritten command. See [Permissions](#permissions).
++- Exit code 2 blocks the tool call. `hk` never exits 2.
++
++### PostToolUse
++
++- Top level: `decision: "block"` and `reason`.
++  `hookSpecificOutput.additionalContext` is also available.
++- `updatedToolOutput` exists (and is preferred over `updatedMCPToolOutput`). It
++  can replace what Claude sees from a built-in tool, after the tool has run.
++- **A failed tool call fires `PostToolUseFailure`, which cannot rewrite
++  results.** A Bash command that exits non-zero is the case where compaction
++  saves the most, so rewriting output in PostToolUse would miss exactly that
++  case. That is why Bash compaction rewrites the command in PreToolUse
++  (`hk run -- <cmd>`) instead.
++- For Edit/Write we only add `additionalContext`.
++
++### SessionStart
++
++- Claude Code adds a SessionStart hook's plain-text stdout to Claude's context.
++  `hookSpecificOutput.additionalContext` also works. `hk` prints plain text.
++- Each field is capped at 10,000 characters. The map is capped at 4,000.
++
++### Input
++
++- Common fields: `session_id`, `transcript_path`, `cwd`, `permission_mode`,
++  `hook_event_name`. Tool events add `tool_name`, `tool_input` and
++  `tool_use_id`. PostToolUse adds `tool_response`.
++- Command hooks must print only the JSON object on stdout.
++
++### Plugins
++
++- `.claude-plugin/plugin.json` requires only `name`. `hooks/hooks.json` needs
++  the top-level `"hooks"` wrapper.
++- `${CLAUDE_PLUGIN_ROOT}` is the installed plugin directory, which changes on
++  update. `${CLAUDE_PLUGIN_DATA}` is `~/.claude/plugins/data/<id>/`, which
++  survives updates and is removed on uninstall. Both are also set as environment
++  variables for hook processes.
++- On Windows, shell-form hook commands run through Git Bash, or through
++  PowerShell when Git Bash is missing. Without Git Bash the Bash tool is not
++  registered.
++- Marketplace: `.claude-plugin/marketplace.json` with `name`, `owner` and
++  `plugins[]` (`name`, `source`). A relative `source` is resolved from the
++  marketplace root. `claude plugin validate .` passes on this repository.
+[hk] ... 143 more diff lines of docs/ARCHITECTURE.md in the full log
 --- git filter output
 3 file(s) changed, +546 -1
  CONTRIBUTING.md | +98 -0
  README.md | +211 -1
  docs/ARCHITECTURE.md | +237 -0
---- first 30 of 566 diff lines
+--- 300 of 566 diff lines
 diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
 new file mode 100644
 index 0000000..60ecf89
@@ -78,4 +350,276 @@ index 0000000..60ecf89
 +   save both outputs with stderr merged and colours off:
 +
 +   ```sh
-[hk] ... 536 more diff lines in the full log
++   NO_COLOR=1 mytool test > crates/hk/tests/fixtures/mytool/pass.txt 2>&1
++   NO_COLOR=1 mytool test > crates/hk/tests/fixtures/mytool/fail.txt 2>&1
++   ```
++
++   Replace personal paths (`/home/you/...`) with `/work`, and remove tokens and
++   hostnames. Do not hand-edit anything else. Fixtures are stored byte-exact
++   (see `.gitattributes`).
++
++2. **Write the module** `crates/hk/src/filters/mytool.rs`:
++
++   ```rust
++   use super::{Cmd, Filter};
++   use crate::config::Limits;
++
++   pub struct MyTool;
++
++   impl Filter for MyTool {
++       fn name(&self) -> &'static str { "mytool" }
++
++       fn detect(&self, cmd: &Cmd) -> bool {
++           cmd.program == "mytool" && cmd.subcommand() == Some("test")
++       }
++
++       fn filter(&self, output: &str, exit: i32, limits: &Limits) -> Option<String> {
++           // `output` is already ANSI-stripped with CRLF normalised.
++           // Return None if you do not recognise it.
++           todo!()
++       }
++   }
++   ```
++
++   Conventions: on success, print one line (`✓ N passed`). On failure, print a
++   `✗` summary line, then one `FAIL <name>` block per failure, with at most
++   `limits.stack_lines` indented lines. Cap lists at `limits.max_errors` with
++   `text::push_capped` (`+N more`).
++
++3. **Register it.** Add `pub mod mytool;` and `&mytool::MyTool` to `registry()`
++   in `crates/hk/src/filters/mod.rs`. Add a line to the
++   `registry_routes_commands` test.
++
++4. **Add the fixture cases** to `CASES` in `crates/hk/tests/fixtures.rs`. Each
++   case is the fixture directory, the case name, the command line that
++   produced it, and its exit code.
++
++5. **Review the snapshots:**
++
++   ```sh
++   cargo test               # new snapshots are written as .snap.new
++   cargo insta review       # or: INSTA_UPDATE=always cargo test
++   ```
++
++   Read each snapshot. Would you be able to fix the failure from the compact
++   output alone? If not, keep more lines.
++
++6. Update the filter table in `README.md` and add a line to `CHANGELOG.md`
++   under `Unreleased`.
++
++## Before opening a PR
++
++```sh
++cargo fmt --all
++cargo clippy --workspace --all-targets -- -D warnings
++cargo test --workspace
++```
++
++CI runs these on Linux, macOS and Windows.
++
++## Releasing (maintainers)
++
++1. Bump the version in `Cargo.toml`, `.claude-plugin/plugin.json` and `bin/hk`
+[hk] ... 4 more diff lines of CONTRIBUTING.md in the full log
+diff --git a/README.md b/README.md
+index 15953dc..700dfe8 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,213 @@
+ # hook-n-hooks
+
+-Token-saving hooks for Claude Code. Work in progress.
++Token-saving hooks for Claude Code. `hook-n-hooks` is a Claude Code plugin
++backed by one small Rust binary, `hk`. It cuts the tokens Claude spends reading
++test runs, build errors and package installs. It formats the files Claude edits,
++and it gives Claude a compact map of the repository at session start. It does
++not block anything: blocking and safety are what Claude Code's own permission
++modes are for.
++
++Nothing is hidden without a trace. Whenever output is compacted, the first line
++Claude sees is the path to the full log on your disk. There is no telemetry, and
++stats stay on your machine.
++
++## What it saves
++
++| Hook | What it does |
++| --- | --- |
++| **PreToolUse (Bash)** | Rewrites a known command to `hk run -- <cmd>`. `hk run` runs it, saves the full log and prints a compact result. The exit code is kept exactly. |
++| **PostToolUse (Edit/Write)** | Formats and autofixes **only the touched file** with rustfmt, gofmt, ruff, biome or prettier/eslint, if installed. It reports only the issues it could not fix. |
++| **SessionStart** | Adds a repo map: a 2-level tree, the detected stack, and the resolved build/test/lint commands. |
++
++The Bash filters:
++
++| Filter | Commands | On success | On failure |
++| --- | --- | --- | --- |
++| `cargo_test` | `cargo test` | `✓ 342 passed` | each failing test, its panic location and assertion |
++| `pytest` | `pytest`, `python -m pytest`, `uv run pytest` | `✓ 2 passed` | each failing test, `>`/`E` lines, `file:line` |
++| `js_test` | `vitest run`, `jest`, `npm/pnpm/yarn test` | `✓ 1 passed` | test name, assertion, diff, first stack frame |
++| `go_test` | `go test` | `✓ 3 package(s) ok` | `--- FAIL` names plus `t.Errorf` lines |
++| `deno_bun_test` | `deno test`, `bun test` | `✓ 1 passed` | test name, error, diff, location |
++| `build` | `cargo build/check/clippy`, `tsc`, `go build/vet` | `✓ build ok` | one `file:line: msg` per diagnostic, de-duplicated, max 20 + `+N more` |
++| `install` | `npm/pnpm/yarn/bun install`, `cargo fetch`, `pip`, `uv`, `poetry` | the result lines | errors kept; progress bars and deprecation noise dropped |
++| `generic` | fallback, or commands listed in `rewrite.generic_commands` | output unchanged if short | head 30 + tail 30 lines |
++
++ANSI colours are always stripped. If a filter does not recognise an output, the
++generic filter is used instead. A "summary" that would be longer than the
++original output is never used.
++
++### Before and after
++
++These numbers come from the snapshot tests over real captured outputs
++(`crates/hk/tests/snapshots/`). Tokens are estimated as characters / 4.
++
++`cargo test` with two failing tests: 909 chars (~227 tokens) become 250 chars
++(~62 tokens), plus the log line.
++
++```
++running 4 tests
++test tests::fails_one ... FAILED
++test tests::adds_neg ... ok
++...
++---- tests::fails_one stdout ----
++
++thread 'tests::fails_one' (12345) panicked at src/lib.rs:7:30:
++assertion `left == right` failed: math is broken
++  left: 4
++ right: 5
++note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
++...
++test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
++```
++
++becomes
++
++```
++[hk] log: ~/.local/share/hk/logs/1795487589516338550-1540218-cargo_test.log
++✗ 2 failed, 2 passed
++FAIL tests::fails_one
++  panicked at src/lib.rs:7:30:
++  assertion `left == right` failed: math is broken
++  left: 4
++  right: 5
++FAIL tests::panics
++  panicked at src/lib.rs:8:62:
++  index out of bounds: the len is 0 but the index is 3
++```
++
++More examples from the fixtures:
++
++| Fixture | Raw chars | Compact chars |
++| --- | ---: | ---: |
++| `cargo test`, passing | 663 | 10 |
++| `pytest`, passing | 369 | 10 |
++| `pytest`, 1 failure | 810 | 163 |
++| `cargo build`, 3 errors | 1249 | 168 |
++| `vitest run`, 1 failure | 726 | 183 |
++| `pnpm install` with progress bars | 1519 | 136 |
++
++The log line adds about 80 characters to every wrapped command. Real projects
++produce far longer outputs than these small fixtures, so the savings grow with
++the size of the suite. Run `hk stats` to see your own numbers.
++
++## Install
++
+[hk] ... 119 more diff lines of README.md in the full log
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+new file mode 100644
+index 0000000..b706182
+--- /dev/null
++++ b/docs/ARCHITECTURE.md
+@@ -0,0 +1,237 @@
++# Architecture
++
++`hook-n-hooks` is a Claude Code plugin made of two parts. One is a few JSON
++manifests. The other is a single Rust binary, `hk`, that every hook calls. The
++binary parses JSON in-process and never spawns `jq`, `grep` or a shell to make
++its decisions. A hook invocation takes about 1 ms plus process start-up.
++
++```
++.claude-plugin/plugin.json       plugin manifest
++.claude-plugin/marketplace.json  this repo is also its own marketplace
++hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit)
++bin/hk                           POSIX sh launcher: find or download the binary, then exec it
++crates/hk/                       the binary
++  src/filters/                   one module per tool family, plus the registry
++  src/run.rs                     `hk run`: execute, tee the log, compact, keep the exit code
++  src/hook.rs                    hook handlers (all fail open)
++  src/permissions.rs             mirrors the user's Bash rules for the original command
++  src/shell.rs                   conservative parsing of simple Bash commands
++  src/format.rs                  per-file format and autofix
++  src/repomap.rs, src/stack.rs   SessionStart map, stack detection
++  src/stats.rs, src/paths.rs     local stats and data directory
++  tests/fixtures/<tool>/         real captured outputs
++  tests/snapshots/               insta snapshots of the compacted outputs
++```
++
++## What the docs say (verified)
++
++The design rests on the official documentation, read on 2026-11-23 at
++<https://code.claude.com/docs/en/hooks> (docs.claude.com redirects there),
++<https://code.claude.com/docs/en/plugins-reference> and
++<https://code.claude.com/docs/en/plugin-marketplaces>.
++
++Not everything was read. The last ~14k characters of the hooks page were not,
++and neither was the separate marketplace-reference page (the full `owner` and
++`source` schemas). Anything below that relies on those parts is marked
++*unverified*.
++
++### PreToolUse
++
++- Output: `hookSpecificOutput` with `hookEventName: "PreToolUse"`,
++  `permissionDecision` (`allow|deny|ask|defer`), `permissionDecisionReason`,
++  `updatedInput` and `additionalContext`.
++- **`updatedInput` exists, and it replaces the whole input object.** For Bash we
++  therefore copy every field (`command`, `description`, `timeout`,
++  `run_in_background`) and change only `command`.
++- `permissionDecision` is not required alongside `updatedInput`.
++- **Permission rules are evaluated against the input the hook returns.** We
++  checked this end to end with `claude -p --plugin-dir`. With
++  `--allowedTools 'Bash(cargo test:*)'`, the rewritten command was refused with
++  "This command requires approval". The same run with a project
++  `allow: ["Bash(cargo test:*)"]` succeeded, because `hk` restated the allow.
++  Auto mode accepted the rewritten command. See [Permissions](#permissions).
++- Exit code 2 blocks the tool call. `hk` never exits 2.
++
++### PostToolUse
++
++- Top level: `decision: "block"` and `reason`.
++  `hookSpecificOutput.additionalContext` is also available.
++- `updatedToolOutput` exists (and is preferred over `updatedMCPToolOutput`). It
++  can replace what Claude sees from a built-in tool, after the tool has run.
++- **A failed tool call fires `PostToolUseFailure`, which cannot rewrite
++  results.** A Bash command that exits non-zero is the case where compaction
++  saves the most, so rewriting output in PostToolUse would miss exactly that
++  case. That is why Bash compaction rewrites the command in PreToolUse
++  (`hk run -- <cmd>`) instead.
++- For Edit/Write we only add `additionalContext`.
++
++### SessionStart
++
++- Claude Code adds a SessionStart hook's plain-text stdout to Claude's context.
++  `hookSpecificOutput.additionalContext` also works. `hk` prints plain text.
++- Each field is capped at 10,000 characters. The map is capped at 4,000.
++
++### Input
++
++- Common fields: `session_id`, `transcript_path`, `cwd`, `permission_mode`,
++  `hook_event_name`. Tool events add `tool_name`, `tool_input` and
++  `tool_use_id`. PostToolUse adds `tool_response`.
++- Command hooks must print only the JSON object on stdout.
++
++### Plugins
++
++- `.claude-plugin/plugin.json` requires only `name`. `hooks/hooks.json` needs
++  the top-level `"hooks"` wrapper.
++- `${CLAUDE_PLUGIN_ROOT}` is the installed plugin directory, which changes on
++  update. `${CLAUDE_PLUGIN_DATA}` is `~/.claude/plugins/data/<id>/`, which
++  survives updates and is removed on uninstall. Both are also set as environment
++  variables for hook processes.
++- On Windows, shell-form hook commands run through Git Bash, or through
++  PowerShell when Git Bash is missing. Without Git Bash the Bash tool is not
++  registered.
++- Marketplace: `.claude-plugin/marketplace.json` with `name`, `owner` and
++  `plugins[]` (`name`, `source`). A relative `source` is resolved from the
++  marketplace root. `claude plugin validate .` passes on this repository.
+[hk] ... 143 more diff lines of docs/ARCHITECTURE.md in the full log

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `git diff` and `git show`: a diff of up to `limits.diff_lines` (300 by default) is shown whole. A longer one shows the start of every file, short files whole, instead of the first 30 lines of the first file, and says how many lines of each file it hides.
+- `hk rereads` also counts a compacted `git diff`, `git show` or `git log` run again into a file. It reported 0% while agents got past the summary that way.
+- A one or two word reply to a question Claude just asked ("AGPL") is no longer recorded as a request.
+
+### Fixed
+
+- A session keeps the request ledger of the project it started in when its shell moves to another folder. Before, `hk requests done 24` run from another repository answered "no request #24", and later prompts went to that repository's ledger. `hk requests --here` uses the current project.
+
 ## [1.18.0] - 2026-12-21
 
 ### Added
