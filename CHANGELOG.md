@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-22
+
 ### Changed
 
 - `git diff` and `git show`: a diff of up to `limits.diff_lines` (300 by default) is shown whole. A longer one shows the start of every file, short files whole, instead of the first 30 lines of the first file, and says how many lines of each file it hides.
