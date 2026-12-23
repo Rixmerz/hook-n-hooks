@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn shrinks_large_text_keeping_shape() {
         let dir = std::env::temp_dir().join(format!("hk-mcp-{}", std::process::id()));
-        std::env::set_var("HK_DATA_DIR", &dir);
+        crate::paths::test_dir::set(&dir);
         let big: Vec<Value> = (0..2000).map(|i| json!({"id": i, "v": "x"})).collect();
         let text = serde_json::to_string(&big).unwrap();
         let input = json!({
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn images_are_never_cut() {
         let dir = std::env::temp_dir().join(format!("hk-mcp-img-{}", std::process::id()));
-        std::env::set_var("HK_DATA_DIR", &dir);
+        crate::paths::test_dir::set(&dir);
         let png = "iVBORw0KGgo".repeat(3000);
         let image = json!({"type": "image", "source": {"type": "base64", "data": png}});
         let page = |text: &str| {
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn per_tool_rules_override_defaults() {
         let dir = std::env::temp_dir().join(format!("hk-mcp-rules-{}", std::process::id()));
-        std::env::set_var("HK_DATA_DIR", &dir);
+        crate::paths::test_dir::set(&dir);
         let cfg = Config::parse(
             r#"
 [[mcp.tools]]
