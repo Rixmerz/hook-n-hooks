@@ -245,9 +245,9 @@ against your own rules in `~/.claude/settings.json`, `.claude/settings.json`,
   this, set `rewrite.unapproved = "rewrite"`.
 
 Rules given with `--allowedTools` are not read: such a command is only left
-unwrapped. On Windows a hook cannot see how Claude Code was started, so a
-command denied only on the command line may be rewritten there; put the rule in
-a settings file.
+unwrapped. `--disallowedTools` and the `deny` and `ask` rules in `--settings` are
+read from the process that started the hook, and such a command is never
+rewritten.
 
 ## MCP results
 

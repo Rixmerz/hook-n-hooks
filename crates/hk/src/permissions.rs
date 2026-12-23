@@ -26,10 +26,6 @@
 //!   about it, so it is read from the arguments of the `claude` process above
 //!   hk. Only its `deny` and `ask` rules are used. When a `--settings` value
 //!   cannot be read, hk leaves every command alone.
-//!
-//! What stays out of reach: on Windows the arguments of another process are
-//! not read, so there a deny rule passed only on the command line does not
-//! stop an `allow` rule in a settings file. Put such rules in a settings file.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -118,7 +114,7 @@ fn read_json(f: &Path) -> Option<Value> {
 fn claude_arguments() -> Vec<String> {
     let mut found = Vec::new();
     let mut pid = std::process::id();
-    let table = if cfg!(target_os = "linux") {
+    let table = if cfg!(any(target_os = "linux", windows)) {
         Vec::new()
     } else {
         ps_table()
@@ -138,6 +134,10 @@ fn claude_arguments() -> Vec<String> {
 
 /// Parent and arguments of `pid`.
 fn process(pid: u32, table: &[(u32, u32, String)]) -> Option<(u32, String)> {
+    #[cfg(windows)]
+    if let Some((parent, line)) = windows::process(pid) {
+        return Some((parent, split_windows(&line).join(" ")));
+    }
     if cfg!(target_os = "linux") {
         // `pid (name) state ppid ...`: the name may hold spaces and brackets.
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -152,10 +152,142 @@ fn process(pid: u32, table: &[(u32, u32, String)]) -> Option<(u32, String)> {
         .map(|(_, parent, args)| (*parent, args.clone()))
 }
 
-fn ps_table() -> Vec<(u32, u32, String)> {
-    if cfg!(windows) {
-        return Vec::new();
+/// The arguments in a Windows command line, which is one string there: quotes
+/// group, `\"` is a quote, and backslashes count only before one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_windows(line: &str) -> Vec<String> {
+    let (mut args, mut arg) = (Vec::new(), String::new());
+    let (mut quoted, mut started, mut slashes) = (false, false, 0);
+    for c in line.chars() {
+        if c == '\\' {
+            slashes += 1;
+            started = true;
+            continue;
+        }
+        let escaped = c == '"' && slashes % 2 == 1;
+        let kept = if c == '"' { slashes / 2 } else { slashes };
+        arg.extend(std::iter::repeat_n('\\', kept));
+        slashes = 0;
+        match c {
+            '"' if !escaped => {
+                quoted = !quoted;
+                started = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut arg));
+                    started = false;
+                }
+            }
+            _ => {
+                arg.push(c);
+                started = true;
+            }
+        }
     }
+    arg.extend(std::iter::repeat_n('\\', slashes));
+    if started {
+        args.push(arg);
+    }
+    args
+}
+
+/// Parent and command line of another process, from the system itself: asking
+/// PowerShell takes longer than the rest of the hook.
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const BASIC_INFORMATION: u32 = 0;
+    const COMMAND_LINE_INFORMATION: u32 = 60;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process: *mut c_void,
+            class: u32,
+            out: *mut c_void,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    /// `UNICODE_STRING`; the text follows it in the same buffer.
+    #[repr(C)]
+    struct Text {
+        bytes: u16,
+        capacity: u16,
+        at: *const u16,
+    }
+
+    pub(super) fn process(pid: u32) -> Option<(u32, String)> {
+        // SAFETY: plain call; a null handle is checked and the handle closed.
+        let handle = unsafe { OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let found = read(handle);
+        // SAFETY: `handle` came from `OpenProcess` and is not used after this.
+        unsafe { CloseHandle(handle) };
+        found
+    }
+
+    fn read(handle: *mut c_void) -> Option<(u32, String)> {
+        // PROCESS_BASIC_INFORMATION is six pointer-sized fields; the last one
+        // is the parent's id.
+        let mut basic = [0usize; 6];
+        let size = std::mem::size_of_val(&basic) as u32;
+        // SAFETY: `basic` is writable for `size` bytes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                BASIC_INFORMATION,
+                basic.as_mut_ptr().cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // A command line is at most 32,767 characters. usize keeps it aligned.
+        let mut buf = vec![0usize; 70_000 / std::mem::size_of::<usize>()];
+        let size = std::mem::size_of_val(buf.as_slice()) as u32;
+        // SAFETY: `buf` is writable for `size` bytes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // SAFETY: on success `buf` starts with a `UNICODE_STRING`, it is
+        // aligned for one, and any bit pattern is a valid one.
+        let text = unsafe { &*buf.as_ptr().cast::<Text>() };
+        if text.at.is_null() {
+            return Some((basic[5] as u32, String::new()));
+        }
+        // SAFETY: the system set `at` to `bytes` bytes of UTF-16 in `buf`,
+        // which is alive and not written to here.
+        let line = unsafe { std::slice::from_raw_parts(text.at, usize::from(text.bytes) / 2) };
+        Some((basic[5] as u32, String::from_utf16_lossy(line)))
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn ps_table() -> Vec<(u32, u32, String)> {
     let mut c = std::process::Command::new("ps");
     c.args(["-axww", "-o", "pid=,ppid=,args="]);
     let Some(o) = crate::proc::output(c, None, std::time::Duration::from_secs(2)) else {
@@ -356,6 +488,28 @@ mod tests {
             ask: v(ask),
             hidden: false,
         }
+    }
+
+    #[test]
+    fn reads_the_arguments_of_the_processes_above() {
+        let found = claude_arguments();
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(found[0].contains(&me), "{found:?}");
+        assert!(found.len() > 1 && !found[1].is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn splits_a_windows_command_line() {
+        let line = r#""C:\Program Files\claude.exe" -p "say \"hi\"" --disallowedTools "Bash(npm install:*)" --settings "{\"permissions\":{\"deny\":[\"Bash(git push:*)\"]}}" "C:\dir\\" "" a\b"#;
+        let args = split_windows(line);
+        assert_eq!(args[0], r"C:\Program Files\claude.exe");
+        assert_eq!(args[2], r#"say "hi""#);
+        assert_eq!(args[7..], [r"C:\dir\", "", r"a\b"]);
+        let mut r = Rules::default();
+        r.add_command_line(&[args.join(" ")]);
+        assert_eq!(r.deny, ["Bash(npm install:*)", "Bash(git push:*)"]);
+        assert!(!r.hidden);
     }
 
     #[test]
