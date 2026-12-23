@@ -11,22 +11,6 @@
 
 use std::path::PathBuf;
 
-/// A data directory for one test's thread: the environment is shared by every
-/// test in the process, so setting `HK_DATA_DIR` there moves the others' too.
-#[cfg(test)]
-pub(crate) mod test_dir {
-    use std::{cell::RefCell, path::PathBuf};
-    thread_local!(static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
-
-    pub(crate) fn set(dir: &std::path::Path) {
-        DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
-    }
-
-    pub(super) fn get() -> Option<PathBuf> {
-        DIR.with(|d| d.borrow().clone())
-    }
-}
-
 pub fn data_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(d) = test_dir::get() {
@@ -149,4 +133,20 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A data directory for one test's thread: the environment is shared by every
+/// test in the process, so setting `HK_DATA_DIR` there moves the others' too.
+#[cfg(test)]
+pub(crate) mod test_dir {
+    use std::{cell::RefCell, path::PathBuf};
+    thread_local!(static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+
+    pub(crate) fn set(dir: &std::path::Path) {
+        DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+    }
+
+    pub(super) fn get() -> Option<PathBuf> {
+        DIR.with(|d| d.borrow().clone())
+    }
 }
