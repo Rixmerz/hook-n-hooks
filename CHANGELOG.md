@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-23
+
 ### Added
 
 - Files written by a shell command (`sed -i`, a redirection, a script) are checked like edited ones, formatted when new, and Claude gets the path-scoped rules they match, which Claude Code loads only for its own tools (`[shell_edits]`, `[rules]`, `hk rules [FILE]`, a new `InstructionsLoaded` hook). NotebookEdit is handled like Edit.
