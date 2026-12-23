@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `verify.commands` and `verify.also` of a project's `hk.toml`, and the `allow` rules of its settings, count only in a folder trusted in Claude Code. Before, opening a stranger's repository was enough for its commands to run at the first Stop.
 - `deny` rules from managed settings, `--disallowedTools` and `--settings` keep a command from being rewritten.
 - Private keys are masked whole, not only their first line; JWTs and `--password value` are masked too. Every file in the data directory is `0600`.
+- `serde_json` updated past three published vulnerabilities, among them a stack overflow on deeply nested input.
 
 ### Fixed
 
