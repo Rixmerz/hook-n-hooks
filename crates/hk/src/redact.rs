@@ -54,7 +54,48 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=')
 }
 
-/// Mask every secret shape found in `line`.
+/// A key block longer than this many lines is no key: stop masking.
+const MAX_KEY_LINES: usize = 200;
+
+/// Masks a text line by line, private key blocks included: only their first
+/// and last lines say what they are, so the ones between need the state.
+#[derive(Debug, Default)]
+pub struct Masker {
+    /// Lines seen since the `BEGIN` of an open private key block.
+    in_key: Option<usize>,
+}
+
+impl Masker {
+    pub fn line(&mut self, l: &str) -> String {
+        let begins = l
+            .rfind("-----BEGIN")
+            .is_some_and(|i| l[i..].contains("PRIVATE KEY-----") && !l[i..].contains("-----END"));
+        if let Some(n) = self.in_key {
+            let ends = l.contains("-----END");
+            self.in_key = (!ends && n < MAX_KEY_LINES).then_some(n + 1);
+            if begins {
+                self.in_key = Some(0);
+            }
+            return format!("[hk] {MASK} (private key material)");
+        }
+        if begins {
+            self.in_key = Some(0);
+        }
+        line(l)
+    }
+}
+
+/// Mask a whole text, keeping its line breaks.
+pub fn text(s: &str) -> String {
+    let mut m = Masker::default();
+    s.split('\n')
+        .map(|l| m.line(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Mask every secret shape found in `line`. For text of several lines use
+/// [`text`] or [`Masker`].
 pub fn line(line: &str) -> String {
     if line.contains("PRIVATE KEY-----") || line.contains("-----BEGIN") {
         return format!("[hk] {MASK} (private key material)");
@@ -62,6 +103,8 @@ pub fn line(line: &str) -> String {
     let s = bearer(line);
     let s = url_credentials(&s);
     let s = prefixed_tokens(&s);
+    let s = jwt(&s);
+    let s = flag_values(&s);
     key_values(&s)
 }
 
@@ -139,6 +182,53 @@ fn prefixed_tokens(s: &str) -> String {
     out
 }
 
+/// A JSON Web Token: `eyJ...` with two dots.
+fn jwt(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("eyJ") {
+        let body = &rest[at..];
+        let end = body
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=')))
+            .unwrap_or(body.len());
+        let own = !rest[..at].ends_with(is_token_char) || rest[..at].ends_with('=');
+        out.push_str(&rest[..at]);
+        if own && end >= 20 && body[..end].matches('.').count() >= 2 {
+            out.push_str("eyJ");
+            out.push_str(MASK);
+        } else {
+            out.push_str(&body[..end]);
+        }
+        rest = &body[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `--password x`, `--api-key x`: an option whose name ends in a secret key
+/// and whose value is the next word.
+fn flag_values(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut mask_next = false;
+    for word in s.split_inclusive(' ') {
+        let bare = word.trim_end_matches(' ');
+        let value = !bare.is_empty() && !bare.starts_with('-');
+        if mask_next && value {
+            out.push_str(MASK);
+            out.push_str(&word[bare.len()..]);
+            mask_next = false;
+            continue;
+        }
+        if !bare.is_empty() {
+            let name = bare.strip_prefix("--").unwrap_or("").to_ascii_lowercase();
+            // `--token-file x` names a file, not a secret.
+            mask_next = SECRET_KEYS.iter().any(|k| name.ends_with(k));
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 /// `PASSWORD=x`, `api_key: x`, `"token": "x"` (case-insensitive key match).
 fn key_values(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
@@ -206,6 +296,45 @@ mod tests {
             r#"{"api_key": "***"}"#
         );
         assert!(line("-----BEGIN OPENSSH PRIVATE KEY-----").contains("private key"));
+    }
+
+    #[test]
+    fn masks_private_key_blocks_whole() {
+        let key =
+            "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\nxyz==\n-----END RSA PRIVATE KEY-----\nb";
+        let got = super::text(key);
+        assert!(!got.contains("MIIE") && !got.contains("xyz"), "{got}");
+        assert!(got.starts_with("a\n") && got.ends_with("\nb"), "{got}");
+        // A certificate is public, and an unfinished block ends some time.
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIDpublic\n-----END CERTIFICATE-----";
+        assert!(super::text(cert).contains("MIIDpublic"));
+        let open = format!("-----BEGIN PRIVATE KEY-----\n{}end", "x\n".repeat(300));
+        assert!(super::text(&open).ends_with("end"));
+        // The whole key in one JSON string.
+        let one = r#"{"k":"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"}"#;
+        assert_eq!(
+            super::text(&format!("{one}\nnext")).lines().last(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn masks_tokens_and_option_values() {
+        assert_eq!(
+            line("cookie eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln end"),
+            "cookie eyJ*** end"
+        );
+        assert_eq!(
+            line("login --user me --password hunter2 --api-key abc -v"),
+            "login --user me --password *** --api-key *** -v"
+        );
+        for s in [
+            "--token-file ./t.txt",
+            "--password --stdin",
+            "eyJust a word",
+        ] {
+            assert_eq!(line(s), s);
+        }
     }
 
     #[test]

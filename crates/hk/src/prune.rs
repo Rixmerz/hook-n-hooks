@@ -166,7 +166,8 @@ fn set_in_map(doc: &mut Value, field: &str, name: &str, off_value: Value, off: b
 pub fn write_json(path: &Path, doc: &Value) -> Result<(), String> {
     let tmp = path.with_extension("json.hk-tmp");
     let body = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
+    crate::paths::write_private(&tmp, &(body + "\n"))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
@@ -248,7 +249,23 @@ impl Docs {
 
     fn save(&self) -> Result<(), String> {
         if self.claude_dirty {
-            write_json(&self.claude_path, &self.claude)?;
+            // Claude Code rewrites this file all the time: put this project's
+            // list in what it holds now, not in the copy read a moment ago.
+            let mut now = read_json(&self.claude_path)
+                .ok_or_else(|| format!("cannot read {}", self.claude_path.display()))?;
+            let list = self.claude["projects"][&self.key].get(DISABLED_MCP);
+            let entry = obj(obj(&mut now).entry("projects").or_insert(Value::Null))
+                .entry(self.key.clone())
+                .or_insert(Value::Null);
+            match list {
+                Some(l) => {
+                    obj(entry).insert(DISABLED_MCP.to_string(), l.clone());
+                }
+                None => {
+                    obj(entry).remove(DISABLED_MCP);
+                }
+            }
+            write_json(&self.claude_path, &now)?;
         }
         if self.local_dirty {
             if self.local_state == src::LocalFile::Exposed {

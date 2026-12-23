@@ -14,9 +14,22 @@
 //! - matches nothing: see `Rewrite::unapproved` in the config.
 //!
 //! Matching is deliberately stricter than Claude Code's: when in doubt a rule
-//! does not match "allow", so hk can never allow more than the user did.
-//! Rules passed on the command line (`--allowedTools`) and managed settings
-//! are not visible to hooks; they are not read.
+//! does not match "allow".
+//!
+//! Which rules count:
+//!
+//! - user settings (`$CLAUDE_CONFIG_DIR` or `~/.claude`) and managed settings:
+//!   always;
+//! - project settings: `deny` and `ask` always, `allow` only in a folder the
+//!   person trusted (see [`crate::trust`]), as Claude Code itself does;
+//! - the command line (`--disallowedTools`, `--settings`): hooks are not told
+//!   about it, so it is read from the arguments of the `claude` process above
+//!   hk. Only its `deny` and `ask` rules are used. When a `--settings` value
+//!   cannot be read, hk leaves every command alone.
+//!
+//! What stays out of reach: on Windows the arguments of another process are
+//! not read, so there a deny rule passed only on the command line does not
+//! stop an `allow` rule in a settings file. Put such rules in a settings file.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -26,6 +39,8 @@ pub struct Rules {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
+    /// Some rules exist that hk could not read: say nothing about any command.
+    pub hidden: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,46 +51,240 @@ pub enum Verdict {
     Unknown,
 }
 
-pub fn settings_files(cwd: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    if let Some(h) = home {
-        files.push(PathBuf::from(h).join(".claude").join("settings.json"));
-    }
+/// Every rule that applies to a session working in `cwd`.
+pub fn effective(cwd: &Path) -> Rules {
     let project = std::env::var_os("CLAUDE_PROJECT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.to_path_buf());
-    files.push(project.join(".claude").join("settings.json"));
-    files.push(project.join(".claude").join("settings.local.json"));
+    let mut r = from_files(
+        &crate::prune_sources::claude_dir().join("settings.json"),
+        &project,
+        crate::trust::trusted(&project),
+        &managed_files(),
+    );
+    r.add_command_line(&claude_arguments());
+    r
+}
+
+fn from_files(user: &Path, project: &Path, trusted: bool, managed: &[PathBuf]) -> Rules {
+    let mut r = Rules::default();
+    r.add_file(user, true);
+    for f in ["settings.json", "settings.local.json"] {
+        r.add_file(&project.join(".claude").join(f), trusted);
+    }
+    let mut only_managed = false;
+    let mut m = Rules::default();
+    for f in managed {
+        if let Some(v) = read_json(f) {
+            only_managed |= v["allowManagedPermissionRulesOnly"].as_bool() == Some(true);
+            m.add(&v, true);
+        }
+    }
+    if only_managed {
+        // The organisation's rules are the only ones that allow anything.
+        // The others' deny and ask rules are kept: they only make hk stand back.
+        r.allow.clear();
+    }
+    r.allow.extend(m.allow);
+    r.deny.extend(m.deny);
+    r.ask.extend(m.ask);
+    r
+}
+
+/// Managed settings: `managed-settings.json` and `managed-settings.d/*.json`
+/// in the system folder of each OS.
+fn managed_files() -> Vec<PathBuf> {
+    let dir = Path::new(if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    });
+    let mut files = vec![dir.join("managed-settings.json")];
+    if let Ok(rd) = std::fs::read_dir(dir.join("managed-settings.d")) {
+        files.extend(rd.flatten().map(|e| e.path()));
+    }
     files
 }
 
-pub fn load(files: &[PathBuf]) -> Rules {
-    let mut r = Rules::default();
-    for f in files {
-        let Ok(s) = std::fs::read_to_string(f) else {
-            continue;
+fn read_json(f: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()
+}
+
+/// The arguments of each process above this one, nearest first, joined with
+/// spaces: `ps` does not say where one ends, and none of what is looked for
+/// depends on it.
+fn claude_arguments() -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pid = std::process::id();
+    let table = if cfg!(target_os = "linux") {
+        Vec::new()
+    } else {
+        ps_table()
+    };
+    for _ in 0..16 {
+        let Some((parent, args)) = process(pid, &table) else {
+            break;
         };
-        let Ok(v) = serde_json::from_str::<Value>(&s) else {
+        found.push(args);
+        if parent <= 1 {
+            break;
+        }
+        pid = parent;
+    }
+    found
+}
+
+/// Parent and arguments of `pid`.
+fn process(pid: u32, table: &[(u32, u32, String)]) -> Option<(u32, String)> {
+    if cfg!(target_os = "linux") {
+        // `pid (name) state ppid ...`: the name may hold spaces and brackets.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args = String::from_utf8_lossy(&raw).replace('\0', " ");
+        return Some((ppid.parse().ok()?, args));
+    }
+    table
+        .iter()
+        .find(|(p, _, _)| *p == pid)
+        .map(|(_, parent, args)| (*parent, args.clone()))
+}
+
+fn ps_table() -> Vec<(u32, u32, String)> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let mut c = std::process::Command::new("ps");
+    c.args(["-axww", "-o", "pid=,ppid=,args="]);
+    let Some(o) = crate::proc::output(c, None, std::time::Duration::from_secs(2)) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (pid, rest) = l.trim_start().split_once(' ')?;
+            let (ppid, args) = rest.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, ppid.parse().ok()?, args.to_string()))
+        })
+        .collect()
+}
+
+/// The values of a flag in a joined command line: what follows each `--name`
+/// (or `--name=`) up to the next ` --`.
+fn flag_values<'a>(line: &'a str, names: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for name in names {
+        for (at, _) in line.match_indices(name) {
+            let before = line[..at].chars().next_back();
+            let rest = &line[at + name.len()..];
+            if !(before.is_none() || before == Some(' ')) || !rest.starts_with([' ', '=']) {
+                continue;
+            }
+            let rest = &rest[1..];
+            let end = rest.find(" --").unwrap_or(rest.len());
+            out.push(rest[..end].trim());
+        }
+    }
+    out
+}
+
+/// `Bash` rules in a `--disallowedTools` value: `Bash(git log:*) Edit,Bash`.
+fn bash_rules(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = value[from..].find("Bash").map(|i| i + from) {
+        let rest = &value[at + 4..];
+        let word = value[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        from = at + 4;
+        if !word {
             continue;
-        };
-        let p = &v["permissions"];
+        }
+        if rest.starts_with('(') {
+            // To the bracket before a separator: a rule may hold brackets.
+            let end = rest
+                .char_indices()
+                .find(|(i, c)| {
+                    *c == ')'
+                        && rest[i + 1..]
+                            .chars()
+                            .next()
+                            .is_none_or(|n| n == ' ' || n == ',')
+                })
+                .map_or(rest.len(), |(i, _)| i + 1);
+            out.push(format!("Bash{}", &rest[..end]));
+            from += end;
+        } else if rest.chars().next().is_none_or(|c| c == ' ' || c == ',') {
+            out.push("Bash".into());
+        }
+    }
+    out
+}
+
+impl Rules {
+    fn add_file(&mut self, f: &Path, allow: bool) {
+        if let Some(v) = read_json(f) {
+            self.add(&v, allow);
+        }
+    }
+
+    fn add(&mut self, settings: &Value, allow: bool) {
+        let p = &settings["permissions"];
         for (key, dst) in [
-            ("allow", &mut r.allow),
-            ("deny", &mut r.deny),
-            ("ask", &mut r.ask),
+            ("allow", &mut self.allow),
+            ("deny", &mut self.deny),
+            ("ask", &mut self.ask),
         ] {
+            if key == "allow" && !allow {
+                continue;
+            }
             if let Some(a) = p[key].as_array() {
                 dst.extend(a.iter().filter_map(|x| x.as_str().map(String::from)));
             }
         }
     }
-    r
-}
 
-impl Rules {
+    /// The rules of the `claude` processes among `lines`.
+    fn add_command_line(&mut self, lines: &[String]) {
+        for line in lines {
+            for v in flag_values(line, &["--disallowedTools", "--disallowed-tools"]) {
+                self.deny.extend(bash_rules(v));
+            }
+            // Other programs have a `--settings` of their own.
+            let start: Vec<&str> = line.split(' ').take(3).collect();
+            if !start.iter().any(|w| w.contains("claude")) {
+                continue;
+            }
+            for v in flag_values(line, &["--settings", "--managed-settings"]) {
+                let json = if v.starts_with('{') {
+                    // A prompt may follow the object: read the first value only.
+                    serde_json::Deserializer::from_str(v)
+                        .into_iter::<Value>()
+                        .next()
+                        .and_then(Result::ok)
+                } else {
+                    // Same for a path: the longest prefix that is a file.
+                    std::iter::once(v.len())
+                        .chain(v.rmatch_indices(' ').map(|(i, _)| i))
+                        .find_map(|end| read_json(Path::new(&v[..end])))
+                };
+                match json {
+                    Some(j) => self.add(&j, false),
+                    None => self.hidden = true,
+                }
+            }
+        }
+    }
+
     pub fn verdict(&self, command: &str) -> Verdict {
         let command = command.trim();
+        if self.hidden {
+            return Verdict::Ask;
+        }
         // Deny/ask: match loosely (any rule that *might* cover the command).
         if self.deny.iter().any(|r| matches(r, command, true)) {
             return Verdict::Deny;
@@ -145,7 +354,60 @@ mod tests {
             allow: v(allow),
             deny: v(deny),
             ask: v(ask),
+            hidden: false,
         }
+    }
+
+    #[test]
+    fn project_allow_rules_need_trust_and_deny_rules_do_not() {
+        let d = std::env::temp_dir().join(format!("hk-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("p/.claude")).unwrap();
+        let w = |f: &str, s: &str| std::fs::write(d.join(f), s).unwrap();
+        w("user.json", r#"{"permissions":{"allow":["Bash(ls)"]}}"#);
+        w(
+            "p/.claude/settings.json",
+            r#"{"permissions":{"allow":["Bash"],"deny":["Bash(rm:*)"]}}"#,
+        );
+        w(
+            "managed.json",
+            r#"{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(go test:*)"],"deny":["Bash(curl:*)"]}}"#,
+        );
+        let (user, p) = (d.join("user.json"), d.join("p"));
+        let r = from_files(&user, &p, false, &[]);
+        assert_eq!(r.allow, ["Bash(ls)"]);
+        assert_eq!(r.deny, ["Bash(rm:*)"]);
+        assert_eq!(from_files(&user, &p, true, &[]).allow, ["Bash(ls)", "Bash"]);
+        let r = from_files(&user, &p, true, &[d.join("managed.json")]);
+        assert_eq!(r.allow, ["Bash(go test:*)"]);
+        assert_eq!(r.deny, ["Bash(rm:*)", "Bash(curl:*)"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn command_line_denials_are_seen() {
+        let of = |line: &str| {
+            let mut r = Rules::default();
+            r.add_command_line(&[line.to_string()]);
+            r
+        };
+        let r = of("claude -p --disallowedTools Edit,Bash(npm test:*) Bash(a (b):*) --model x");
+        assert_eq!(r.deny, ["Bash(npm test:*)", "Bash(a (b):*)"]);
+        assert_eq!(of("claude --disallowed-tools=Bash hi").deny, ["Bash"]);
+        assert!(of("claude --disallowedTools BashOutput").deny.is_empty());
+        let r = of(
+            r#"/x/claude --settings {"permissions":{"deny":["Bash(rm:*)"],"allow":["Bash"]}} do it"#,
+        );
+        assert_eq!((r.deny.len(), r.allow.len(), r.hidden), (1, 0, false));
+        assert!(of("claude --settings /no/such/file.json -p").hidden);
+        assert!(!of("python manage.py --settings app.dev").hidden);
+    }
+
+    #[test]
+    fn hidden_rules_leave_every_command_alone() {
+        let mut r = rules(&["Bash"], &[], &[]);
+        r.hidden = true;
+        assert_eq!(r.verdict("cargo test"), Verdict::Ask);
     }
 
     #[test]

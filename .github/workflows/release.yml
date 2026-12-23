@@ -10,7 +10,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +19,9 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Tag matches every version string
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -28,6 +30,25 @@ jobs:
           launcher_v=$(sed -n 's/^VERSION="\(.*\)"/\1/p' bin/hk)
           echo "tag=$tag cargo=$cargo_v plugin=$plugin_v launcher=$launcher_v"
           [ "$tag" = "$cargo_v" ] && [ "$tag" = "$plugin_v" ] && [ "$tag" = "$launcher_v" ]
+
+  # The tag may point at a commit CI never saw.
+  test:
+    needs: check-version
+    name: test (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - run: cargo test --locked --workspace
+        env:
+          INSTA_UPDATE: "no"
+          CI: "true"
 
   build:
     needs: check-version
@@ -44,8 +65,10 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-latest, ext: .exe }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           targets: ${{ matrix.target }}
       - if: matrix.musl
@@ -64,17 +87,22 @@ jobs:
             shasum -a 256 "$asset" > "$asset.sha256"
           fi
           cat "$asset.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: hk-${{ matrix.target }}
           path: dist/*
 
   publish:
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           path: dist
           merge-multiple: true

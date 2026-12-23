@@ -5,8 +5,11 @@
 //! This is the one place where hk holds Claude back, so it is bounded on
 //! every side:
 //!
-//! - Nothing runs when the working tree has no changes, or when the changes
-//!   are the ones the last check already judged.
+//! - Nothing runs when the session changed nothing (see [`crate::base`]: what
+//!   it committed or deleted counts, what was already uncommitted before it
+//!   does not), or when the changes are the ones the last check judged.
+//! - Nothing runs in plan mode, and the commands of a project's
+//!   `.claude/hk.toml` run only in a folder the person trusted.
 //! - A stop is sent back at most `verify.max_blocks` times in a row. After
 //!   that, or when Claude stops again without touching a file, the stop goes
 //!   through and the user is told the tests still fail.
@@ -26,6 +29,7 @@
 //! or a command that cannot start means it could not run, which is reported
 //! and never holds the stop back.
 
+use crate::base::Changes;
 use crate::config::Config;
 use serde_json::{json, Value};
 use std::hash::{Hash, Hasher};
@@ -86,6 +90,19 @@ fn project_file(root: &Path) -> PathBuf {
         .join(format!("project-{:016x}.txt", h.finish()))
 }
 
+/// The tree a failure was seen on: the commit and what differs from it.
+fn tree(root: &Path) -> u64 {
+    let changed = crate::base::working_tree(root).all();
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    fingerprint(&changed, &[head])
+}
+
 fn remember(root: &Path, failing: Option<&str>) {
     let f = project_file(root);
     match failing {
@@ -93,7 +110,7 @@ fn remember(root: &Path, failing: Option<&str>) {
             if let Some(d) = f.parent() {
                 let _ = crate::paths::create_private_dir(d);
             }
-            let _ = std::fs::write(f, format!("{}\n{cmd}", crate::paths::now()));
+            let _ = std::fs::write(f, format!("{} {}\n{cmd}", crate::paths::now(), tree(root)));
         }
         None => {
             let _ = std::fs::remove_file(f);
@@ -106,9 +123,16 @@ fn remember(root: &Path, failing: Option<&str>) {
 pub fn session_note(root: &Path) -> Option<String> {
     let s = std::fs::read_to_string(project_file(root)).ok()?;
     let (ts, cmd) = s.split_once('\n')?;
+    let (ts, seen) = ts.split_once(' ').unwrap_or((ts, ""));
     let age = crate::paths::now().saturating_sub(ts.parse().ok()?);
+    // Fixed by hand, or on another branch: do not send Claude after it.
+    let moved = if seen == tree(root).to_string() {
+        ""
+    } else {
+        "; the files have changed since, so run it again before trusting this"
+    };
     Some(format!(
-        "[hk] verify: `{cmd}` was failing when the last session stopped ({} ago)",
+        "[hk] verify: `{cmd}` was failing when the last session stopped ({} ago){moved}",
         ago(age)
     ))
 }
@@ -190,7 +214,7 @@ fn run_one(
         })
         .collect();
     let argv = crate::shell::split_words(line)
-        .filter(|w| !w.is_empty() && !line.contains(['|', '&', ';', '<', '>', '$', '`']))
+        .filter(|w| !w.is_empty() && !crate::shell::needs_shell(line))
         .unwrap_or_else(|| vec!["sh".into(), "-c".into(), cmd.into()]);
     let out_path = crate::paths::data_dir()
         .join("verify")
@@ -216,13 +240,8 @@ fn run_one(
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
-    #[cfg(unix)]
-    {
-        // Its own process group, so a timeout also stops the test runner's
-        // children.
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
-    }
+    // So a timeout also stops the test runner's children.
+    crate::proc::own_group(&mut c);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Ran::Unknown(format!("`{cmd}`: {e}")),
@@ -232,7 +251,7 @@ fn run_one(
             Ok(Some(s)) => break Some(s),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                kill_group(&mut child);
+                crate::proc::kill_group(&mut child);
                 break None;
             }
         }
@@ -251,65 +270,58 @@ fn run_one(
     }
 }
 
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-9", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+/// What a check runs, and what it leaves out.
+struct Work {
+    cmds: Vec<String>,
+    /// Whether `cmds` has a test (or a command the user chose), not only
+    /// commands that prove the files compile.
+    tests: bool,
+    /// What to say about files and languages nothing tested.
+    note: Option<String>,
 }
 
 /// The commands to run: `verify.commands`, else the tests of `hk affected`
 /// plus, for changed files no test covers, a command that proves they
-/// compile. Also returns those untested files and the languages skipped for
-/// a missing manifest (none with `verify.commands`, where the user said what
-/// checks the project).
-fn commands(root: &Path, cfg: &Config) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// compile. With `verify.commands` nothing is noted: the user said what
+/// checks the project.
+fn work(root: &Path, cfg: &Config, changes: &Changes) -> Work {
     if !cfg.verify.commands.is_empty() {
-        return (cfg.verify.commands.clone(), Vec::new(), Vec::new());
+        return Work {
+            cmds: cfg.verify.commands.clone(),
+            tests: true,
+            note: None,
+        };
     }
-    let plan = crate::affected::plan(root);
+    let plan = crate::affected::plan(root, changes);
+    let note = notes(&plan);
+    let tests = !plan.tests.is_empty();
     let mut cmds = plan.tests;
     cmds.extend(plan.checks);
-    (cmds, plan.untested, plan.skipped)
+    Work { cmds, tests, note }
 }
 
-/// The untested note and the skipped languages, one line each.
-fn notes(untested: Option<String>, skipped: &[String]) -> Option<String> {
-    let lines: Vec<String> = untested
-        .into_iter()
-        .chain(skipped.iter().map(|s| format!("hk verify: {s}")))
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-/// The notice for changed source files that no test covers. Passing with
-/// nothing said would read as "tested".
-fn untested_note(untested: &[String], compiled: bool) -> Option<String> {
-    if untested.is_empty() {
-        return None;
-    }
-    let mut names: Vec<&str> = untested.iter().take(5).map(String::as_str).collect();
-    let more = untested.len().saturating_sub(5);
-    let extra = format!("+{more} more");
-    if more > 0 {
-        names.push(&extra);
-    }
-    Some(format!(
-        "hk verify: no test covers {}{}",
-        names.join(", "),
-        if compiled {
-            "; only checked that they compile"
-        } else {
-            "; nothing checked them"
+/// The notice for changed source files that no test covers, and for the
+/// languages skipped. Passing with nothing said would read as "tested".
+fn notes(plan: &crate::affected::Plan) -> Option<String> {
+    let list = |files: &[String]| {
+        let mut names: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+        let extra = format!("+{} more", files.len().saturating_sub(5));
+        if files.len() > 5 {
+            names.push(&extra);
         }
-    ))
+        names.join(", ")
+    };
+    let mut lines = Vec::new();
+    for (files, what) in [
+        (&plan.untested, "only checked that they compile"),
+        (&plan.unchecked, "nothing checked them"),
+    ] {
+        if !files.is_empty() {
+            lines.push(format!("hk verify: no test covers {}; {what}", list(files)));
+        }
+    }
+    lines.extend(plan.skipped.iter().map(|s| format!("hk verify: {s}")));
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The last line of a failure send-back (`verify.lesson`).
@@ -402,22 +414,31 @@ pub fn stats() -> String {
     )
 }
 
-/// `hk verify [DIR]`: run the check now, whatever `verify.enabled` says and
-/// whether or not this tree was checked before. Prints the result and
-/// returns the exit code: 0 passed or nothing to check, 1 failed, 2 not
-/// checked.
-pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
-    if crate::affected::changed_files(root).is_empty() {
-        println!("No changed files to check.");
-        return 0;
+/// `hk verify [DIR] [--base REV]`: run the check now, whatever
+/// `verify.enabled` says and whether or not this tree was checked before.
+/// Prints the result and returns the exit code: 0 tests ran and passed, 1
+/// failed, 2 not checked, which includes "nothing to check" and "no test
+/// covers it": a caller that asked for a check must not read those as a pass.
+pub fn run_now(root: &Path, cfg: &Config, hk: &Path, base: Option<&str>) -> i32 {
+    let (changes, what) = match crate::base::by_hand(root, base) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("hk verify: {e}");
+            return 2;
+        }
+    };
+    if changes.is_empty() {
+        println!("not checked: no changed files ({what}).");
+        return 2;
     }
-    let (cmds, untested, skipped) = commands(root, cfg);
-    if let Some(n) = notes(untested_note(&untested, !cmds.is_empty()), &skipped) {
+    println!("Checking {what} ({} file(s)).", changes.all().len());
+    let Work { cmds, tests, note } = work(root, cfg, &changes);
+    if let Some(n) = note {
         println!("{n}");
     }
     if cmds.is_empty() && cfg.verify.also.is_empty() {
-        println!("No command checks the changed files (set `verify.commands`).");
-        return 0;
+        println!("not checked: no command checks the changed files (set `verify.commands`).");
+        return 2;
     }
     let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg, &[]);
     for u in &unknown {
@@ -430,7 +451,11 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path) -> i32 {
         }
         None if unknown.is_empty() => {
             println!("✓ {}", all_commands(&cmds, cfg).join(" && "));
-            0
+            if tests || !cfg.verify.also.is_empty() {
+                return 0;
+            }
+            println!("not checked: the files compile, but no test ran.");
+            2
         }
         None => 2,
     }
@@ -448,12 +473,13 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if !cfg.verify.enabled {
         return None;
     }
-    let files = crate::affected::changed_files(root);
-    if files.is_empty() {
+    let changes = crate::base::since(root, session);
+    if changes.is_empty() {
         return None;
     }
-    let (mut cmds, untested, skipped) = commands(root, cfg);
-    if cmds.is_empty() && untested.is_empty() && skipped.is_empty() && cfg.verify.also.is_empty() {
+    let files = changes.files.clone();
+    let Work { mut cmds, note, .. } = work(root, cfg, &changes);
+    if cmds.is_empty() && note.is_none() && cfg.verify.also.is_empty() {
         return None;
     }
     // Opt-in: measure which changed lines the tests execute. Anything that
@@ -466,8 +492,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     if let Some(c) = &cov {
         cmds = c.cmds.clone();
     }
-    let note = notes(untested_note(&untested, !cmds.is_empty()), &skipped);
-    let fp = fingerprint(&files, &all_commands(&cmds, cfg));
+    let fp = fingerprint(&changes.all(), &all_commands(&cmds, cfg));
     let last = load(session).unwrap_or_default();
     if last.fingerprint == fp {
         // Judged already. A failure Claude did not act on is the user's to
@@ -498,7 +523,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     // Formatters and test runners may have touched files: judge what is
     // there now, so the next stop does not run the same check again.
     let fp = fingerprint(
-        &crate::affected::changed_files(root),
+        &crate::base::since(root, session).all(),
         &all_commands(&cmds, cfg),
     );
     let Some((cmd, code, text, is_also)) = failure else {
@@ -525,6 +550,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         );
         if unknown.is_empty() {
             remember(root, None);
+            crate::base::passed(root, session);
             tally(if note.is_some() { "untested" } else { "pass" });
             return note.map(|n| json!({ "systemMessage": n }));
         }

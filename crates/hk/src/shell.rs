@@ -338,6 +338,45 @@ fn has_metachars(s: &str) -> bool {
     in_single || in_double
 }
 
+/// Whether a command line may write project files: a redirection to a file,
+/// or a program that often does. A cheap test before asking git.
+pub fn may_write(command: &str) -> bool {
+    const WRITERS: &[&str] = &[
+        "sed", "perl", "python", "python3", "ruby", "node", "deno", "bun", "php", "tee", "cp",
+        "mv", "patch", "dd", "touch", "install", "awk", "gawk", "ex", "ed", "truncate", "unzip",
+        "tar", "sh", "bash", "rsync",
+    ];
+    let mut s = command.replace("2>&1", " ").replace(">&2", " ");
+    for x in ["&>/dev/null", "2>/dev/null", ">/dev/null", "> /dev/null"] {
+        s = s.replace(x, " ");
+    }
+    s.contains('>')
+        || s.split(|c: char| c.is_whitespace() || "|&;()'\"/".contains(c))
+            .any(|w| WRITERS.contains(&w))
+}
+
+/// Whether a command line needs a shell: an operator, a redirection or an
+/// expansion outside single quotes.
+pub fn needs_shell(s: &str) -> bool {
+    let mut single = false;
+    let mut double = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            _ if single => {}
+            '"' => double = !double,
+            '\\' => {
+                chars.next();
+            }
+            '$' | '`' => return true,
+            '|' | '&' | ';' | '<' | '>' | '*' | '?' | '~' | '(' if !double => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_assignment(w: &str) -> bool {
     match w.split_once('=') {
         Some((name, _)) => {
@@ -430,6 +469,30 @@ pub fn quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writers_are_told_from_readers() {
+        for s in [
+            "sed -i s/a/b/ x.py",
+            "printf hi > x.py",
+            "cat <<'E' >> a.ts\nx\nE",
+            "cd a && python3 - <<E\nE",
+        ] {
+            assert!(may_write(s), "{s}");
+        }
+        for s in ["cat a.py", "cargo test 2>&1 | tail", "grep x y 2>/dev/null"] {
+            assert!(!may_write(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn quoted_dollars_need_no_shell() {
+        assert!(!needs_shell("npx vitest related --run 'app/posts.$id.tsx'"));
+        assert!(!needs_shell(r#"sh -c 'a && b' "x;y""#));
+        for s in ["a $X", "a \"$X\"", "a && b", "a > f", "ls *.py"] {
+            assert!(needs_shell(s), "{s}");
+        }
+    }
 
     #[test]
     fn parses_simple_commands() {

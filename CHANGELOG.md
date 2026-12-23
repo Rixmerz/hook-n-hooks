@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Files written by a shell command (`sed -i`, a redirection, a script) are checked like edited ones, formatted when new, and Claude gets the path-scoped rules they match, which Claude Code loads only for its own tools (`[shell_edits]`, `[rules]`, `hk rules [FILE]`, a new `InstructionsLoaded` hook). NotebookEdit is handled like Edit.
+- `hk verify --base REV`. Without it, `hk verify` checks what changed since the branch left the main one, then uncommitted files, then the last commit.
+- `hk affected` and the Stop check: Rust crates that depend on the changed one and nested workspaces, Go packages that import the changed one and nested modules, nested JavaScript packages, Python tests that reach a module through others, `conftest.py`, PHP (phpunit, pest, `php -l`), Ruby (rspec, rails, `ruby -c`) and shell (`bash -n`).
+- `HK_COMPACT_MODE` (`off` or `suggest`) for programs that compact Claude Code's sessions themselves.
+- CI: cargo-deny, actions pinned by commit, and tests before a release is built.
+
+### Changed
+
+- **`hk verify` exits 2 when nothing tested the changes**: no change, no test for them, or only a compile check. It exited 0, which scripts took for a pass.
+- The Stop check covers what the session changed, including what it committed, deleted or renamed, and no longer runs for changes that were there before. It does not run in plan mode.
+- Changed files that no test covers are named even when other tests pass, and so are files in a language hk cannot check.
+
+### Security
+
+- `verify.commands` and `verify.also` of a project's `hk.toml`, and the `allow` rules of its settings, count only in a folder trusted in Claude Code. Before, opening a stranger's repository was enough for its commands to run at the first Stop.
+- `deny` rules from managed settings, `--disallowedTools` and `--settings` keep a command from being rewritten.
+- Private keys are masked whole, not only their first line; JWTs and `--password value` are masked too. Every file in the data directory is `0600`.
+
+### Fixed
+
+- `hk run` returns when its command ends, though a process left in the background still holds the output.
+- Formatters and checkers have a time limit that also ends the processes they started.
+- A checker reports new errors in other files than the edited one once, instead of dropping them.
+- Images and other base64 content of an MCP result are never cut.
+- `hk prune` no longer overwrites what Claude Code wrote to `~/.claude.json` meanwhile.
+- A failed download of the binary is not tried again by every hook for 10 minutes.
+- Files with quotes, spaces or `$` in their names, and a transcript cut in the middle of a character.
+
 ## [1.19.0] - 2026-12-22
 
 ### Changed

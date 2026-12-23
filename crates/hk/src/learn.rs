@@ -302,14 +302,16 @@ pub fn tail_records(path: &Path, bytes: u64) -> Vec<Record> {
     if f.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
-    let mut buf = String::new();
-    if f.take(bytes).read_to_string(&mut buf).is_err() {
+    // As bytes: the cut may fall inside a character.
+    let mut raw = Vec::new();
+    if f.take(bytes).read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
+    let buf = String::from_utf8_lossy(&raw);
     let body = if start > 0 {
         buf.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
-        &buf
+        &*buf
     };
     body.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -466,6 +468,13 @@ mod tests {
         std::fs::write(&p, format!("{line}\n").repeat(50)).unwrap();
         let n = tail_records(&p, (line.len() as u64 + 1) * 3 + 5).len();
         assert_eq!(n, 3);
+        // A cut in the middle of a character loses that line, not the rest.
+        let accented = line.replace("/p", "/ñandú");
+        std::fs::write(&p, format!("{accented}\n").repeat(4)).unwrap();
+        for extra in 1..accented.len() as u64 {
+            let n = tail_records(&p, accented.len() as u64 + 1 + extra).len();
+            assert_eq!(n, 1, "{extra}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

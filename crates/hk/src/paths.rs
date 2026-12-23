@@ -56,6 +56,47 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Options to open a file only the current user can read (Unix).
+pub fn private() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Replace `path` with `text`, readable only by the current user on Unix;
+/// a file an earlier version left open to others is closed.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    close_to_others(&f);
+    f.write_all(text.as_bytes())
+}
+
+/// Take away what the group and others may do with an open file.
+pub fn close_to_others(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open = f
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+        if open {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = f;
+}
+
 /// The closest ancestor of `dir` that holds a `.git` entry, else `dir`.
 pub fn project_root(dir: &std::path::Path) -> PathBuf {
     dir.ancestors()

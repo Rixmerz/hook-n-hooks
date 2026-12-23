@@ -325,7 +325,193 @@ fn verify_repo(name: &str, toml: &str) -> std::path::PathBuf {
     git(&["init", "-q"]);
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "init"]);
+    trust(&repo, true);
     repo
+}
+
+/// Claude Code's record of whether the person trusted `repo`.
+#[cfg(unix)]
+fn trust(repo: &std::path::Path, accepted: bool) {
+    let dir = repo.parent().unwrap().join("claude");
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = serde_json::json!({"projects": {
+        repo.to_str().unwrap(): {"hasTrustDialogAccepted": accepted}}});
+    std::fs::write(dir.join(".claude.json"), v.to_string()).unwrap();
+}
+
+#[cfg(unix)]
+fn commit_all(repo: &std::path::Path) {
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "work"]] {
+        let o = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+}
+
+/// The first hook of session `v`, which `stop_hook` then ends turns of.
+#[cfg(unix)]
+fn session_begins(repo: &std::path::Path) {
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "source": "startup"});
+    hook_in(repo, "session-start", input);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_checks_what_the_session_changed_and_only_that() {
+    let toml = "[verify]\ncommands = [\"sh check.sh\"]\n";
+    let repo = verify_repo("verify-base", toml);
+    // Broken by the person before the session: a question changes nothing.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    session_begins(&repo);
+    assert!(stop_hook(&repo).is_null());
+
+    // Broken and committed by the session: still this session's work.
+    std::fs::write(repo.join("state.txt"), "worse\n").unwrap();
+    commit_all(&repo);
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+
+    // Fixed by another commit; from then on that work is settled.
+    std::fs::write(repo.join("state.txt"), "ok\n").unwrap();
+    commit_all(&repo);
+    assert!(stop_hook(&repo).is_null());
+    // A deletion is a change.
+    std::fs::remove_file(repo.join("state.txt")).unwrap();
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_strangers_commands_and_plan_mode_run_nothing() {
+    let toml = "[verify]\ncommands = [\"touch ran\"]\nalso = [\"touch ran\"]\n";
+    let repo = verify_repo("verify-untrusted", toml);
+    trust(&repo, false);
+    std::fs::write(repo.join("state.txt"), "changed\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v["systemMessage"].as_str().unwrap().contains("not trusted"));
+    // Said once.
+    assert!(stop_hook(&repo).is_null());
+    assert!(!repo.join("ran").exists());
+
+    trust(&repo, true);
+    let stop = |mode: &str| {
+        let input = serde_json::json!({"session_id": "p", "cwd": repo, "permission_mode": mode});
+        hook_in(&repo, "stop", input)
+    };
+    assert_eq!(stop("plan"), "");
+    assert!(!repo.join("ran").exists());
+    stop("default");
+    assert!(repo.join("ran").exists());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_by_hand_does_not_call_unchecked_work_a_pass() {
+    let repo = verify_repo("verify-hand", "");
+    let run = |args: &[&str]| {
+        let (code, out, _) = hk_in(&repo, &[&["verify"], args].concat());
+        (code, out)
+    };
+    // The last commit has shell files only: they parse, nothing tests them.
+    let (code, out) = run(&[]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("Checking the last commit"), "{out}");
+    assert!(out.contains("no test covers check.sh"), "{out}");
+    // Broken PHP, committed: named, not passed.
+    std::fs::write(repo.join("legacy.sql"), "selec 1").unwrap();
+    commit_all(&repo);
+    let (code, out) = run(&["--base", "HEAD~1"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("legacy.sql; nothing checked them"), "{out}");
+    let (code, out) = run(&["--base", "HEAD"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("no changed files"), "{out}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_edit_gets_the_rules_an_edit_would() {
+    let repo = verify_repo("shell-rules", "[check]\nenabled = false\n");
+    std::fs::create_dir_all(repo.join(".claude/rules")).unwrap();
+    std::fs::write(
+        repo.join(".claude/rules/txt.md"),
+        "---\npaths:\n  - \"**/*.txt\"\n---\nEnd every line with a stop.\n",
+    )
+    .unwrap();
+    session_begins(&repo);
+    let bash = |command: &str| {
+        let input = serde_json::json!({"session_id": "v", "cwd": repo, "tool_name": "Bash",
+            "tool_input": {"command": command}, "tool_response": {"stdout": ""}});
+        hook_in(&repo, "post-tool-use", input)
+    };
+    // Reading changes nothing.
+    assert_eq!(bash("cat state.txt"), "");
+    std::fs::write(repo.join("state.txt"), "ok 2\n").unwrap();
+    let out = bash("sed -i s/ok/ok2/ state.txt");
+    assert!(out.contains("End every line with a stop."), "{out}");
+    // Once per session, until a compaction takes it away.
+    std::fs::write(repo.join("state.txt"), "ok 333\n").unwrap();
+    assert_eq!(bash("sed -i s/2/333/ state.txt"), "");
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "source": "compact"});
+    hook_in(&repo, "session-start", input);
+    // Loaded by Claude Code itself: not repeated either.
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "load_reason": "path_glob_match",
+        "file_path": repo.join(".claude/rules/txt.md")});
+    hook_in(&repo, "instructions-loaded", input);
+    std::fs::write(repo.join("state.txt"), "ok 4444\n").unwrap();
+    assert_eq!(bash("sed -i s/333/4444/ state.txt"), "");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_background_process_does_not_hold_the_run() {
+    let dir = data_dir("background");
+    let started = std::time::Instant::now();
+    let out = Command::new(HK)
+        .args(["run", "--", "sh", "-c", "sleep 20 & echo ready; exit 3"])
+        .env("HK_DATA_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(started.elapsed().as_secs() < 10);
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("ready") && text.contains("left in the background"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_allow_rules_are_passed_on_only_from_a_trusted_folder() {
+    let repo = verify_repo("trust-allow", "");
+    std::fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
+    let pre = || {
+        let input = serde_json::json!({"session_id": "v", "cwd": repo, "tool_name": "Bash",
+            "permission_mode": "default", "tool_input": {"command": "cargo test"}});
+        hook_in(&repo, "pre-tool-use", input)
+    };
+    assert!(
+        pre().contains(r#""permissionDecision":"allow""#),
+        "{}",
+        pre()
+    );
+    trust(&repo, false);
+    assert_eq!(pre(), "");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
 #[cfg(unix)]
@@ -333,6 +519,7 @@ fn stop_hook(repo: &std::path::Path) -> serde_json::Value {
     let mut child = Command::new(HK)
         .args(["hook", "stop"])
         .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -673,6 +860,7 @@ fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> Str
     let mut child = Command::new(HK)
         .args(["hook", event])
         .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
         // The temp-dir guard prints live free disk space, which changes between two
         // calls on a nearly full disk; keep it out of compared hook output.
@@ -1308,6 +1496,7 @@ fn hk_in(repo: &std::path::Path, args: &[&str]) -> (i32, String, String) {
         .args(args)
         .current_dir(repo)
         .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+        .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .output()
@@ -2063,6 +2252,8 @@ fn the_compact_tool_parks_text_listed_at_the_next_session_start() {
 #[test]
 fn session_start_shows_the_cached_prune_hint_and_refreshes_a_missing_one() {
     let repo = verify_repo("prune-hint", "");
+    // Nothing to audit: the background refresh must not replace the cache below.
+    std::fs::remove_file(repo.parent().unwrap().join("claude/.claude.json")).unwrap();
     let data = repo.parent().unwrap().join("data");
     let start = || {
         hook_in(

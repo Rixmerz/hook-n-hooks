@@ -110,7 +110,7 @@ const ACKS: &[&str] = &[
 /// acknowledgement ("ok", "si hazlo", "dale gracias", "2").
 pub fn is_request(prompt: &str) -> bool {
     let t = prompt.trim();
-    if t.starts_with('/') || injected(t) {
+    if t.starts_with('/') || crate::session::not_the_user(t) {
         return false;
     }
     let words: Vec<String> = t
@@ -122,24 +122,6 @@ pub fn is_request(prompt: &str) -> bool {
         return false;
     }
     !(words.len() <= 5 && words.iter().all(|w| ACKS.contains(&w.as_str())))
-}
-
-/// Text submitted in the user's place: a background task's notification, a
-/// system reminder, a local command's echo, or hk's own note.
-fn injected(t: &str) -> bool {
-    [
-        "<task-notification>",
-        "<system-reminder>",
-        "<command-name>",
-        "<command-message>",
-        "<local-command-",
-        "<user-prompt-submit-hook>",
-        "Caveat: The messages below",
-        "[hk] ",
-        "[Request interrupted",
-    ]
-    .iter()
-    .any(|p| t.starts_with(p))
 }
 
 /// Words of a reply to a question ("AGPL", "the second") and of a question
@@ -271,10 +253,11 @@ pub(crate) fn append(file: &Path, event: &Value) -> std::io::Result<()> {
     if let Some(d) = file.parent() {
         crate::paths::create_private_dir(d)?;
     }
-    let mut f = std::fs::OpenOptions::new()
+    let mut f = crate::paths::private()
         .create(true)
         .append(true)
         .open(file)?;
+    crate::paths::close_to_others(&f);
     // One write per line: appends this short do not interleave.
     f.write_all(format!("{event}\n").as_bytes())
 }
@@ -321,11 +304,13 @@ pub fn record(file: &Path, session: &str, prompt: &str, now: u64) {
     if !is_request(prompt) {
         return;
     }
-    let masked: Vec<String> = prompt
+    let mut mask = crate::redact::Masker::default();
+    let mut masked: Vec<String> = prompt
         .trim()
         .lines()
-        .map(|l| crate::redact::line(l.trim_end()))
+        .map(|l| mask.line(l.trim_end()))
         .collect();
+    masked.dedup(); // the lines of one masked key
     let text = cut(&masked.join("\n"), STORED_CHARS);
     let dup = load(file)
         .iter()

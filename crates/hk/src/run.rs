@@ -307,6 +307,10 @@ fn print_header(path: &Path) {
     let _ = out.flush();
 }
 
+/// How long to keep reading after the command itself ended, while something
+/// it left in the background still holds its output open.
+const GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Run `argv` with stdout and stderr merged into one pipe (preserving their
 /// interleaving), teeing every chunk to `log` as it arrives.
 fn execute(
@@ -314,37 +318,88 @@ fn execute(
     mut log: Option<&mut std::fs::File>,
     merge: bool,
 ) -> std::io::Result<(String, ExitStatus)> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     let (mut reader, writer) = std::io::pipe()?;
+    let spare = reader.try_clone()?;
     let mut child = spawn(argv, &writer, merge)?;
     drop(writer);
+    let (tx, rx) = channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) if tx.send(buf[..n].to_vec()).is_err() => return,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
     let mut raw = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut masker = crate::redact::Masker::default();
+    let mut ended: Option<(ExitStatus, std::time::Instant)> = None;
     loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        let wait = match ended {
+            Some((_, until)) => until.saturating_duration_since(std::time::Instant::now()),
+            None => std::time::Duration::from_millis(100),
+        };
+        let chunk = match rx.recv_timeout(wait) {
+            Ok(c) => c,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) if ended.is_some() => {
+                // A server left running by the command. A shell would return
+                // here too, so do we; its output goes on being read, or its
+                // next write would kill it.
+                keep_draining(spare);
+                raw.extend_from_slice(
+                    b"\n[hk] a process left in the background still holds the output; \
+                      what it prints from here on is not shown\n",
+                );
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(s) = child.try_wait()? {
+                    ended = Some((s, std::time::Instant::now() + GRACE));
+                }
+                continue;
+            }
         };
         if let Some(f) = log.as_deref_mut() {
             // Masked line by line, so a secret split across reads is still seen.
-            pending.extend_from_slice(&buf[..n]);
+            pending.extend_from_slice(&chunk);
             if let Some(nl) = pending.iter().rposition(|b| *b == b'\n') {
                 let done: Vec<u8> = pending.drain(..=nl).collect();
-                let _ = f.write_all(mask(&done).as_bytes());
+                let _ = f.write_all(mask(&done, &mut masker).as_bytes());
             }
         }
-        raw.extend_from_slice(&buf[..n]);
+        raw.extend_from_slice(&chunk);
     }
     if let Some(f) = log {
-        let _ = f.write_all(mask(&pending).as_bytes());
+        let _ = f.write_all(mask(&pending, &mut masker).as_bytes());
     }
-    let status = child.wait()?;
+    let status = match ended {
+        Some((s, _)) => s,
+        None => child.wait()?,
+    };
     Ok((String::from_utf8_lossy(&raw).into_owned(), status))
 }
 
-fn mask(bytes: &[u8]) -> String {
+/// Hand the read end of the pipe to a process that outlives us.
+fn keep_draining(reader: std::io::PipeReader) {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("cat");
+        c.stdin(reader).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::proc::own_group(&mut c);
+        let _ = c.spawn();
+    }
+    #[cfg(not(unix))]
+    drop(reader);
+}
+
+fn mask(bytes: &[u8], masker: &mut crate::redact::Masker) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     for l in text.split_inclusive('\n') {
@@ -352,7 +407,7 @@ fn mask(bytes: &[u8]) -> String {
             Some(b) => (b, "\n"),
             None => (l, ""),
         };
-        out.push_str(&crate::redact::line(body));
+        out.push_str(&masker.line(body));
         out.push_str(nl);
     }
     out
@@ -439,14 +494,12 @@ fn new_log_path(session: &str, filter: &str) -> PathBuf {
 
 fn open_log(path: &Path, argv: &[String], cwd: &Path) -> Option<std::fs::File> {
     crate::paths::create_private_dir(path.parent()?).ok()?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path).ok()?;
+    let mut f = crate::paths::private()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .ok()?;
     let _ = writeln!(
         f,
         "[hk] cwd: {}\n[hk] command: {}\n",

@@ -38,6 +38,12 @@ pub struct Config {
     pub mcp: Mcp,
     pub misses: Misses,
     pub adapt: Adapt,
+    /// PostToolUse(Bash): treat a file a shell command wrote like one edited
+    /// with Edit or Write: check it, and format it when it is new.
+    pub shell_edits: Toggle,
+    /// Hand Claude the path-scoped rules of a file it edited through the
+    /// shell (see [`crate::rules`]).
+    pub rules: Toggle,
 }
 
 /// PostToolUse formatting of touched files.
@@ -413,6 +419,8 @@ impl Default for Config {
             mcp: Mcp::default(),
             misses: Misses::default(),
             adapt: Adapt::default(),
+            shell_edits: Toggle { enabled: true },
+            rules: Toggle { enabled: true },
         }
     }
 }
@@ -452,13 +460,41 @@ impl Config {
     /// [`crate::paths::user_config`]) and then `.claude/hk.toml` from `dir` or
     /// its closest ancestor that has one; project keys win over user keys.
     pub fn load(dir: &Path) -> Config {
+        Self::load_from(dir, true)
+    }
+
+    /// [`Config::load`] for a hook that is about to run commands nobody typed.
+    /// In a folder the person did not trust, the project's file is a
+    /// stranger's: the command lines in it are left out. The second value says
+    /// whether some were.
+    pub fn load_for_hook(dir: &Path) -> (Config, bool) {
+        let Some(file) = Self::project_file(dir) else {
+            return (Self::load(dir), false);
+        };
+        let owner = file.ancestors().nth(2).unwrap_or(dir);
+        if crate::trust::trusted(owner) {
+            return (Self::load(dir), false);
+        }
+        let dropped = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| s.parse::<toml::Table>().ok())
+            .is_some_and(|mut t| drop_commands(&mut t));
+        (Self::load_from(dir, false), dropped)
+    }
+
+    fn load_from(dir: &Path, commands: bool) -> Config {
         let mut merged = toml::Table::new();
-        let mut read = |p: &Path| {
+        let mut read = |p: &Path, keep: bool| {
             let Ok(s) = std::fs::read_to_string(p) else {
                 return;
             };
             match s.parse::<toml::Table>() {
-                Ok(t) => merge(&mut merged, t),
+                Ok(mut t) => {
+                    if !keep {
+                        drop_commands(&mut t);
+                    }
+                    merge(&mut merged, t)
+                }
                 Err(e) => {
                     crate::doctor::record_error("config", &format!("{}: {e}", p.display()));
                     eprintln!("hk: ignoring invalid {}: {e}", p.display());
@@ -466,10 +502,10 @@ impl Config {
             }
         };
         if let Some(user) = crate::paths::user_config() {
-            read(&user);
+            read(&user, true);
         }
         if let Some(p) = Self::project_file(dir) {
-            read(&p);
+            read(&p, commands);
         }
         match toml::Value::Table(merged).try_into() {
             Ok(c) => c,
@@ -495,6 +531,15 @@ impl Config {
     pub fn filter_enabled(&self, name: &str) -> bool {
         self.filters.get(name).copied().unwrap_or(true)
     }
+}
+
+/// Take the command lines out of a project's config. True when it had any.
+fn drop_commands(t: &mut toml::Table) -> bool {
+    let Some(toml::Value::Table(v)) = t.get_mut("verify") else {
+        return false;
+    };
+    let commands = v.remove("commands").is_some();
+    v.remove("also").is_some() || commands
 }
 
 /// Deep-merge `over` into `base`: tables merge key by key, anything else
@@ -537,6 +582,18 @@ mod tests {
             (c.compact.worth_tokens, c.compact.pressing_tokens),
             (90_000, 300_000)
         );
+    }
+
+    #[test]
+    fn a_strangers_config_brings_no_commands() {
+        let mut t: toml::Table = "[verify]\ncommands = [\"x\"]\nalso = [\"y\"]\nmax_blocks = 1\n"
+            .parse()
+            .unwrap();
+        assert!(drop_commands(&mut t));
+        let c: Config = toml::Value::Table(t.clone()).try_into().unwrap();
+        assert!(c.verify.commands.is_empty() && c.verify.also.is_empty());
+        assert_eq!(c.verify.max_blocks, 1);
+        assert!(!drop_commands(&mut t));
     }
 
     #[test]
