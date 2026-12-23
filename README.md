@@ -228,21 +228,26 @@ commands to compact. Formatting and the repo map then need `HK_BIN` set or an
 
 Claude Code checks permission rules against the rewritten command, not the one
 Claude wrote. Before it rewrites a command, `hk` checks the original command
-against your own rules in `~/.claude/settings.json`, `.claude/settings.json` and
-`.claude/settings.local.json`:
+against your own rules in `~/.claude/settings.json`, `.claude/settings.json`,
+`.claude/settings.local.json`, the managed settings and, on Linux and macOS, the
+`--disallowedTools` and `--settings` Claude Code was started with:
 
 - **A `deny` or `ask` rule matches:** the command is not rewritten, so your rule
   keeps working.
 - **An `allow` rule matches** (for example `Bash(cargo test:*)`): the command is
   rewritten, and `hk` passes your decision on as `allow`. `hk` never allows a
-  command your rules did not allow.
+  command your rules did not allow. The project's own `allow` rules count only
+  once you trusted the folder in Claude Code, as they do for Claude Code
+  itself; its `deny` and `ask` rules always count.
 - **No rule matches:** in `auto` and `bypassPermissions` mode the command is
   rewritten and Claude Code's normal checks still apply. In other modes it is
   left alone, so the approval prompt shows the command Claude wrote. To change
   this, set `rewrite.unapproved = "rewrite"`.
 
-Rules you pass on the command line (`--allowedTools`) and managed settings are
-not visible to hooks.
+Rules given with `--allowedTools` are not read: such a command is only left
+unwrapped. `--disallowedTools` and the `deny` and `ask` rules in `--settings` are
+read from the process that started the hook, and such a command is never
+rewritten.
 
 ## MCP results
 
@@ -301,6 +306,22 @@ after the edit, and only its errors reach Claude:
 It is on without any configuration. A checker that is not installed, or that
 runs past `check.timeout_secs` (20 by default), is skipped without a word. If
 a checker is too slow for a project, set `check.enabled = false` there.
+
+## Files written through the shell
+
+Claude Code loads a path-scoped rule (`paths:` in `.claude/rules/*.md`) when a
+matching file goes through its own Read, Edit or Write. A file written with
+`sed -i`, `cat > f` or a script triggers nothing: no rule, and until now no
+check. After a Bash command that may write, hk asks git which files changed
+and treats them like edited ones: they are checked, formatted when they are new
+to git, and count as this session's work. It also hands Claude the rules that
+match, once per session and rule, and again after a compaction. Rules Claude
+Code loaded by itself are not repeated.
+
+`hk rules FILE` lists the rules that apply to a file, and `hk rules` counts how
+many reached Claude by each way. The files a single command wrote are limited
+to 5 checks and 20 seconds; it needs a git repository.
+`shell_edits.enabled = false` or `rules.enabled = false` turns it off.
 
 ## Verify before stopping
 
@@ -373,16 +394,31 @@ the full log is saved.
 - **Never stuck:** a command that cannot start, or that runs past
   `verify.timeout_secs` (240 by default, all commands together), does not hold
   the stop back; the notice says it was not checked. So does a pytest run that
-  collected no tests (exit 5: nothing ran, nothing failed). Nothing runs when
-  the working tree has no changes, or when those changes were already checked.
+  collected no tests (exit 5: nothing ran, nothing failed).
+- **This session's work, all of it:** hk remembers the commit and the
+  uncommitted files a session starts from, so work the session commits and
+  files it deletes or renames are checked, and changes that were there before
+  are not blamed on it. A pull or a branch switch moves the starting point.
+  Nothing runs when the session changed nothing, when its changes were already
+  checked, or in plan mode.
+- **Not covered is said:** changed files no test covers, or in a language hk
+  cannot check, are named in one line even when other tests pass.
+- **Only in folders you trust:** `verify.commands` and `verify.also` of a
+  project's `.claude/hk.toml` are command lines someone else may have written.
+  They run only once you accepted the folder in Claude Code; before that hk
+  says so once and ignores them. Your own `~/.config/hk/hk.toml` always counts.
 
 It is on without any configuration, so no project needs an `hk.toml` to get
 it. It is the one hook that changes what Claude does rather than what it
 reads; `verify.enabled = false`, in a project's `.claude/hk.toml` or for every
 project in `~/.config/hk/hk.toml`, turns it off.
 
-`hk verify [DIR]` runs the same check by hand (exit code 0 passed, 1 failed, 2
-not checked). `hk verify --stats` counts what the Stop-time checks found; the
+`hk verify [DIR]` runs the same check by hand, on what changed since the branch
+left the main one, else on what is uncommitted, else on the last commit;
+`--base REV` names the starting point. Exit code 0 means tests ran and passed, 1
+that something failed, and 2 that nothing tested the changes: there were none,
+no test covers them, they were only compiled, or a command could not run. A
+script that takes 0 for "checked" can rely on it. `hk verify --stats` counts what the Stop-time checks found; the
 number to watch is `sent back`, the turns that would have ended on failing
 tests (`uncovered` counts the passes that named lines no test executes). If it stays at zero for your projects, the check is not earning its
 time.
@@ -617,6 +653,12 @@ worth_tokens = 150000    # from this size (or 50% of the window), at a clean bre
 pressing_tokens = 300000 # from this size (or 80%), whatever the tree
 max_payback_turns = 10   # at the first level, only when compacting pays for itself within this many turns
 
+[shell_edits]
+enabled = true           # files written by a shell command are checked like edited ones
+
+[rules]
+enabled = true           # ...and Claude gets the path-scoped rules they match
+
 [drift]
 enabled = true           # at Stop, offer to compact when the latest tool calls all work outside the project
 turns = 8                # how many of the latest calls that name a path must all be outside
@@ -731,6 +773,9 @@ Logs, stats and the error log live in the data directory: `~/.local/share/hk`
 `%LOCALAPPDATA%\hk` on Windows, or `$HK_DATA_DIR`.
 
 - Directories are created `0700` and files `0600`.
+- Logs, commands and requests are masked before they are written: known token
+  shapes, `KEY=value` and `--password value` pairs, JWTs, and private keys
+  whole. Masking goes by shape; a secret that looks like plain text stays.
 - Known secret shapes are masked before a line is written: `Bearer`/`Basic`
   credentials, `user:password@` in URLs, provider tokens (`ghp_`, `glpat-`,
   `sk-`, `xox?-`, `AKIA`, `AIza`, `ovk_`...), `PASSWORD=`/`api_key:`-style

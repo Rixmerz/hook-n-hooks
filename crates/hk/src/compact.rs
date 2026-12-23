@@ -591,7 +591,14 @@ pub enum Mode {
     Off,
 }
 
+/// `HK_COMPACT_MODE` wins over the configuration: a program that runs Claude
+/// Code and compacts its sessions itself sets it to `off`.
 pub fn mode(cfg: &Config) -> Mode {
+    match std::env::var("HK_COMPACT_MODE").as_deref() {
+        Ok("off") => return Mode::Off,
+        Ok("suggest") if cfg.compact.enabled => return Mode::Suggest,
+        _ => {}
+    }
     if !cfg.compact.enabled {
         return Mode::Off;
     }

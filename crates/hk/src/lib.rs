@@ -3,6 +3,7 @@
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together.
 
 pub mod affected;
+pub mod base;
 pub mod check;
 pub mod compact;
 pub mod config;
@@ -23,12 +24,14 @@ pub mod memory;
 pub mod park;
 pub mod paths;
 pub mod permissions;
+pub mod proc;
 pub mod prune;
 pub mod prune_hint;
 pub mod prune_sources;
 pub mod redact;
 pub mod repomap;
 pub mod requests;
+pub mod rules;
 pub mod run;
 pub mod scripts;
 pub mod semantic;
@@ -38,6 +41,7 @@ pub mod stack;
 pub mod stats;
 pub mod text;
 pub mod tmpguard;
+pub mod trust;
 pub mod usage;
 pub mod verify;
 pub mod why;

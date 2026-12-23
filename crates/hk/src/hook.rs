@@ -128,8 +128,8 @@ pub fn pre_tool_use(input: &Value, hk_path: &str, rules: &Rules) -> Option<Value
         "updatedInput": Value::Object(updated),
     });
     if let Some(rule) = decision {
-        // Restates the user's own allow rule for the original command; hk
-        // never allows anything the user's rules did not.
+        // Restates the user's own allow rule for the original command
+        // (which rules count, and what hk cannot see: permissions.rs).
         out["permissionDecision"] = json!("allow");
         out["permissionDecisionReason"] =
             json!(format!("hk: original command allowed by your rule {rule}"));
@@ -349,11 +349,11 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
     let cwd = cwd_of(input);
     let cfg = Config::load(&cwd);
     match tool {
-        "Edit" | "Write" | "MultiEdit" => post_edit(input, tool, &cwd, &cfg),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => post_edit(input, tool, &cwd, &cfg),
         "Bash" => {
             record_reread(input, &cwd);
             record_miss(input, &cwd, &cfg);
-            None
+            post_shell(input, &cwd, &cfg)
         }
         "Read" => {
             record_reread(input, &cwd);
@@ -366,7 +366,10 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
 
 fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Value> {
     let ti = input.get("tool_input")?;
-    let file = ti.get("file_path")?.as_str()?;
+    let file = ti
+        .get("file_path")
+        .or_else(|| ti.get("notebook_path"))?
+        .as_str()?;
     let path = if Path::new(file).is_absolute() {
         PathBuf::from(file)
     } else {
@@ -375,23 +378,90 @@ fn post_edit(input: &Value, tool: &str, cwd: &Path, cfg: &Config) -> Option<Valu
     if cfg.session_start.enabled {
         crate::session::note_edit(&session_of(input), &path);
     }
-    if !cfg.format.enabled && !cfg.check.enabled {
-        return None;
-    }
     let notes = [
         format_after_edit(input, ti, tool, &path, cfg),
         crate::check::process(&path, cfg),
     ];
-    let ctx: Vec<String> = notes.into_iter().flatten().collect();
-    if ctx.is_empty() {
+    if cfg.shell_edits.enabled {
+        // After the formatter: what it wrote is not a shell edit either.
+        crate::base::saw(&crate::paths::project_root(cwd), &session_of(input), &path);
+    }
+    added_context(notes.into_iter().flatten().collect())
+}
+
+fn added_context(notes: Vec<String>) -> Option<Value> {
+    if notes.is_empty() {
         return None;
     }
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "additionalContext": ctx.join("\n"),
+            "additionalContext": notes.join("\n"),
         }
     }))
+}
+
+/// Files one shell command wrote that are checked, and the time all of it
+/// may take; the hook has 30 s.
+const MAX_SHELL_FILES: usize = 5;
+const SHELL_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Files a shell command wrote get what an Edit gets, and the path-scoped
+/// rules Claude Code only loads for its own tools.
+fn post_shell(input: &Value, cwd: &Path, cfg: &Config) -> Option<Value> {
+    if !cfg.shell_edits.enabled {
+        return None;
+    }
+    let command = input.get("tool_input")?.get("command")?.as_str()?;
+    if !shell::may_write(command) {
+        return None;
+    }
+    let root = crate::paths::project_root(cwd);
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let session = session_of(input);
+    let files = crate::base::touched(&root, &session);
+    if files.is_empty() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + SHELL_BUDGET;
+    let mut notes = Vec::new();
+    for f in &files {
+        if cfg.session_start.enabled {
+            crate::session::note_edit(&session, f);
+        }
+    }
+    for f in files.iter().take(MAX_SHELL_FILES) {
+        // A file git knows may hold lines this command did not write.
+        if cfg.format.enabled && crate::base::untracked(&root, f) {
+            if cfg.format.when == "stop" {
+                touched::add(&session, f);
+            } else {
+                notes.extend(crate::format::process(
+                    f,
+                    cfg,
+                    &crate::format::Edited::Whole,
+                ));
+            }
+            crate::base::saw(&root, &session, f);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.as_secs() > 0 {
+            notes.extend(crate::check::process_within(f, cfg, left));
+        }
+    }
+    if cfg.rules.enabled {
+        notes.extend(crate::rules::hand_over(&files, &root, &session));
+    }
+    added_context(notes)
+}
+
+/// InstructionsLoaded: remember which path-scoped rules Claude already has.
+pub fn instructions_loaded(input: &Value) {
+    if Config::load(&cwd_of(input)).rules.enabled {
+        crate::rules::loaded(input, &session_of(input));
+    }
 }
 
 /// The format step of an edit; with `format.when = "stop"` it only records
@@ -438,6 +508,9 @@ fn session_of(input: &Value) -> String {
 pub fn note_prompt(input: &Value) {
     let cwd = cwd_of(input);
     let cfg = Config::load(&cwd);
+    if cfg.verify.enabled {
+        crate::base::remember(&crate::paths::project_root(&cwd), &session_of(input));
+    }
     if cfg.requests.enabled {
         if let Some(p) = input.get("prompt").and_then(Value::as_str) {
             let session = session_of(input);
@@ -466,10 +539,18 @@ pub fn note_prompt(input: &Value) {
 /// send a failure back (see [`crate::verify`]).
 pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     let cwd = cwd_of(input);
-    let cfg = Config::load(&cwd);
+    let (cfg, stranger) = Config::load_for_hook(&cwd);
     let session = session_of(input);
     let mut notes = Vec::new();
-    if cfg.format.enabled && cfg.format.when == "stop" {
+    if stranger && cfg.verify.enabled && crate::session::once(&session, "untrusted") {
+        notes.push(
+            "hk: the commands in this project's .claude/hk.toml were not run: the folder is not \
+             trusted in Claude Code (open `claude` in it once and accept)."
+                .to_string(),
+        );
+    }
+    let planning = input.get("permission_mode").and_then(Value::as_str) == Some("plan");
+    if cfg.format.enabled && cfg.format.when == "stop" && !planning {
         for p in touched::take(&session) {
             if let Some(n) = crate::format::process(&p, &cfg, &crate::format::Edited::Whole) {
                 notes.push(n);
@@ -478,6 +559,8 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     }
     let root = crate::paths::project_root(&cwd);
     let mut out = hk
+        // In plan mode nothing runs, and nothing was changed.
+        .filter(|_| !planning)
         .and_then(|hk| crate::verify::stop(&root, &session, &cfg, hk))
         .unwrap_or_else(|| json!({}));
     if let Some(m) = out.get("systemMessage").and_then(Value::as_str) {
@@ -721,6 +804,7 @@ pub fn session_start(input: &Value) -> Option<String> {
         }
     }
     if cfg.verify.enabled {
+        crate::base::remember(&crate::paths::project_root(&cwd), &session_of(input));
         if let Some(n) = crate::verify::session_note(&crate::paths::project_root(&cwd)) {
             notes.push_str(&n);
             notes.push('\n');
@@ -746,6 +830,9 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push('\n');
     }
     let short = input.get("source").and_then(Value::as_str) == Some("compact");
+    if short {
+        crate::rules::forget(&session_of(input));
+    }
     // What the agent asked to keep before this compaction, once.
     let handoff = if short {
         crate::compact::session_start(&session_of(input), &cfg, crate::paths::now())
@@ -851,6 +938,7 @@ mod tests {
             allow: vec!["Bash".into()],
             deny: vec!["Bash(npm install:*)".into()],
             ask: vec![],
+            hidden: false,
         };
         let out = pre_tool_use(&input, "/opt/hk/hk", &rules)?;
         let ui = &out["hookSpecificOutput"]["updatedInput"];
@@ -937,6 +1025,7 @@ mod tests {
             allow: allow.iter().map(|s| s.to_string()).collect(),
             deny: deny.iter().map(|s| s.to_string()).collect(),
             ask: vec![],
+            hidden: false,
         };
         let c = "cargo test 2>&1 | tail -5";
         // A denied stage blocks the rewrite, even under a catch-all allow.

@@ -12,6 +12,10 @@
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = test_dir::get() {
+        return d;
+    }
     if let Some(d) = env_path("HK_DATA_DIR") {
         return d;
     }
@@ -56,6 +60,47 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Options to open a file only the current user can read (Unix).
+pub fn private() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Replace `path` with `text`, readable only by the current user on Unix;
+/// a file an earlier version left open to others is closed.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    close_to_others(&f);
+    f.write_all(text.as_bytes())
+}
+
+/// Take away what the group and others may do with an open file.
+pub fn close_to_others(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open = f
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+        if open {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = f;
+}
+
 /// The closest ancestor of `dir` that holds a `.git` entry, else `dir`.
 pub fn project_root(dir: &std::path::Path) -> PathBuf {
     dir.ancestors()
@@ -88,4 +133,20 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A data directory for one test's thread: the environment is shared by every
+/// test in the process, so setting `HK_DATA_DIR` there moves the others' too.
+#[cfg(test)]
+pub(crate) mod test_dir {
+    use std::{cell::RefCell, path::PathBuf};
+    thread_local!(static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+
+    pub(crate) fn set(dir: &std::path::Path) {
+        DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+    }
+
+    pub(super) fn get() -> Option<PathBuf> {
+        DIR.with(|d| d.borrow().clone())
+    }
 }

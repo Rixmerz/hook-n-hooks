@@ -36,10 +36,13 @@ Usage:
       repository (cargo -p, go packages, vitest related, jest
       --findRelatedTests, pytest --testmon or importing tests, deno test);
       --run runs them.
-  hk verify [DIR] [--stats]
-      Run now what the Stop hook runs: the
-      tests that cover the changed files (or `verify.commands`). Exit code 0
-      when they pass, 1 when they fail, 2 when they could not be checked.
+  hk verify [DIR] [--base REV] [--stats]
+      Run now what the Stop hook runs: the tests that cover the changed files
+      (or `verify.commands`). The files are those changed since REV; without
+      it, since the branch left the main one, or uncommitted, or in the last
+      commit. Exit code 0 when tests ran and passed, 1 when something failed,
+      2 when nothing tested the changes (no change, no test, only compiled, or
+      a command that could not run).
       --stats prints what the Stop-time checks have found so far.
   hk compact <request|next|loaded|mode|show|stats> [--session ID] [--cwd DIR]
       The compaction at a good moment: what the plugin's module calls (the
@@ -48,6 +51,9 @@ Usage:
   hk why <FILE[:LINE[-LINE]]>
       The commits behind a file, or behind a range of its lines, with what
       their messages say: the reason a line is the way it is.
+  hk rules [FILE]
+      The path-scoped rules (.claude/rules, ~/.claude/rules) that apply to
+      FILE; without it, how many reached Claude and how.
   hk find <what you want to do>
       Search every skill, plugin and MCP server on this machine, including
       those hk prune took out of this project, and say how to use them here.
@@ -247,6 +253,12 @@ fn main() {
                 &mut std::io::stdout(),
             )
         }
+        Some("rules") => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let file = args.get(1).map(std::path::Path::new);
+            println!("{}", hk::rules::report(file, &cwd));
+            0
+        }
         Some("disk") => {
             print!("{}", hk::disk::report(20));
             0
@@ -424,9 +436,10 @@ fn verify_cmd(args: &[String]) -> i32 {
         println!("{}", hk::verify::stats());
         return 0;
     }
+    let base = flag(args, "--base");
     let dir = args
         .iter()
-        .find(|a| !a.starts_with("--"))
+        .find(|a| !a.starts_with("--") && Some(*a) != base.as_ref())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
@@ -435,7 +448,12 @@ fn verify_cmd(args: &[String]) -> i32 {
         eprintln!("hk verify: cannot find the hk binary");
         return 2;
     };
-    hk::verify::run_now(&root, &hk::config::Config::load(&root), &exe)
+    hk::verify::run_now(
+        &root,
+        &hk::config::Config::load(&root),
+        &exe,
+        base.as_deref(),
+    )
 }
 
 /// `hk compact ...`: the plugin's module reaches the compaction through
@@ -632,7 +650,7 @@ fn hook_cmd(event: Option<&str>) -> i32 {
                 .and_then(|c| c.as_str())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default();
-            let rules = hk::permissions::load(&hk::permissions::settings_files(&cwd));
+            let rules = hk::permissions::effective(&cwd);
             if let Some(out) = exe.and_then(|e| hook::pre_tool_use(&input, &e, &rules)) {
                 let _ = writeln!(stdout, "{out}");
             }
@@ -659,6 +677,7 @@ fn hook_cmd(event: Option<&str>) -> i32 {
                 }
             }
         }
+        Some("instructions-loaded") => hook::instructions_loaded(&input),
         Some("stop") => {
             let exe = std::env::current_exe().ok();
             if let Some(out) = hook::stop(&input, exe.as_deref()) {

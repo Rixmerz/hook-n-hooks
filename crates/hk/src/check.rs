@@ -23,7 +23,7 @@
 use crate::config::Config;
 use crate::text::{clean, push_capped};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// File extensions `deno check` and `deno lint` understand.
@@ -31,12 +31,19 @@ pub const DENO_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", 
 
 /// Type check one touched file. Returns the note for Claude, if any.
 pub fn process(path: &Path, cfg: &Config) -> Option<String> {
+    process_within(path, cfg, Duration::from_secs(cfg.check.timeout_secs))
+}
+
+/// [`process`] with a tighter limit: everything it runs ends within `limit`.
+pub fn process_within(path: &Path, cfg: &Config, limit: Duration) -> Option<String> {
     if !cfg.check.enabled || !path.is_file() || crate::format::skipped(path, &cfg.format) {
         return None;
     }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let dir = path.parent().unwrap_or(Path::new("."));
-    let limit = Duration::from_secs(cfg.check.timeout_secs);
+    let limit = limit.min(Duration::from_secs(cfg.check.timeout_secs));
+    let deadline = Instant::now() + limit;
+    let mut elsewhere = Vec::new();
     let deno_project = DENO_EXTS
         .contains(&ext.as_str())
         .then(|| deno_root(dir))
@@ -50,7 +57,8 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
                 &["lint", "--compact"],
                 path,
                 &root,
-                limit,
+                // Two programs, one limit: together they must fit the hook's.
+                deadline.saturating_duration_since(Instant::now()),
             )?));
         }
         ("deno", errors)
@@ -62,22 +70,63 @@ pub fn process(path: &Path, cfg: &Config) -> Option<String> {
             pyright_errors(&run(&pyright, &[], path, &root, limit)?),
         )
     } else if ext == "rs" {
-        ("clippy", clippy(path, dir, limit)?)
+        ("clippy", clippy(path, dir, limit, &mut elsewhere)?)
     } else if TS_EXTS.contains(&ext.as_str()) {
-        ("tsc", tsc(path, dir, limit)?)
+        ("tsc", tsc(path, dir, limit, &mut elsewhere)?)
     } else {
         return None;
     };
-    if errors.is_empty() {
-        return None;
+    let mut out = Vec::new();
+    if !errors.is_empty() {
+        out.push(format!(
+            "hk: {tool} found {} problem(s) in {}:",
+            errors.len(),
+            path.display()
+        ));
+        push_capped(&mut out, errors, cfg.limits.max_errors);
     }
-    let mut out = vec![format!(
-        "hk: {tool} found {} problem(s) in {}:",
-        errors.len(),
-        path.display()
-    )];
-    push_capped(&mut out, errors, cfg.limits.max_errors);
-    Some(out.join("\n"))
+    if !elsewhere.is_empty() {
+        out.push(format!(
+            "hk: {tool}: {} new error(s) in other files since the last check:",
+            elsewhere.len()
+        ));
+        push_capped(&mut out, elsewhere, cfg.limits.max_errors);
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+/// The errors of `now` that the last check of the same project did not have,
+/// and remember `now` for the next one. An edit that breaks its callers shows
+/// up there and nowhere in the edited file. The first check only remembers:
+/// what was broken before is not this edit's doing.
+fn new_since_last(store: &Path, now: Vec<String>) -> Vec<String> {
+    // Without positions: an edit above an old error moves it.
+    let key = |e: &str| {
+        e.chars()
+            .filter(|c| !c.is_ascii_digit())
+            .collect::<String>()
+    };
+    let before = std::fs::read_to_string(store).ok();
+    let keys: Vec<String> = now.iter().map(|e| key(e)).collect();
+    let _ = crate::paths::write_private(store, &keys.join("\n"));
+    let Some(before) = before else {
+        return Vec::new();
+    };
+    let known: std::collections::HashSet<&str> = before.lines().collect();
+    now.into_iter()
+        .zip(keys)
+        .filter(|(_, k)| !known.contains(k.as_str()))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// `<data>/<folder>/<hash of project>.<ext>`.
+fn cache_file(folder: &str, project: &Path, ext: &str) -> Option<PathBuf> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(project, &mut h);
+    let cache = crate::paths::data_dir().join(folder);
+    crate::paths::create_private_dir(&cache).ok()?;
+    Some(cache.join(format!("{:016x}.{ext}", std::hash::Hasher::finish(&h))))
 }
 
 /// Extensions `tsc` checks without `allowJs`.
@@ -86,19 +135,17 @@ const TS_EXTS: &[&str] = &["ts", "tsx", "mts", "cts"];
 /// `tsc --noEmit` on the project of the nearest `tsconfig.json`, keeping
 /// only the errors about `path`. Incremental, with the build info outside
 /// the project so nothing is written into the repository.
-fn tsc(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
+fn tsc(
+    path: &Path,
+    dir: &Path,
+    limit: Duration,
+    elsewhere: &mut Vec<String>,
+) -> Option<Vec<String>> {
     let project = dir
         .ancestors()
         .find(|d| d.join("tsconfig.json").is_file())?;
     let tsc = crate::format::which("tsc", dir)?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(project, &mut h);
-    let cache = crate::paths::data_dir().join("tsc");
-    crate::paths::create_private_dir(&cache).ok()?;
-    let info = cache.join(format!(
-        "{:016x}.tsbuildinfo",
-        std::hash::Hasher::finish(&h)
-    ));
+    let info = cache_file("tsc", project, "tsbuildinfo")?;
     let args: Vec<&std::ffi::OsStr> = [
         "--noEmit".as_ref(),
         "--pretty".as_ref(),
@@ -109,7 +156,18 @@ fn tsc(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
     ]
     .to_vec();
     let out = run_args(&tsc, &args, project, limit)?;
-    Some(tsc_errors(&out, project, path))
+    let mine = tsc_errors(&out, project, path);
+    // `src/a.ts(2,7): error ...`: the other files' lines as tsc prints them.
+    let others = out
+        .lines()
+        .filter(|l| l.contains("): error TS"))
+        .filter(|l| tsc_errors(l, project, path).is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(store) = cache_file("tsc", project, "errors") {
+        elsewhere.extend(new_since_last(&store, others));
+    }
+    Some(mine)
 }
 
 /// `tsc --pretty false`: `src/a.ts(2,7): error TS2322: message`, with paths
@@ -136,7 +194,12 @@ pub fn tsc_errors(out: &str, project: &Path, file: &Path) -> Vec<String> {
 /// `cargo clippy` on the crate that holds `path`, keeping only the
 /// diagnostics about `path` itself. Cargo builds the whole crate, so a crate
 /// that takes longer than the limit is skipped.
-fn clippy(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
+fn clippy(
+    path: &Path,
+    dir: &Path,
+    limit: Duration,
+    elsewhere: &mut Vec<String>,
+) -> Option<Vec<String>> {
     let crate_dir = dir.ancestors().find(|d| d.join("Cargo.toml").is_file())?;
     let cargo = crate::format::which("cargo", dir)?;
     let args: Vec<&std::ffi::OsStr> = ["clippy", "--quiet", "--message-format=short"]
@@ -144,6 +207,15 @@ fn clippy(path: &Path, dir: &Path, limit: Duration) -> Option<Vec<String>> {
         .map(|a| a.as_ref())
         .collect();
     let out = run_args(&cargo, &args, crate_dir, limit)?;
+    let others = out
+        .lines()
+        .filter(|l| l.contains(": error: ") || l.contains(": error["))
+        .filter(|l| clippy_issues(l, path).is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(store) = cache_file("clippy", crate_dir, "errors") {
+        elsewhere.extend(new_since_last(&store, others));
+    }
     Some(clippy_issues(&out, path))
 }
 
@@ -183,43 +255,9 @@ fn run(prog: &Path, args: &[&str], file: &Path, dir: &Path, limit: Duration) -> 
 }
 
 fn run_args(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path, limit: Duration) -> Option<String> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .current_dir(dir)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    // Read both pipes while waiting: a checker that prints more than a pipe
-    // holds would otherwise block on write and look like a timeout.
-    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut bytes = out.join().ok()?;
-    bytes.extend(err.join().ok()?);
-    Some(clean(&String::from_utf8_lossy(&bytes)))
+    let mut c = Command::new(prog);
+    c.args(args).current_dir(dir).env("NO_COLOR", "1");
+    Some(clean(&crate::proc::output(c, None, limit)?.text()))
 }
 
 /// `deno check` prints `TS2322 [ERROR]: message`, the source line, a caret
@@ -323,6 +361,22 @@ mod tests {
             tsc_errors(out, Path::new("/p"), Path::new("/p/src/b.ts")),
             vec!["/p/src/b.ts:2:7: TS2322 Type 'number' is not assignable to type 'string'."]
         );
+    }
+
+    #[test]
+    fn errors_elsewhere_are_told_only_when_new() {
+        let f = std::env::temp_dir().join(format!("hk-new-errors-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let old = "b.ts(2,7): error TS2322: old";
+        // The first check has nothing to compare with.
+        assert!(new_since_last(&f, v(&[old])).is_empty());
+        // The old error moved; a new one appeared.
+        let new = "c.ts(1,1): error TS2554: new";
+        let got = new_since_last(&f, v(&["b.ts(9,7): error TS2322: old", new]));
+        assert_eq!(got, [new]);
+        assert!(new_since_last(&f, v(&[old, new])).is_empty());
+        let _ = std::fs::remove_file(&f);
     }
 
     #[cfg(unix)]

@@ -76,6 +76,13 @@ impl Cmd {
                         .count();
                     &tail[n..]
                 }
+                // `go -C dir test`: the folder is not the subcommand.
+                ("go", Some("-C")) if tail.len() > 2 => {
+                    return Some(Cmd {
+                        program: prog,
+                        args: tail[2..].to_vec(),
+                    })
+                }
                 _ => {
                     return Some(Cmd {
                         program: prog,

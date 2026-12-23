@@ -8,7 +8,7 @@ its decisions. A hook invocation takes about 1 ms plus process start-up.
 ```
 .claude-plugin/plugin.json       plugin manifest
 .claude-plugin/marketplace.json  this repo is also its own marketplace
-hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit, Bash, Read, mcp__*), UserPromptSubmit, Stop, and the module hooks/hk.tsx
+hooks/hooks.json                 SessionStart, PreToolUse(Bash), PostToolUse(Edit|Write|MultiEdit|NotebookEdit, Bash, Read, mcp__*), InstructionsLoaded, UserPromptSubmit, Stop, and the module hooks/hk.tsx
 bin/hk                           POSIX sh launcher: find or download the binary, then exec it
 crates/hk/                       the binary
   src/filters/                   one module per tool family, plus the registry
@@ -20,6 +20,11 @@ crates/hk/                       the binary
   src/format.rs                  per-file format and autofix
   src/repomap.rs, src/stack.rs   SessionStart map, stack detection
   src/compact.rs                 Stop-time advice to compact, the agent's request, its put-back
+  src/base.rs                    what a session changed: its starting commit and dirty files
+  src/affected.rs, src/verify.rs the tests of a set of changes; the Stop check
+  src/proc.rs                    a child process with a time limit and its own group
+  src/trust.rs                   whether the person accepted this folder in Claude Code
+  src/rules.rs                   path-scoped rules for files written through the shell
   src/drift.rs                   Stop-time offer to compact when the latest tool calls work outside the project
   src/park.rs                    `hk park`: context set aside per project, listed at SessionStart
   src/prune_hint.rs              cached estimate of what `hk prune` would switch off, for SessionStart
@@ -86,6 +91,14 @@ from stopping; `reason` is given to Claude as what to do next. Claude Code
 caps consecutive continuations itself, and `hk` stops much earlier
 (`verify.max_blocks`). `systemMessage` is shown to the user, not to Claude,
 which is why a check that gives up or could not run uses it.
+
+What a session changed comes from `base.rs`, not from `git diff HEAD`: the
+first hook of a session (SessionStart or UserPromptSubmit) stores the commit
+and a stamp of every uncommitted file. A Stop compares the tree with that, so
+committed and deleted files count and older changes do not. When `HEAD` moves
+by anything but a commit (pull, checkout, reset; read from the reflog) the
+starting point moves with it, and a passing check moves it too. `hk verify` has
+no session and uses the merge base with the upstream or main branch.
 
 The verify step (`verify.rs`) keeps one line of state per session: the
 fingerprint of the changed files it last judged (paths, sizes, mtimes and the
@@ -244,9 +257,14 @@ For a pipeline, each stage (`cargo test`, `tail -20`) is checked on its own: a
 rewrite, and allow is restated only when every stage matches an allow rule (or
 a catch-all does). Script wrappers are checked as written (`npm run lint`), never
 as the command the script resolves to.
-Rules from `--allowedTools` and managed settings are not visible to hooks, so
-they are not mirrored. A command allowed only through `--allowedTools` is
-therefore not rewritten in default mode.
+Managed settings are read from their fixed places. The command line of Claude
+Code is read from the parent processes (`/proc` on Linux, `ps` on macOS) for
+`--disallowedTools` and `--settings`; when it cannot be parsed, the original
+command counts as "ask" and is not rewritten. Windows has no cheap way to read
+it. `--allowedTools` is not mirrored: a command allowed only there is not
+rewritten in default mode.
+The project's `allow` rules, and the commands in its `hk.toml`, count only in a
+folder the person trusted (`trust.rs`, from Claude Code's own record).
 
 ## PostToolUse formatting
 

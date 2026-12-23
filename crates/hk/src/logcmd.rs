@@ -157,6 +157,7 @@ pub fn capture(args: &[String]) -> i32 {
     let home = std::env::var("HOME").unwrap_or_default();
     let user = std::env::var("USER").unwrap_or_default();
     let mut body = Vec::new();
+    let mut mask = crate::redact::Masker::default();
     for l in text.lines() {
         if let Some(c) = l.strip_prefix("[hk] command: ") {
             command = c.to_string();
@@ -169,7 +170,7 @@ pub fn capture(args: &[String]) -> i32 {
         if l.starts_with("[hk] cwd: ") {
             continue;
         }
-        body.push(anonymise(&crate::redact::line(l), &home, &user));
+        body.push(anonymise(&mask.line(l), &home, &user));
     }
     while body.first().is_some_and(|l| l.is_empty()) {
         body.remove(0);

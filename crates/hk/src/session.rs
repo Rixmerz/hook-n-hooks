@@ -30,7 +30,17 @@ pub(crate) fn write(path: &Path, text: &str) {
     if let Some(d) = path.parent() {
         let _ = crate::paths::create_private_dir(d);
     }
-    let _ = std::fs::write(path, text);
+    let _ = crate::paths::write_private(path, text);
+}
+
+/// True the first time it is asked about `what` in `session`.
+pub(crate) fn once(session: &str, what: &str) -> bool {
+    let f = file(session, what);
+    let first = !f.exists();
+    if first {
+        write(&f, "");
+    }
+    first
 }
 
 /// Record that `path` was edited in `session`.
@@ -53,11 +63,13 @@ fn prompt_record(prompt: &str) -> Option<String> {
     if t.chars().count() < MIN_PROMPT_CHARS || t.starts_with('/') || not_the_user(t) {
         return None;
     }
-    let masked: Vec<String> = t
+    let mut mask = crate::redact::Masker::default();
+    let mut masked: Vec<String> = t
         .lines()
-        .map(|l| crate::redact::line(l.trim()))
+        .map(|l| mask.line(l.trim()))
         .filter(|l| !l.is_empty())
         .collect();
+    masked.dedup(); // the lines of one masked key
     let one = masked.join(" ");
     Some(if one.chars().count() > PROMPT_CHARS {
         let mut cut: String = one.chars().take(PROMPT_CHARS - 1).collect();
@@ -68,12 +80,47 @@ fn prompt_record(prompt: &str) -> Option<String> {
     })
 }
 
-/// Text the harness or hk submits in the user's place: a background task's
-/// notification, a system reminder, or hk's own note to itself.
-fn not_the_user(t: &str) -> bool {
-    ["<task-notification>", "<system-reminder>", "[hk] "]
-        .iter()
-        .any(|p| t.starts_with(p))
+/// Tags that open a message a machine submitted: the harness, another
+/// session, an integration. Compared up to the tag's end or first attribute.
+const MACHINE_TAGS: &[&str] = &[
+    "task-notification",
+    "system-reminder",
+    "command-name",
+    "command-message",
+    "command-args",
+    "user-prompt-submit-hook",
+    "cross-session-message",
+    "teammate-message",
+    "agent-message",
+    "webhook-payload",
+    "slack-thread-message",
+    "slack-ping",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+    "wake",
+];
+
+/// Text submitted in the user's place: a background task's notification, a
+/// system reminder, a local command's echo, a message from another session
+/// or an integration, or hk's own note to itself.
+pub(crate) fn not_the_user(t: &str) -> bool {
+    let tag = t.strip_prefix('<').map(|r| {
+        r.split(|c: char| c == '>' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+    });
+    if let Some(tag) = tag {
+        return MACHINE_TAGS.contains(&tag) || tag.starts_with("local-command-");
+    }
+    [
+        "[hk] ",
+        "Caveat: The messages below",
+        "[Request interrupted",
+        "Stop hook feedback:",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
 }
 
 /// `records` (one per line) with `new` appended, keeping the last
@@ -216,7 +263,17 @@ mod tests {
             prompt_record("[hk] your own prompt to yourself: wait"),
             None
         );
-        assert_eq!(prompt_record("<system-reminder>x</system-reminder>"), None);
+        for m in [
+            "<system-reminder>x</system-reminder>",
+            "<cross-session-message from=\"a\">do it</cross-session-message>",
+            "<wake reason=\"external-event\"><event>ci</event></wake>",
+            "<webhook-payload>{}</webhook-payload>",
+            "<local-command-stdout>ok</local-command-stdout>",
+        ] {
+            assert_eq!(prompt_record(m), None, "{m}");
+        }
+        // Markup the person typed is still theirs.
+        assert!(prompt_record("<wakeup> is not centred, fix it").is_some());
     }
 
     #[test]

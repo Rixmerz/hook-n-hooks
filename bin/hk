@@ -92,10 +92,19 @@ sha256() { # file
 
 ASSET="hk-$TARGET$EXT"
 URL="https://github.com/$REPO/releases/download/v$VERSION/$ASSET"
+
+# A download that just failed is not tried again by every hook of the session.
+FAILED="$DIR/.failed"
+if [ "$HK_LAUNCH_SUBCOMMAND" = "hook" ] && [ -n "$(find "$FAILED" -mmin -10 2>/dev/null)" ]; then
+  exit 0
+fi
+
 mkdir -p "$DIR" || fail "cannot create $DIR"
 TMP="$DIR/.download.$$"
 trap 'rm -f "$TMP" "$TMP.sha256"' EXIT INT TERM
 
+# Written first: a hook killed at its time limit counts as a failure too.
+: > "$FAILED"
 echo "hk launcher: downloading $ASSET v$VERSION (first run only)" >&2
 fetch "$URL" "$TMP" || fail "download failed: $URL"
 fetch "$URL.sha256" "$TMP.sha256" || fail "checksum download failed: $URL.sha256"
@@ -104,4 +113,5 @@ ACTUAL="$(sha256 "$TMP" | tr 'A-F' 'a-f')" || fail "no sha256 tool (sha256sum, s
 [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || fail "SHA256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)"
 chmod +x "$TMP"
 mv -f "$TMP" "$BIN" || fail "cannot install to $BIN"
+rm -f "$FAILED"
 exec "$BIN" "$@"

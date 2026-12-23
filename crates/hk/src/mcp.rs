@@ -36,7 +36,8 @@ pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
     let tail = rule.and_then(|r| r.tail).unwrap_or(cfg.limits.tail);
     let resp = input.get("tool_response")?;
     let raw = serde_json::to_string(resp).ok()?;
-    let raw_chars = raw.chars().count();
+    // An image cannot be shortened, so its size says nothing about the rest.
+    let raw_chars = raw.chars().count() - binary_chars(resp);
     if raw_chars <= budget {
         return None;
     }
@@ -52,7 +53,7 @@ pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
         }
         t
     });
-    let out_chars = serde_json::to_string(&shrunk).ok()?.chars().count();
+    let out_chars = serde_json::to_string(&shrunk).ok()?.chars().count() - binary_chars(&shrunk);
     if out_chars >= raw_chars {
         return None;
     }
@@ -88,11 +89,30 @@ pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
     }))
 }
 
+/// Encoded data (an image, a file): one unbroken base64 run or a `data:`
+/// URL. Cut or prefixed, it is no longer an image, so it is left alone.
+fn is_binary(s: &str) -> bool {
+    const MIN: usize = 200;
+    s.len() >= MIN
+        && (s.starts_with("data:")
+            || s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b)))
+}
+
+fn binary_chars(v: &Value) -> usize {
+    match v {
+        Value::String(s) if is_binary(s) => s.len(),
+        Value::Array(a) => a.iter().map(binary_chars).sum(),
+        Value::Object(o) => o.values().map(binary_chars).sum(),
+        _ => 0,
+    }
+}
+
 /// Rewrite every string longer than a share of the budget; keep the shape.
 fn walk(v: &Value, budget: usize, f: &mut dyn FnMut(&str) -> String) -> Value {
     let limit = (budget / 4).max(500);
     match v {
-        Value::String(s) if s.chars().count() > limit => Value::String(f(s)),
+        Value::String(s) if s.chars().count() > limit && !is_binary(s) => Value::String(f(s)),
         Value::Array(a) => Value::Array(a.iter().map(|x| walk(x, budget, f)).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
@@ -142,18 +162,14 @@ fn save_log(tool: &str, resp: &Value) -> Option<String> {
         .ok()?
         .as_nanos();
     let path = dir.join(format!("{nanos}-{}-mcp-{safe}.log", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&path).ok()?;
+    let mut f = crate::paths::private()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .ok()?;
     let body = serde_json::to_string_pretty(resp).ok()?;
-    for l in body.lines() {
-        writeln!(f, "{}", crate::redact::line(l)).ok()?;
-    }
+    writeln!(f, "{}", crate::redact::text(&body)).ok()?;
     Some(path.display().to_string())
 }
 
@@ -165,7 +181,7 @@ mod tests {
     #[test]
     fn shrinks_large_text_keeping_shape() {
         let dir = std::env::temp_dir().join(format!("hk-mcp-{}", std::process::id()));
-        std::env::set_var("HK_DATA_DIR", &dir);
+        crate::paths::test_dir::set(&dir);
         let big: Vec<Value> = (0..2000).map(|i| json!({"id": i, "v": "x"})).collect();
         let text = serde_json::to_string(&big).unwrap();
         let input = json!({
@@ -186,9 +202,30 @@ mod tests {
     }
 
     #[test]
+    fn images_are_never_cut() {
+        let dir = std::env::temp_dir().join(format!("hk-mcp-img-{}", std::process::id()));
+        crate::paths::test_dir::set(&dir);
+        let png = "iVBORw0KGgo".repeat(3000);
+        let image = json!({"type": "image", "source": {"type": "base64", "data": png}});
+        let page = |text: &str| {
+            json!({"tool_name": "mcp__browser__shot",
+                   "tool_response": [image, {"type": "text", "text": text}]})
+        };
+        // Alone, or with little text: untouched.
+        assert!(post_tool_use(&page("done"), &Config::default()).is_none());
+        // With a long text: only the text is shortened.
+        let long = "a line of text\n".repeat(2000);
+        let out = post_tool_use(&page(&long), &Config::default()).unwrap();
+        let o = &out["hookSpecificOutput"]["updatedToolOutput"];
+        assert_eq!(o[0], image);
+        assert!(o[1]["text"].as_str().unwrap().len() < long.len() / 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn per_tool_rules_override_defaults() {
         let dir = std::env::temp_dir().join(format!("hk-mcp-rules-{}", std::process::id()));
-        std::env::set_var("HK_DATA_DIR", &dir);
+        crate::paths::test_dir::set(&dir);
         let cfg = Config::parse(
             r#"
 [[mcp.tools]]

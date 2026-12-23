@@ -8,7 +8,11 @@
 use crate::config::{Config, Format};
 use crate::text::{clean, push_capped};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+/// A formatter still running after this long is killed and the file left as
+/// it is: the edit hook has 30 s for the formatters and the type check.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// What the edit touched, to tell its lines from the rest of the file.
 pub enum Edited {
@@ -356,25 +360,13 @@ fn deno(
 
 /// prettierd reads the file on stdin and prints the result.
 fn prettierd_stdin(prog: &Path, path: &Path, root: &Path) -> bool {
-    use std::io::Write;
     let Ok(content) = std::fs::read(path) else {
         return false;
     };
-    let child = Command::new(prog)
-        .arg(path)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&content);
-    }
-    match child.wait_with_output() {
-        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+    let mut c = Command::new(prog);
+    c.arg(path).current_dir(root);
+    match crate::proc::output(c, Some(content.clone()), LIMIT) {
+        Some(o) if o.ok && !o.stdout.is_empty() => {
             o.stdout == content || std::fs::write(path, &o.stdout).is_ok()
         }
         _ => false,
@@ -383,32 +375,21 @@ fn prettierd_stdin(prog: &Path, path: &Path, root: &Path) -> bool {
 
 /// Format through stdin so rustfmt does not follow `mod foo;` into other files.
 fn rustfmt_stdin(path: &Path, dir: &Path, before: &[u8]) -> bool {
-    use std::io::Write;
     let Some(rustfmt) = which("rustfmt", dir) else {
         return false;
     };
     let edition = cargo_edition(dir).unwrap_or_else(|| "2021".into());
-    let child = Command::new(&rustfmt)
-        .args(["--edition", &edition, "--emit", "stdout", "--quiet"])
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else {
+    let mut c = Command::new(&rustfmt);
+    c.args(["--edition", &edition, "--emit", "stdout", "--quiet"])
+        .current_dir(dir);
+    let Some(out) = crate::proc::output(c, Some(before.to_vec()), LIMIT) else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(before);
-    }
-    let Ok(out) = child.wait_with_output() else {
-        return false;
-    };
-    if out.status.success() && !out.stdout.is_empty() && out.stdout != before {
+    if out.ok && !out.stdout.is_empty() && out.stdout != before {
         return std::fs::write(path, &out.stdout).is_ok();
     }
     // Syntax errors are left for the compiler to report.
-    out.status.success()
+    out.ok
 }
 
 fn cargo_edition(dir: &Path) -> Option<String> {
@@ -437,18 +418,10 @@ fn run(prog: &Path, args: &[&std::ffi::OsStr], dir: &Path) -> (bool, String) {
     } else {
         Command::new(prog)
     };
-    match cmd
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(o) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&o.stderr));
-            (o.status.success(), clean(&s))
-        }
-        Err(_) => (true, String::new()),
+    cmd.args(args).current_dir(dir);
+    match crate::proc::output(cmd, None, LIMIT) {
+        Some(o) => (o.ok, clean(&o.text())),
+        None => (true, String::new()),
     }
 }
 
