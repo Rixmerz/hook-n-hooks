@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hk verify --base REV`. Without it, `hk verify` checks what changed since the branch left the main one, then uncommitted files, then the last commit.
 - `hk affected` and the Stop check: Rust crates that depend on the changed one and nested workspaces, Go packages that import the changed one and nested modules, nested JavaScript packages, Python tests that reach a module through others, `conftest.py`, PHP (phpunit, pest, `php -l`), Ruby (rspec, rails, `ruby -c`) and shell (`bash -n`).
 - `HK_COMPACT_MODE` (`off` or `suggest`) for programs that compact Claude Code's sessions themselves.
+- Release files carry a signed provenance: `gh attestation verify FILE --repo Rixmerz/hook-n-hooks` tells which workflow and commit built them.
 - CI: cargo-deny, actions pinned by commit, and tests before a release is built.
 
 ### Changed

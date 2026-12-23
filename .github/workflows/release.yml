@@ -98,6 +98,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write  # the short-lived certificate that signs the provenance
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -111,10 +113,14 @@ jobs:
           cd dist
           cat *.sha256 > SHA256SUMS
           cat SHA256SUMS
+      # Signs which workflow and commit built each file.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md. Verify downloads with SHA256SUMS."
+            --notes "See CHANGELOG.md. Verify downloads with SHA256SUMS, or where they were built with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
