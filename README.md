@@ -622,7 +622,8 @@ project's winning key by key:
 - user: `~/.config/hk/hk.toml` (or `$XDG_CONFIG_HOME/hk/hk.toml`, or `$HK_CONFIG`)
 - project: `.claude/hk.toml` in the project or its closest ancestor that has one
 
-Every key is optional:
+Every key is optional. One hk does not know (a typo) is ignored, and the start
+of the session and `hk doctor` name it:
 
 ```toml
 [filters]          # turn individual filters off

@@ -4,11 +4,11 @@
 //! unreadable file means "use defaults". A malformed file is reported on
 //! stderr (never on stdout, which belongs to the hook protocol) and ignored.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     /// Per-filter toggles, keyed by filter name (`cargo_test`, `pytest`, ...).
@@ -47,7 +47,7 @@ pub struct Config {
 }
 
 /// PostToolUse formatting of touched files.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Format {
     pub enabled: bool,
@@ -78,7 +78,7 @@ impl Default for Format {
 }
 
 /// PostToolUse type check of touched files (see [`crate::check`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Check {
     /// On by default: an error caught at the edit costs less than one found
@@ -99,7 +99,7 @@ impl Default for Check {
 }
 
 /// Stop-time run of the tests that cover the changes (see [`crate::verify`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Verify {
     /// On by default. It is the one hook that can send a stop back, so it
@@ -143,7 +143,7 @@ impl Default for Verify {
 }
 
 /// Stop-time handoff before a compaction (see [`crate::compact`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Compact {
     /// On by default. At most one stop per level is sent back, and only to
@@ -178,7 +178,7 @@ impl Default for Compact {
 }
 
 /// The request ledger (see [`crate::requests`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Requests {
     pub enabled: bool,
@@ -199,7 +199,7 @@ impl Default for Requests {
 
 /// Stop-time notice that the session works outside its project (see
 /// [`crate::drift`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Drift {
     pub enabled: bool,
@@ -218,7 +218,7 @@ impl Default for Drift {
 }
 
 /// How Claude is asked to write commits.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Commits {
     /// SessionStart: ask for one commit per request, with what was asked
@@ -235,7 +235,7 @@ impl Default for Commits {
 
 /// SessionStart audit of MCP servers this project never calls (see
 /// [`crate::prune`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Prune {
     /// Off by default: report unused servers at SessionStart.
@@ -281,7 +281,7 @@ impl Prune {
 }
 
 /// PostToolUse compaction of MCP tool results.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Mcp {
     pub enabled: bool,
@@ -305,7 +305,7 @@ impl Default for Mcp {
 }
 
 /// One `[[mcp.tools]]` rule. Unset fields fall back to `[mcp]` and `[limits]`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct McpTool {
     /// Tool name; `*` at the end matches any suffix.
@@ -321,7 +321,7 @@ pub struct McpTool {
 }
 
 /// Limits that follow re-reads of saved logs (see [`crate::learn`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Adapt {
     /// Show more lines of a filter whose logs the agent keeps re-reading.
@@ -341,7 +341,7 @@ impl Default for Adapt {
 }
 
 /// Recording of Bash outputs hk did not wrap (`hk misses`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Misses {
     pub enabled: bool,
@@ -358,7 +358,7 @@ impl Default for Misses {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Limits {
     /// The generic filter truncates outputs longer than this many lines.
@@ -377,13 +377,13 @@ pub struct Limits {
     pub commands: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Toggle {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Rewrite {
     /// Master switch for the PreToolUse Bash rewrite.
@@ -517,6 +517,24 @@ impl Config {
         }
     }
 
+    /// Keys of the user's and the project's file that hk does not know, one
+    /// line per file. Serde skips them, so a typo (`command` for `commands`)
+    /// would leave a setting off without a word.
+    pub fn unknown_keys(dir: &Path) -> Vec<String> {
+        [crate::paths::user_config(), Self::project_file(dir)]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let given: toml::Table = std::fs::read_to_string(&p).ok()?.parse().ok()?;
+                let read: Config = toml::Value::Table(given.clone()).try_into().ok()?;
+                let mut keys = Vec::new();
+                strangers(&given, &serde_json::to_value(read).ok()?, "", &mut keys);
+                let keys = keys.join("`, `");
+                (!keys.is_empty()).then(|| format!("{}: hk has no setting `{keys}`", p.display()))
+            })
+            .collect()
+    }
+
     /// The project's `.claude/hk.toml`, if any.
     pub fn project_file(dir: &Path) -> Option<std::path::PathBuf> {
         dir.ancestors()
@@ -572,9 +590,52 @@ fn merge(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
+/// The keys of `given` that `known`, the same file as hk read it, lacks.
+fn strangers(given: &toml::Table, known: &serde_json::Value, at: &str, out: &mut Vec<String>) {
+    for (key, value) in given {
+        let (known, path) = (known.get(key), format!("{at}{key}"));
+        match (value, known) {
+            (_, None) => out.push(path),
+            (toml::Value::Table(t), Some(known)) => strangers(t, known, &format!("{path}."), out),
+            (toml::Value::Array(list), Some(known)) => {
+                for (i, item) in list.iter().enumerate() {
+                    if let (toml::Value::Table(t), Some(known)) = (item, known.get(i)) {
+                        strangers(t, known, &format!("{path}[{i}]."), out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_hk_does_not_know_is_named() {
+        let unknown = |s: &str| {
+            let given: toml::Table = s.parse().unwrap();
+            let read = serde_json::to_value(Config::parse(s).unwrap()).unwrap();
+            let mut out = Vec::new();
+            strangers(&given, &read, "", &mut out);
+            out
+        };
+        assert_eq!(
+            unknown("[verify]\ncommand = [\"x\"]\ntimeout_secs = 9\n[verfy]\nenabled = false"),
+            ["verfy", "verify.command"]
+        );
+        assert_eq!(
+            unknown("[[mcp.tools]]\nname = \"a\"\nmaxchars = 9"),
+            ["mcp.tools[0].maxchars"]
+        );
+        // Names the person chooses are not settings of hk's.
+        assert!(unknown(
+            "[filters]\npytest = false\n[limits.commands]\n\"npm run x\" = 9\n[prune.require]\na = \"b\"\n[[mcp.tools]]\nname = \"a\"\nhead = 3"
+        )
+        .is_empty());
+    }
 
     #[test]
     fn parses_partial_config() {
