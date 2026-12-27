@@ -102,6 +102,6 @@ CI runs these on Linux, macOS and Windows.
 
 1. Bump the version in `Cargo.toml`, `.claude-plugin/plugin.json` and `bin/hk`
    (`VERSION=`), then move `Unreleased` in `CHANGELOG.md` under the new version.
-2. Merge, then tag `vX.Y.Z` and push the tag. The release workflow checks that
-   the versions match, builds all six targets, and publishes the assets with
-   their `.sha256` files and `SHA256SUMS`.
+2. Merge. A version that is new on `main` is tagged `vX.Y.Z` by itself, and the
+   release workflow checks that the versions match, builds all six targets, and
+   publishes the assets with their `.sha256` files and `SHA256SUMS`.
