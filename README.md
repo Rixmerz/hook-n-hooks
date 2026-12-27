@@ -407,7 +407,9 @@ the full log is saved.
 - **Only in folders you trust:** `verify.commands` and `verify.also` of a
   project's `.claude/hk.toml` are command lines someone else may have written.
   They run only once you accepted the folder in Claude Code; before that hk
-  says so once and ignores them. Your own `~/.config/hk/hk.toml` always counts.
+  says so and ignores them, at a stop and in `hk verify`. Your own
+  `~/.config/hk/hk.toml` always counts. On a CI machine nobody accepted the
+  folder: there, name the file yourself with `HK_CONFIG=.claude/hk.toml`.
 
 It is on without any configuration, so no project needs an `hk.toml` to get
 it. It is the one hook that changes what Claude does rather than what it

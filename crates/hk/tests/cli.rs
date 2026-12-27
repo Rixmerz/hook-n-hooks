@@ -397,6 +397,11 @@ fn a_strangers_commands_and_plan_mode_run_nothing() {
     // Said once.
     assert!(stop_hook(&repo).is_null());
     assert!(!repo.join("ran").exists());
+    // By hand, or from another program, it is the same stranger's file.
+    let (code, out, _) = hk_in(&repo, &["verify"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("not trusted"), "{out}");
+    assert!(!repo.join("ran").exists());
 
     trust(&repo, true);
     let stop = |mode: &str| {
@@ -863,6 +868,8 @@ fn manual_verify_runs_also_and_reports_it_in_the_exit_code() {
             .arg("verify")
             .arg(repo)
             .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+            // Where the fixture says the person trusted the folder.
+            .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
             .env("HK_CONFIG", "/nonexistent/hk.toml")
             .output()
             .unwrap();
