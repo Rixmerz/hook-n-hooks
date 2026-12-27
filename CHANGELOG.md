@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-27
+
 ### Added
 
 - `hk verdict`: the check for other programs. One JSON object says passed, failed or not checked, and how many tests ran; `--run CMD` judges that command, and `--last --session ID` tells how a session's last stop was judged.
