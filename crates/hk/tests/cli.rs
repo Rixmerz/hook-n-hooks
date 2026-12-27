@@ -435,6 +435,48 @@ fn verify_by_hand_does_not_call_unchecked_work_a_pass() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// `cargo test` exits 0 for a crate without a single test.
+#[cfg(unix)]
+#[test]
+fn a_crate_without_tests_is_not_a_pass() {
+    let repo = verify_repo("verify-empty", "");
+    let lib = repo.join("src/lib.rs");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "target\nCargo.lock\n").unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(&lib, "pub fn vat(x: f64) -> f64 {\n    x * 0.19\n}\n").unwrap();
+    commit_all(&repo);
+    session_begins(&repo);
+    std::fs::write(&lib, "pub fn vat(x: f64) -> f64 {\n    x * 0.2\n}\n").unwrap();
+    let (code, out, _) = hk_in(&repo, &["verify"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(
+        out.contains("not checked: `cargo test -p x` ran no tests"),
+        "{out}"
+    );
+    // At a stop it is said, and holds nothing back.
+    let v = stop_hook(&repo);
+    assert!(v["decision"].is_null(), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("ran no tests"),
+        "{v}"
+    );
+
+    let tested = "#[test]\nfn vat_is_a_fifth() {\n    assert_eq!(vat(10.0), 2.0);\n}\n";
+    let code = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, format!("{code}\n{tested}")).unwrap();
+    let (code, out, _) = hk_in(&repo, &["verify"]);
+    assert_eq!(code, 0, "{out}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_shell_edit_gets_the_rules_an_edit_would() {

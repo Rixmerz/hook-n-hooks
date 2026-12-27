@@ -15,9 +15,9 @@
 //!   through and the user is told the tests still fail.
 //! - With `verify.coverage`, passing Python, vitest or jest tests that execute none of some
 //!   changed lines are sent back the same way (see [`crate::coverage`]).
-//! - A command that cannot start, runs past `verify.timeout_secs`, or is a
-//!   pytest run that collected no tests never holds a stop back: it is
-//!   reported and the stop goes through.
+//! - A command that cannot start, runs past `verify.timeout_secs`, or ran no
+//!   test (see [`tests_run`]) never holds a stop back: it is reported and the
+//!   stop goes through.
 //!
 //! The commands are `verify.commands` when set, else those of
 //! [`crate::affected`]. Each runs through `hk run`, so its full log is saved
@@ -31,6 +31,7 @@
 
 use crate::base::Changes;
 use crate::config::Config;
+use crate::text::count_before;
 use serde_json::{json, Value};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -165,7 +166,8 @@ fn fingerprint(files: &[PathBuf], cmds: &[String]) -> u64 {
 
 /// How one command ended.
 enum Ran {
-    Pass,
+    /// How many tests its output counts, when it says ([`tests_run`]).
+    Pass(Option<u64>),
     /// Exit code and what `hk run` printed.
     Fail(i32, String),
     /// Could not start, or still running at the deadline.
@@ -182,15 +184,93 @@ fn also_verdict(r: Ran, cmd: &str) -> Ran {
     }
 }
 
-/// Exit codes that are not a verdict on the code. pytest 5 is "no tests were
+/// Failures that are not a verdict on the code. pytest 5 is "no tests were
 /// collected" (a changed test file whose tests are all deselected, or only
 /// helpers): nothing ran, so nothing failed. Not 2 or 4: collection errors
 /// and conftest errors also report a changed module that no longer imports
 /// (a syntax error, a renamed symbol), and the exit code does not say which.
-fn no_verdict(argv: &[String], code: i32) -> Option<&'static str> {
-    let pytest = crate::filters::Cmd::from_argv(argv).is_some_and(|c| c.program == "pytest");
-    (pytest && code == 5).then_some("ran no tests")
+/// Others exit 1 and say it. Only the runner itself is believed: behind
+/// `npm test`, something else may have failed in the same output.
+fn no_verdict(argv: &[String], code: i32, out: &str) -> Option<&'static str> {
+    let found_none = match crate::filters::Cmd::from_argv(argv)?.program.as_str() {
+        "pytest" => code == 5,
+        "jest" | "vitest" => NO_TESTS.iter().any(|m| out.contains(m)),
+        "mocha" => out.contains("Error: No test files found"),
+        "playwright" => out.contains("Error: No tests found"),
+        "deno" => out.contains("error: No test modules found"),
+        "bun" => out.contains("error: 0 test files matching"),
+        _ => false,
+    };
+    found_none.then_some("ran no tests")
 }
+
+/// How many tests a passing run executed, from what it printed (compacted by
+/// `hk run` or not); `None` when the output does not say. `Some(0)` is the
+/// case that matters: `cargo test`, `go test`, `deno test` and `node --test`
+/// exit 0 with no test at all, most runners with every test skipped, and that
+/// is not a pass.
+pub fn tests_run(output: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    let mut some = false;
+    for line in output.lines().map(str::trim) {
+        let n = if let Some(passed) = summed_up(line) {
+            Some(passed)
+        } else if line.ends_with("[no test files]") || line.ends_with("[no tests to run]") {
+            Some(0)
+        } else if line.starts_with("ok  \t") {
+            // A Go package that ran its tests does not say how many.
+            some = true;
+            None
+        } else {
+            NO_TESTS.iter().any(|m| line.contains(m)).then_some(0)
+        };
+        if let Some(n) = n {
+            total = Some(total.unwrap_or(0) + n);
+        }
+    }
+    // Ran some, but the output does not count them: not zero, and not known.
+    total.filter(|n| *n > 0 || !some)
+}
+
+/// How many tests passed, from the line in which a runner sums up a run that
+/// went well: with all of them skipped, none.
+fn summed_up(line: &str) -> Option<u64> {
+    let counts = line
+        .strip_prefix("test result: ok. ") // libtest
+        .or_else(|| line.strip_prefix("ok | ")) // Deno
+        .or_else(|| line.strip_prefix("Tests  ")) // vitest
+        .or_else(|| {
+            line.strip_prefix("Tests: ")
+                .filter(|l| l.contains(" total"))
+        }); // jest
+    if let Some(counts) = counts {
+        return Some(count_before(counts, " passed").unwrap_or(0));
+    }
+    let only = line
+        .strip_prefix("# pass ") // node --test, in TAP
+        .or_else(|| line.strip_prefix("\u{2139} pass ")) // and in its spec reporter
+        .or_else(|| line.strip_suffix(" pass")) // bun
+        .or_else(|| line.split_once(" passing (").map(|(n, _)| n)); // mocha
+    if let Some(n) = only.and_then(|n| n.trim().parse().ok()) {
+        return Some(n);
+    }
+    // hk itself, pytest (`=== 3 passed, 1 skipped in 0.02s ===`) and
+    // Playwright start by counting. The same mark before a name is one test.
+    let text = line
+        .trim_start_matches("\u{2713} ")
+        .trim_matches(['=', ' ']);
+    let word = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let counts =
+        word.len() < text.len() && (word.starts_with(" passed") || word.starts_with(" skipped"));
+    counts.then(|| count_before(text, " passed").unwrap_or(0))
+}
+
+/// What jest and vitest print when they found no test, before the exit code:
+/// 1, or 0 with `--passWithNoTests`.
+const NO_TESTS: [&str; 2] = [
+    "No tests found, exiting with code ",
+    "No test files found, exiting with code ",
+];
 
 /// Run one command line through `hk run` in `root`, killed at `deadline`.
 fn run_one(
@@ -260,10 +340,10 @@ fn run_one(
     let _ = std::fs::remove_file(&out_path);
     match status {
         None => Ran::Unknown(format!("`{cmd}` was still running at the time limit")),
-        Some(s) if s.success() => Ran::Pass,
+        Some(s) if s.success() => Ran::Pass(tests_run(&text)),
         // 127: `hk run` could not start the program. Not a test failure.
         Some(s) if s.code() == Some(127) => Ran::Unknown(format!("`{cmd}` could not be started")),
-        Some(s) => match s.code().and_then(|c| no_verdict(&argv, c)) {
+        Some(s) => match s.code().and_then(|c| no_verdict(&argv, c, &text)) {
             Some(why) => Ran::Unknown(format!("`{cmd}` {why} (exit {})", s.code().unwrap_or(0))),
             None => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
         },
@@ -273,9 +353,9 @@ fn run_one(
 /// What a check runs, and what it leaves out.
 struct Work {
     cmds: Vec<String>,
-    /// Whether `cmds` has a test (or a command the user chose), not only
-    /// commands that prove the files compile.
-    tests: bool,
+    /// How many of `cmds`, from the first, are tests (or commands the user
+    /// chose); the rest only prove that the files compile.
+    tests: usize,
     /// What to say about files and languages nothing tested.
     note: Option<String>,
 }
@@ -288,13 +368,13 @@ fn work(root: &Path, cfg: &Config, changes: &Changes) -> Work {
     if !cfg.verify.commands.is_empty() {
         return Work {
             cmds: cfg.verify.commands.clone(),
-            tests: true,
+            tests: cfg.verify.commands.len(),
             note: None,
         };
     }
     let plan = crate::affected::plan(root, changes);
     let note = notes(&plan);
-    let tests = !plan.tests.is_empty();
+    let tests = plan.tests.len();
     let mut cmds = plan.tests;
     cmds.extend(plan.checks);
     Work { cmds, tests, note }
@@ -331,34 +411,64 @@ const LESSON: &str = "If the cause is a rule no file in the repository states, a
 /// is a `verify.also` check rather than a test command.
 type Failure = (String, i32, String, bool);
 
+/// What running the commands of a check found.
+#[derive(Default)]
+struct Found {
+    failure: Option<Failure>,
+    /// Commands whose result is not known, and why.
+    unknown: Vec<String>,
+    /// Test commands that passed after running at least one test, or whose
+    /// output does not say how many they ran.
+    tested: usize,
+    /// Test commands that exited 0 without running any test.
+    empty: Vec<String>,
+}
+
+impl Found {
+    /// Why this is not a pass although nothing failed: the test commands ran
+    /// no test at all. A crate without tests beside one whose tests ran is
+    /// said, not held against the check.
+    fn untested(&self) -> Option<String> {
+        (self.tested == 0 && !self.empty.is_empty())
+            .then(|| format!("`{}` ran no tests", self.empty.join("`, `")))
+    }
+}
+
 /// Run the commands in order, stopping at the first failure, then, if none
-/// failed, the `verify.also` checks (without `env`). Returns the failure,
-/// and the commands whose result is not known. All share one time budget.
+/// failed, the `verify.also` checks (without `env`). The first `tests` of
+/// `cmds` are the ones that count as tests. All share one time budget.
 fn run_all(
     hk: &Path,
-    cmds: &[String],
+    (cmds, tests): (&[String], usize),
     root: &Path,
     session: &str,
     cfg: &Config,
     env: &[(String, String)],
-) -> (Option<Failure>, Vec<String>) {
+) -> Found {
     let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
-    let mut unknown = Vec::new();
-    for cmd in cmds {
+    let mut found = Found::default();
+    for (i, cmd) in cmds.iter().enumerate() {
         match run_one(hk, cmd, root, session, deadline, env) {
-            Ran::Pass => {}
-            Ran::Unknown(why) => unknown.push(why),
-            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text, false)), unknown),
+            Ran::Pass(Some(0)) if i < tests => found.empty.push(cmd.clone()),
+            Ran::Pass(_) => found.tested += usize::from(i < tests),
+            Ran::Unknown(why) => found.unknown.push(why),
+            Ran::Fail(code, text) => {
+                found.failure = Some((cmd.clone(), code, text, false));
+                return found;
+            }
         }
     }
     for cmd in &cfg.verify.also {
         match also_verdict(run_one(hk, cmd, root, session, deadline, &[]), cmd) {
-            Ran::Pass => {}
-            Ran::Unknown(why) => unknown.push(why),
-            Ran::Fail(code, text) => return (Some((cmd.clone(), code, text, true)), unknown),
+            Ran::Pass(_) => {}
+            Ran::Unknown(why) => found.unknown.push(why),
+            Ran::Fail(code, text) => {
+                found.failure = Some((cmd.clone(), code, text, true));
+                return found;
+            }
         }
     }
-    (None, unknown)
+    found
 }
 
 /// Everything that decides what a check runs, for the fingerprint.
@@ -440,25 +550,30 @@ pub fn run_now(root: &Path, cfg: &Config, hk: &Path, base: Option<&str>) -> i32 
         println!("not checked: no command checks the changed files (set `verify.commands`).");
         return 2;
     }
-    let (failure, unknown) = run_all(hk, &cmds, root, "manual", cfg, &[]);
-    for u in &unknown {
+    let found = run_all(hk, (&cmds, tests), root, "manual", cfg, &[]);
+    for u in &found.unknown {
         println!("not checked: {u}");
     }
-    match failure {
-        Some((cmd, _, text, _)) => {
-            println!("$ {cmd}\n{text}");
-            1
-        }
-        None if unknown.is_empty() => {
-            println!("✓ {}", all_commands(&cmds, cfg).join(" && "));
-            if tests || !cfg.verify.also.is_empty() {
-                return 0;
-            }
-            println!("not checked: the files compile, but no test ran.");
-            2
-        }
-        None => 2,
+    if let Some((cmd, _, text, _)) = found.failure {
+        println!("$ {cmd}\n{text}");
+        return 1;
     }
+    if let Some(why) = found.untested() {
+        println!("not checked: {why}.");
+        return 2;
+    }
+    if !found.unknown.is_empty() {
+        return 2;
+    }
+    println!("✓ {}", all_commands(&cmds, cfg).join(" && "));
+    for cmd in &found.empty {
+        println!("`{cmd}` ran no tests.");
+    }
+    if tests > 0 || !cfg.verify.also.is_empty() {
+        return 0;
+    }
+    println!("not checked: the files compile, but no test ran.");
+    2
 }
 
 /// Whether `out`, what [`stop`] just returned, says the tree is failing: it
@@ -478,7 +593,11 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
         return None;
     }
     let files = changes.files.clone();
-    let Work { mut cmds, note, .. } = work(root, cfg, &changes);
+    let Work {
+        mut cmds,
+        note,
+        tests,
+    } = work(root, cfg, &changes);
     if cmds.is_empty() && note.is_none() && cfg.verify.also.is_empty() {
         return None;
     }
@@ -519,7 +638,22 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
     }
 
     let env = cov.as_ref().map(|c| c.env()).unwrap_or_default();
-    let (failure, unknown) = run_all(hk, &cmds, root, session, cfg, &env);
+    let found = run_all(hk, (&cmds, tests), root, session, cfg, &env);
+    let untested = found.untested();
+    let Found {
+        failure,
+        mut unknown,
+        empty,
+        ..
+    } = found;
+    // Tests ran, but not for all of it: said like any file no test covers.
+    let note = if untested.is_none() && !empty.is_empty() {
+        let ran_none = format!("hk verify: `{}` ran no tests", empty.join("`, `"));
+        Some(note.map_or(ran_none.clone(), |n| format!("{n}\n{ran_none}")))
+    } else {
+        note
+    };
+    unknown.extend(untested);
     // Formatters and test runners may have touched files: judge what is
     // there now, so the next stop does not run the same check again.
     let fp = fingerprint(
@@ -663,7 +797,10 @@ mod tests {
 
     #[test]
     fn also_fails_only_on_exit_one() {
-        assert!(matches!(also_verdict(Ran::Pass, "c"), Ran::Pass));
+        assert!(matches!(
+            also_verdict(Ran::Pass(None), "c"),
+            Ran::Pass(None)
+        ));
         assert!(matches!(
             also_verdict(Ran::Fail(1, "out".into()), "c"),
             Ran::Fail(1, t) if t == "out"
@@ -680,18 +817,98 @@ mod tests {
     }
 
     #[test]
-    fn only_pytests_exit_five_is_not_a_verdict() {
+    fn counts_the_tests_a_passing_run_says_it_ran() {
+        for (out, want) in [
+            ("✓ 0 passed\n[hk] filter=cargo_test exit=0", Some(0)),
+            ("✓ 12 passed, 1 ignored", Some(12)),
+            // Unit tests, then doc-tests, as cargo prints them.
+            (
+                "test result: ok. 3 passed; 0 failed\ntest result: ok. 0 passed; 0 failed",
+                Some(3),
+            ),
+            ("?   \tx\t[no test files]", Some(0)),
+            ("ok  \tx\t0.003s [no tests to run]", Some(0)),
+            ("?   \tx\t[no test files]\nok  \tx/y\t0.003s", None),
+            ("✓ 1 package(s) ok", None),
+            ("TAP version 13\n1..0\n# tests 0\n# pass 0", Some(0)),
+            ("ℹ tests 4\nℹ pass 4", Some(4)),
+            ("No tests found, exiting with code 0", Some(0)),
+            ("No test files found, exiting with code 0", Some(0)),
+            (
+                "running 0 tests from ./m_test.ts\n\nok | 0 passed | 0 failed (2ms)",
+                Some(0),
+            ),
+            ("ok | 2 passed | 0 failed (3ms)", Some(2)),
+            (" 2 pass\n 0 fail\nRan 2 tests across 1 file.", Some(2)),
+            ("..  [100%]\n2 passed in 0.01s", Some(2)),
+            ("==== 3 passed, 1 skipped in 0.02s ====", Some(3)),
+            // Every test skipped: nothing was tested either.
+            ("s  [100%]\n1 skipped in 0.00s", Some(0)),
+            ("Tests:       1 skipped, 1 total", Some(0)),
+            ("# tests 1\n# pass 0\n# skipped 1", Some(0)),
+            (" 0 pass\n 1 skip\n 0 fail", Some(0)),
+            ("  - b\n\n  0 passing (1ms)\n  1 pending", Some(0)),
+            ("Running 1 test using 1 worker\n°\n  1 skipped", Some(0)),
+            // What a test is called says nothing of the run.
+            (
+                "✓ ignores skipped rows\n✓ shows 0 passed\n\n  2 passing (2ms)",
+                Some(2),
+            ),
+            ("✓ ignores skipped rows\n✓ shows 0 passed", None),
+            // Someone's own script: hk cannot tell, and does not guess.
+            ("all good", None),
+            ("", None),
+        ] {
+            assert_eq!(tests_run(out), want, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_run_without_any_test_is_not_a_pass() {
+        let found = |tested, empty: &[&str]| Found {
+            tested,
+            empty: empty.iter().map(|s| s.to_string()).collect(),
+            ..Found::default()
+        };
+        assert_eq!(
+            found(0, &["cargo test -p a"]).untested().as_deref(),
+            Some("`cargo test -p a` ran no tests")
+        );
+        assert_eq!(found(1, &["cargo test -p a"]).untested(), None);
+        // Only compiled, or only `verify.also`: said elsewhere.
+        assert_eq!(found(0, &[]).untested(), None);
+    }
+
+    #[test]
+    fn finding_no_test_is_not_a_failure() {
         let argv = |s: &str| crate::shell::split_words(s).unwrap();
         for c in ["pytest tests/a.py", "python3 -m pytest", "uv run pytest -q"] {
-            assert_eq!(no_verdict(&argv(c), 5), Some("ran no tests"), "{c}");
+            assert_eq!(no_verdict(&argv(c), 5, ""), Some("ran no tests"), "{c}");
             // 1 is a failed test; 2 and 4 may be a changed module that no
             // longer imports; 3 is pytest itself failing.
             for code in [1, 2, 3, 4] {
-                assert_eq!(no_verdict(&argv(c), code), None, "{c} {code}");
+                assert_eq!(no_verdict(&argv(c), code, ""), None, "{c} {code}");
             }
         }
-        assert_eq!(no_verdict(&argv("cargo test"), 5), None);
-        assert_eq!(no_verdict(&argv("sh check.sh"), 5), None);
+        assert_eq!(no_verdict(&argv("cargo test"), 5, ""), None);
+        assert_eq!(no_verdict(&argv("sh check.sh"), 5, ""), None);
+        let jest = "No tests found, exiting with code 1\nRun with `--passWithNoTests`";
+        for (c, out) in [
+            ("deno test -A", "error: No test modules found"),
+            (
+                "bun test",
+                "bun test v1\nerror: 0 test files matching **{.test",
+            ),
+            ("npx jest", jest),
+            ("vitest run", "No test files found, exiting with code 1"),
+            ("npx mocha", "Error: No test files found: \"test\""),
+            ("playwright test", "Error: No tests found"),
+        ] {
+            assert_eq!(no_verdict(&argv(c), 1, out), Some("ran no tests"), "{c}");
+            assert_eq!(no_verdict(&argv(c), 1, "1 failed"), None, "{c}");
+        }
+        // One package had no tests; another may have failed.
+        assert_eq!(no_verdict(&argv("pnpm -r run test"), 1, jest), None);
     }
 
     #[test]
