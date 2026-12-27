@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - After a shell edit, the rules that say most about the file are handed over first (`hk rules FILE` lists them in that order), and one that was only named, for lack of room, is handed the next time. `priority:` in a rule's frontmatter holds back one that applies to some of its files only.
+- `paths:` of a rule mean what they mean to Claude Code: `*.md` matches at any depth, `/*.md` only in the base folder, and `[...]` stands for characters.
 
 ## [1.20.0] - 2026-12-23
 
