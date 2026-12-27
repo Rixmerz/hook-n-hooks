@@ -1,0 +1,1 @@
+{"hk_verdict":1,"verdict":"failed","tests":null,"commands":["cargo test --workspace"],"text":"$ cargo test --workspace\n\u2717 1 failed, 11 passed\nFAIL tests::adds","tree":null}

@@ -429,6 +429,12 @@ number to watch is `sent back`, the turns that would have ended on failing
 tests (`uncovered` counts the passes that named lines no test executes). If it stays at zero for your projects, the check is not earning its
 time.
 
+Other programs ask with `hk verdict`, which prints one JSON object: `verdict`
+(`passed`, `failed` or `not_checked`), `tests` (how many ran, `null` when the
+output does not say), `commands`, `text` and `tree`. `--run CMD` judges that
+command instead of the tests of what changed, and `--last --session ID` tells
+how the last stop of a session was judged, without running anything.
+
 ## Compact at a good moment
 
 Claude Code compacts when the context crosses its own threshold, often in the

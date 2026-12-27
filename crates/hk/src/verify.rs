@@ -99,6 +99,10 @@ struct State {
     /// The tests passed but ran none of some changed lines (`verify.coverage`).
     /// Then `passed` is false: the tree is judged, not clean.
     uncovered: bool,
+    /// Nothing tested it (a command that could not run or ran no test, or no
+    /// test covers it).
+    /// Then `passed` is true: judged, and nothing failed.
+    unchecked: bool,
     /// Stops sent back in a row.
     blocks: u32,
 }
@@ -119,6 +123,7 @@ fn load(session: &str) -> Option<State> {
         passed: verdict == "pass",
         uncovered: verdict == "uncovered",
         blocks: it.next()?.parse().ok()?,
+        unchecked: it.next() == Some("unchecked"),
     })
 }
 
@@ -132,13 +137,19 @@ fn save(session: &str, st: &State) {
         (false, true) => "uncovered",
         (false, false) => "fail",
     };
-    let _ = std::fs::write(f, format!("{} {verdict} {}", st.fingerprint, st.blocks));
+    // Last, where an hk that does not know the word never looks.
+    let unchecked = if st.unchecked { " unchecked" } else { "" };
+    let line = format!("{} {verdict} {}{unchecked}", st.fingerprint, st.blocks);
+    let _ = std::fs::write(f, line);
 }
 
 /// Where the failing check of a project is remembered for the next session.
 fn project_file(root: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    root.hash(&mut h);
+    // One folder, one file: the hook and `hk verdict` may reach it by a link.
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .hash(&mut h);
     crate::paths::data_dir()
         .join("verify")
         .join(format!("project-{:016x}.txt", h.finish()))
@@ -475,6 +486,8 @@ struct Found {
     tested: usize,
     /// Test commands that exited 0 without running any test.
     empty: Vec<String>,
+    /// Tests that ran, while every test command says how many.
+    count: Option<u64>,
 }
 
 impl Found {
@@ -499,11 +512,18 @@ fn run_all(
     env: &[(String, String)],
 ) -> Found {
     let deadline = Instant::now() + Duration::from_secs(cfg.verify.timeout_secs);
-    let mut found = Found::default();
+    let mut found = Found {
+        count: (tests > 0).then_some(0),
+        ..Found::default()
+    };
     for (i, cmd) in cmds.iter().enumerate() {
         match run_one(hk, cmd, root, session, deadline, env) {
             Ran::Pass(Some(0)) if i < tests => found.empty.push(cmd.clone()),
-            Ran::Pass(_) => found.tested += usize::from(i < tests),
+            Ran::Pass(n) if i < tests => {
+                found.tested += 1;
+                found.count = found.count.zip(n).map(|(all, n)| all + n);
+            }
+            Ran::Pass(_) => {}
             Ran::Unknown(why) => found.unknown.push(why),
             Ran::Fail(code, text) => {
                 found.failure = Some((cmd.clone(), code, text, false));
@@ -577,56 +597,197 @@ pub fn stats() -> String {
     )
 }
 
-/// `hk verify [DIR] [--base REV]`: run the check now, whatever
+/// What a check asked for by hand, or by another program, found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Passed,
+    Failed,
+    /// Nothing tested it: no change, no test, only compiled, or a command
+    /// that could not run. A caller must not read it as a pass.
+    NotChecked,
+}
+
+/// The result of [`check`]. `hk verdict` prints it as one object, which is
+/// what other programs read: its keys only ever grow, and `hk_verdict` changes
+/// if one ever means something else.
+#[derive(Debug)]
+pub struct Verdict {
+    pub answer: Answer,
+    /// Tests that ran, on a pass whose commands all say how many.
+    pub tests: Option<u64>,
+    pub commands: Vec<String>,
+    /// Why it was not checked, or the output of what failed.
+    pub text: String,
+    /// Which state of the files a session's last Stop judged.
+    pub tree: Option<u64>,
+}
+
+impl Verdict {
+    fn not_checked(commands: Vec<String>, why: impl Into<String>) -> Self {
+        Verdict {
+            answer: Answer::NotChecked,
+            tests: None,
+            commands,
+            text: why.into(),
+            tree: None,
+        }
+    }
+
+    /// The exit code: 0 passed, 1 failed, 2 not checked.
+    pub fn code(&self) -> i32 {
+        match self.answer {
+            Answer::Passed => 0,
+            Answer::Failed => 1,
+            Answer::NotChecked => 2,
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "hk_verdict": 1,
+            "verdict": match self.answer {
+                Answer::Passed => "passed",
+                Answer::Failed => "failed",
+                Answer::NotChecked => "not_checked",
+            },
+            "tests": self.tests,
+            "commands": self.commands,
+            "text": self.text,
+            // As text: JSON numbers lose digits past 2^53.
+            "tree": self.tree.map(|t| t.to_string()),
+        })
+    }
+}
+
+/// `hk verify` and `hk verdict`: run the check now, whatever
 /// `verify.enabled` says and whether or not this tree was checked before.
-/// Prints the result and returns the exit code: 0 tests ran and passed, 1
-/// failed, 2 not checked, which includes "nothing to check" and "no test
-/// covers it": a caller that asked for a check must not read those as a pass.
-pub fn run_now(root: &Path, cfg: &Config, hk: &Path, base: Option<&str>) -> i32 {
-    let (changes, what) = match crate::base::by_hand(root, base) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("hk verify: {e}");
-            return 2;
+/// `run` is the caller's own command, judged like any test command and
+/// whatever changed. `say` gets each line worth showing as it is known.
+pub fn check(
+    root: &Path,
+    cfg: &Config,
+    hk: &Path,
+    base: Option<&str>,
+    run: Option<&str>,
+    say: &mut dyn FnMut(&str),
+) -> Verdict {
+    let (Work { cmds, tests, note }, also) = match run {
+        Some(cmd) => {
+            let work = Work {
+                cmds: vec![cmd.to_string()],
+                tests: 1,
+                note: None,
+            };
+            (work, false)
+        }
+        None => {
+            let (changes, what) = match crate::base::by_hand(root, base) {
+                Ok(v) => v,
+                Err(e) => return Verdict::not_checked(Vec::new(), e),
+            };
+            if changes.is_empty() {
+                return Verdict::not_checked(Vec::new(), format!("no changed files ({what})."));
+            }
+            say(&format!(
+                "Checking {what} ({} file(s)).",
+                changes.all().len()
+            ));
+            (work(root, cfg, &changes), !cfg.verify.also.is_empty())
         }
     };
-    if changes.is_empty() {
-        println!("not checked: no changed files ({what}).");
-        return 2;
+    if let Some(n) = &note {
+        say(n);
     }
-    println!("Checking {what} ({} file(s)).", changes.all().len());
-    let Work { cmds, tests, note } = work(root, cfg, &changes);
-    if let Some(n) = note {
-        println!("{n}");
+    if cmds.is_empty() && !also {
+        let why = "no command checks the changed files (set `verify.commands`).";
+        return Verdict::not_checked(cmds, why);
     }
-    if cmds.is_empty() && cfg.verify.also.is_empty() {
-        println!("not checked: no command checks the changed files (set `verify.commands`).");
-        return 2;
+    let mut cfg = cfg.clone();
+    if !also {
+        cfg.verify.also.clear();
     }
-    let found = run_all(hk, (&cmds, tests), root, "manual", cfg, &[]);
-    for u in &found.unknown {
-        println!("not checked: {u}");
-    }
+    let found = run_all(hk, (&cmds, tests), root, "manual", &cfg, &[]);
+    let commands = all_commands(&cmds, &cfg);
     if let Some((cmd, _, text, _)) = found.failure {
-        println!("$ {cmd}\n{text}");
-        return 1;
+        return Verdict {
+            answer: Answer::Failed,
+            tests: None,
+            commands,
+            text: format!("$ {cmd}\n{text}"),
+            tree: None,
+        };
     }
-    if let Some(why) = found.untested() {
-        println!("not checked: {why}.");
-        return 2;
+    let mut why = found.unknown.clone();
+    why.extend(found.untested().map(|w| format!("{w}.")));
+    if !why.is_empty() {
+        return Verdict::not_checked(commands, why.join("\nnot checked: "));
     }
-    if !found.unknown.is_empty() {
-        return 2;
-    }
-    println!("✓ {}", all_commands(&cmds, cfg).join(" && "));
+    say(&format!("✓ {}", commands.join(" && ")));
     for cmd in &found.empty {
-        println!("`{cmd}` ran no tests.");
+        say(&format!("`{cmd}` ran no tests."));
     }
-    if tests > 0 || !cfg.verify.also.is_empty() {
-        return 0;
+    if tests == 0 && !also {
+        return Verdict::not_checked(commands, "the files compile, but no test ran.");
     }
-    println!("not checked: the files compile, but no test ran.");
-    2
+    Verdict {
+        answer: Answer::Passed,
+        tests: found.count,
+        commands,
+        text: note.unwrap_or_default(),
+        tree: None,
+    }
+}
+
+/// `hk verdict --last --session ID`: how the last Stop of a session was judged,
+/// without running anything, for whoever decides what comes after the turn.
+pub fn last(root: &Path, session: &str, cfg: &Config) -> Verdict {
+    // What an earlier Stop found is no news once nobody checks any more.
+    if !cfg.verify.enabled {
+        return Verdict::not_checked(Vec::new(), "the check is off.");
+    }
+    let failing = || {
+        std::fs::read_to_string(project_file(root))
+            .ok()
+            .and_then(|s| s.split_once('\n').map(|(_, cmd)| cmd.to_string()))
+    };
+    let judged = load(session);
+    let tree = judged.as_ref().map(|s| s.fingerprint);
+    let (answer, text) = match judged {
+        None => (Answer::NotChecked, "no check of this session yet."),
+        Some(s) if s.unchecked => (Answer::NotChecked, "nothing tested the last turn."),
+        Some(s) if s.uncovered => (Answer::Passed, "some changed lines are not covered."),
+        Some(s) if s.passed => (Answer::Passed, ""),
+        // The change that failed is gone, so that stop had nothing to judge.
+        Some(_) if crate::base::since(root, session).is_empty() => {
+            (Answer::NotChecked, "what failed was undone.")
+        }
+        Some(_) => (
+            Answer::Failed,
+            "the tests still failed when the turn ended.",
+        ),
+    };
+    let commands = match answer {
+        Answer::Failed => failing().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    Verdict {
+        answer,
+        tests: None,
+        commands,
+        text: text.into(),
+        tree,
+    }
+}
+
+/// [`check`] as a person reads it. Returns the exit code.
+pub fn run_now(root: &Path, cfg: &Config, hk: &Path, base: Option<&str>) -> i32 {
+    let v = check(root, cfg, hk, base, None, &mut |line| println!("{line}"));
+    match v.answer {
+        Answer::Passed => {}
+        Answer::Failed => println!("{}", v.text),
+        Answer::NotChecked => println!("not checked: {}", v.text),
+    }
+    v.code()
 }
 
 /// Whether `out`, what [`stop`] just returned, says the tree is failing: it
@@ -732,6 +893,8 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
                 fingerprint: fp,
                 passed: true,
                 uncovered: false,
+                // Only compiled, or in no language hk can test: no test ran.
+                unchecked: !unknown.is_empty() || (tests == 0 && cfg.verify.also.is_empty()),
                 blocks: 0,
             },
         );
@@ -758,6 +921,7 @@ pub fn stop(root: &Path, session: &str, cfg: &Config, hk: &Path) -> Option<Value
             fingerprint: fp,
             passed: false,
             uncovered: false,
+            unchecked: false,
             blocks: if give_up { 0 } else { blocks },
         },
     );
@@ -807,6 +971,7 @@ fn uncovered_stop(
             fingerprint: fp,
             passed: false,
             uncovered: true,
+            unchecked: false,
             blocks: if give_up { 0 } else { blocks },
         },
     );
