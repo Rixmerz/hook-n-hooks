@@ -414,7 +414,10 @@ the full log is saved.
 It is on without any configuration, so no project needs an `hk.toml` to get
 it. It is the one hook that changes what Claude does rather than what it
 reads; `verify.enabled = false`, in a project's `.claude/hk.toml` or for every
-project in `~/.config/hk/hk.toml`, turns it off.
+project in `~/.config/hk/hk.toml`, turns it off. When it is the project's file,
+hk says once a session that nothing tested what Claude changed, and also when
+its `[verify]` changes during the session. A folder you did not trust cannot
+turn it off.
 
 `hk verify [DIR]` runs the same check by hand, on what changed since the branch
 left the main one, else on what is uncommitted, else on the last commit;

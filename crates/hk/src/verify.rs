@@ -38,9 +38,58 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Said when a project's own commands are left out ([`Config::load_for_hook`]).
-pub const UNTRUSTED: &str = "hk: the commands in this project's .claude/hk.toml were not run: the \
-     folder is not trusted in Claude Code (open `claude` in it once and accept).";
+/// Said when a project's own `[verify]` is left out ([`Config::load_for_hook`]).
+pub const UNTRUSTED: &str = "hk: what this project's .claude/hk.toml says about the check (its \
+     commands, or turning it off) was ignored: the folder is not trusted in Claude Code (open \
+     `claude` in it once and accept).";
+
+/// Remembers the project's `[verify]` as the session found it.
+pub fn note_config(session: &str, cwd: &Path) {
+    crate::session::write(
+        &crate::session::file(session, "verify-config"),
+        &format!("{:?}", Config::project_verify(cwd)),
+    );
+}
+
+/// Whether the project's own file turns the check off.
+pub fn off_in_project(cwd: &Path) -> bool {
+    Config::project_verify(cwd).get("enabled") == Some(&toml::Value::Boolean(false))
+}
+
+/// What the person must know about who decides the Stop check: that the
+/// project turned it off (once a session, when something changed), or that its
+/// `[verify]` is not the one the session began with. Claude can write that
+/// file, so silence here would let a turn end on red with nobody told.
+pub fn config_note(root: &Path, session: &str, cwd: &Path, cfg: &Config) -> Option<String> {
+    let now = format!("{:?}", Config::project_verify(cwd));
+    let file = crate::session::file(session, "verify-config");
+    let before = std::fs::read_to_string(&file).ok();
+    let changed = before.is_some_and(|b| b != now);
+    if changed {
+        crate::session::write(&file, &now);
+    }
+    // Off in the person's own config is not news to them.
+    if off_in_project(cwd) && !cfg.verify.enabled {
+        if crate::base::since(root, session).is_empty() {
+            return None;
+        }
+        return (crate::session::once(session, "verify-off") || changed).then(|| {
+            "hk verify: off in this folder (`verify.enabled = false` in .claude/hk.toml): nothing \
+             tested what Claude changed."
+                .to_string()
+        });
+    }
+    changed.then(|| {
+        let runs = match cfg.verify.commands.join("`, `") {
+            c if c.is_empty() => "the tests hk finds".to_string(),
+            c => format!("`{c}`"),
+        };
+        format!(
+            "hk verify: `[verify]` in .claude/hk.toml changed during this session; the check now \
+             runs {runs}."
+        )
+    })
+}
 
 /// What the last check of a session saw.
 #[derive(Debug, Default, PartialEq, Eq)]

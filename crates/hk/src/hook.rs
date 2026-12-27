@@ -503,12 +503,19 @@ fn session_of(input: &Value) -> String {
     )
 }
 
+/// Whether to keep where the session starts from: when the check runs, and
+/// when it is the project's own file that turned it off, which a stranger's
+/// cannot do and which is said only if the session changed something.
+fn follows_changes(cfg: &Config, cwd: &Path) -> bool {
+    cfg.verify.enabled || crate::verify::off_in_project(cwd)
+}
+
 /// UserPromptSubmit: remember what the user asked, for the note after a
 /// compaction. Independent of `[suggest]`.
 pub fn note_prompt(input: &Value) {
     let cwd = cwd_of(input);
     let cfg = Config::load(&cwd);
-    if cfg.verify.enabled {
+    if follows_changes(&cfg, &cwd) {
         crate::base::remember(&crate::paths::project_root(&cwd), &session_of(input));
     }
     if cfg.requests.enabled {
@@ -541,9 +548,14 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     let cwd = cwd_of(input);
     let (cfg, stranger) = Config::load_for_hook(&cwd);
     let session = session_of(input);
+    let root = crate::paths::project_root(&cwd);
     let mut notes = Vec::new();
-    if stranger && cfg.verify.enabled && crate::session::once(&session, "untrusted") {
-        notes.push(crate::verify::UNTRUSTED.to_string());
+    if stranger {
+        if cfg.verify.enabled && crate::session::once(&session, "untrusted") {
+            notes.push(crate::verify::UNTRUSTED.to_string());
+        }
+    } else if let Some(n) = crate::verify::config_note(&root, &session, &cwd, &cfg) {
+        notes.push(n);
     }
     let planning = input.get("permission_mode").and_then(Value::as_str) == Some("plan");
     if cfg.format.enabled && cfg.format.when == "stop" && !planning {
@@ -553,7 +565,6 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
             }
         }
     }
-    let root = crate::paths::project_root(&cwd);
     let mut out = hk
         // In plan mode nothing runs, and nothing was changed.
         .filter(|_| !planning)
@@ -799,7 +810,11 @@ pub fn session_start(input: &Value) -> Option<String> {
             notes.push('\n');
         }
     }
-    if cfg.verify.enabled {
+    // A compaction goes on with the same session, and its first `[verify]`.
+    if input.get("source").and_then(Value::as_str) != Some("compact") {
+        crate::verify::note_config(&session_of(input), &cwd);
+    }
+    if follows_changes(&cfg, &cwd) {
         crate::base::remember(&crate::paths::project_root(&cwd), &session_of(input));
         if let Some(n) = crate::verify::session_note(&crate::paths::project_root(&cwd)) {
             notes.push_str(&n);
