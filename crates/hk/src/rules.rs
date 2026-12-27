@@ -105,7 +105,40 @@ fn expand(glob: &str) -> Vec<String> {
         .collect()
 }
 
-/// `**` crosses folders, `*` and `?` do not.
+/// The characters `[...]` stands for, and what follows it; `None` when the
+/// `[` never closes, which makes the whole pattern invalid.
+fn bracket(rest: &[char]) -> Option<(&[char], &[char])> {
+    // A `]` right after `[` or `[!` is one of the characters.
+    let from = usize::from(matches!(rest, ['!' | '^', ..])) + 1;
+    let close = (from..rest.len()).find(|i| rest[*i] == ']')?;
+    Some((&rest[..close], &rest[close + 1..]))
+}
+
+fn in_bracket(set: &[char], c: char) -> bool {
+    let (not, set) = match set {
+        ['!' | '^', set @ ..] => (true, set),
+        set => (false, set),
+    };
+    let mut found = false;
+    let mut i = 0;
+    while i < set.len() {
+        match set[i..] {
+            [a, '-', b, ..] => {
+                found |= (a..=b).contains(&c);
+                i += 3;
+            }
+            [a, ..] => {
+                found |= a == c;
+                i += 1;
+            }
+            [] => break,
+        }
+    }
+    found != not
+}
+
+/// `**` crosses folders, `*`, `?` and `[...]` do not; `\\` takes the next
+/// character as it is.
 fn glob(pattern: &[char], path: &[char]) -> bool {
     match pattern {
         [] => path.is_empty(),
@@ -118,6 +151,10 @@ fn glob(pattern: &[char], path: &[char]) -> bool {
             .take_while(|i| *i == 0 || path[i - 1] != '/')
             .any(|i| glob(rest, &path[i..])),
         ['?', rest @ ..] => matches!(path, [c, p @ ..] if *c != '/' && glob(rest, p)),
+        ['[', rest @ ..] => bracket(rest).is_some_and(|(set, rest)| {
+            matches!(path, [c, p @ ..] if *c != '/' && in_bracket(set, *c) && glob(rest, p))
+        }),
+        ['\\', c, rest @ ..] => matches!(path, [d, p @ ..] if c == d && glob(rest, p)),
         [c, rest @ ..] => matches!(path, [d, p @ ..] if c == d && glob(rest, p)),
     }
 }
@@ -125,8 +162,15 @@ fn glob(pattern: &[char], path: &[char]) -> bool {
 fn matches(rule: &Rule, rel: &str) -> bool {
     let path: Vec<char> = rel.chars().collect();
     rule.paths.iter().flat_map(|p| expand(p)).any(|p| {
-        let p: Vec<char> = p.trim_start_matches("./").chars().collect();
-        glob(&p, &path)
+        let p = p.trim_start_matches("./");
+        // As in Claude Code: a pattern without a slash matches at any depth,
+        // and one that starts with it only from the base directory.
+        let p = match p.strip_prefix('/') {
+            Some(rooted) => rooted.to_string(),
+            None if p.contains('/') => p.to_string(),
+            None => format!("**/{p}"),
+        };
+        glob(&p.chars().collect::<Vec<char>>(), &path)
     })
 }
 
@@ -366,7 +410,16 @@ mod tests {
             ("**/*.py", "a.py", true),
             ("**/*.py", "x/y/a.py", true),
             ("**/*.py", "a.pyi", false),
-            ("*.py", "x/a.py", false),
+            ("*.py", "x/a.py", true),
+            ("/*.py", "a.py", true),
+            ("/*.py", "x/a.py", false),
+            ("src/*.py", "x/src/a.py", false),
+            ("**/[ab]*.py", "x/b1.py", true),
+            ("**/[!ab]*.py", "x/b1.py", false),
+            ("**/v[0-9].py", "v7.py", true),
+            // An unclosed `[` matches nothing; escaped, it is itself.
+            ("photos [2024/**", "photos [2024/a.png", false),
+            ("photos \\[2024/**", "photos [2024/a.png", true),
             ("**/*.{ts,tsx}", "x/a.tsx", true),
             ("src/**", "src/x/a.go", true),
             ("src/**/*.go", "src/a.go", true),
