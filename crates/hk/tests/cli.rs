@@ -334,8 +334,10 @@ fn verify_repo(name: &str, toml: &str) -> std::path::PathBuf {
 fn trust(repo: &std::path::Path, accepted: bool) {
     let dir = repo.parent().unwrap().join("claude");
     std::fs::create_dir_all(&dir).unwrap();
+    // Claude Code keeps the real path; on macOS the temporary folder is a link.
+    let real = std::fs::canonicalize(repo).unwrap();
     let v = serde_json::json!({"projects": {
-        repo.to_str().unwrap(): {"hasTrustDialogAccepted": accepted}}});
+        real.to_str().unwrap(): {"hasTrustDialogAccepted": accepted}}});
     std::fs::write(dir.join(".claude.json"), v.to_string()).unwrap();
 }
 
