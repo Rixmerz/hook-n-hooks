@@ -1,3 +1,4 @@
 # Fixtures and snapshots are byte-exact captures: never convert line endings.
 crates/hk/tests/fixtures/** -text
 *.snap -text
+crates/hk/tests/verdict/** -text

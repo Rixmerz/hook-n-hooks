@@ -44,6 +44,14 @@ Usage:
       2 when nothing tested the changes (no change, no test, only compiled, or
       a command that could not run).
       --stats prints what the Stop-time checks have found so far.
+  hk verdict [DIR] [--base REV | --run CMD] [--timeout SECS]
+  hk verdict [DIR] --last --session ID
+      The same check for other programs: one JSON object with `verdict`
+      (passed, failed or not_checked), `tests` (how many ran, null when
+      unknown), `commands`, `text` and `tree`. --run CMD judges that command
+      in DIR, whatever changed; --timeout replaces `verify.timeout_secs`.
+      --last tells how the last Stop of a session was judged, without running
+      anything; `tree` stays the same while what it judged does.
   hk compact <request|next|loaded|mode|show|stats> [--session ID] [--cwd DIR]
       The compaction at a good moment: what the plugin's module calls (the
       agent's `compact` tool stores its request; `next` says what to do once
@@ -107,6 +115,7 @@ fn main() {
         Some("affected") => affected_cmd(&args[1..]),
         Some("why") => why_cmd(&args[1..]),
         Some("verify") => verify_cmd(&args[1..]),
+        Some("verdict") => verdict_cmd(&args[1..]),
         Some("compact") => compact_cmd(&args[1..]),
         Some("find") => {
             let query = args[1..].join(" ");
@@ -437,24 +446,75 @@ fn verify_cmd(args: &[String]) -> i32 {
         return 0;
     }
     let base = flag(args, "--base");
-    let dir = args
-        .iter()
-        .find(|a| !a.starts_with("--") && Some(*a) != base.as_ref())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    let root = hk::paths::project_root(&std::fs::canonicalize(&dir).unwrap_or(dir));
+    let root = hk::paths::project_root(&folder(args, &["--base"]));
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("hk verify: cannot find the hk binary");
         return 2;
     };
-    // The Stop hook's rule holds here too: programs call this one (Relay's
-    // gates, scripts), and a cloned repository's commands are a stranger's.
+    // The Stop hook's rule holds here too: a script may be the one calling,
+    // and a cloned repository's commands are a stranger's.
     let (cfg, stranger) = hk::config::Config::load_for_hook(&root);
     if stranger {
         println!("{}", hk::verify::UNTRUSTED);
     }
     hk::verify::run_now(&root, &cfg, &exe, base.as_deref())
+}
+
+/// `hk verdict ...`: the same check for other programs, always one JSON
+/// object. A command of its own, so that an hk without it says so at once
+/// instead of running something else.
+fn verdict_cmd(args: &[String]) -> i32 {
+    let given = ["--base", "--run", "--timeout", "--session"];
+    let [base, run, limit, session] = given.map(|name| flag(args, name));
+    let dir = folder(args, &given);
+    let root = hk::paths::project_root(&dir);
+    let (mut cfg, stranger) = hk::config::Config::load_for_hook(&root);
+    let v = if args.iter().any(|a| a == "--last") {
+        let session = hk::hook::sanitize_session(&session.unwrap_or_default());
+        hk::verify::last(&root, &session, &cfg)
+    } else {
+        let Ok(exe) = std::env::current_exe() else {
+            eprintln!("hk verdict: cannot find the hk binary");
+            return 2;
+        };
+        if stranger {
+            eprintln!("{}", hk::verify::UNTRUSTED);
+        }
+        if let Some(secs) = limit.and_then(|s| s.parse().ok()) {
+            cfg.verify.timeout_secs = secs;
+        }
+        // A command runs where it was asked for: one folder of a repository
+        // may have its own `npm test`.
+        let at = if run.is_some() { dir } else { root };
+        hk::verify::check(
+            &at,
+            &cfg,
+            &exe,
+            base.as_deref(),
+            run.as_deref(),
+            &mut |_| {},
+        )
+    };
+    println!("{}", v.json());
+    v.code()
+}
+
+/// The folder a command names, else the current one. `with_value` are the
+/// flags whose value, the word after them, is not it.
+fn folder(args: &[String], with_value: &[&str]) -> std::path::PathBuf {
+    let mut named = None;
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if with_value.contains(&a.as_str()) {
+            rest.next();
+        } else if !a.starts_with("--") && named.is_none() {
+            named = Some(std::path::PathBuf::from(a));
+        }
+    }
+    let dir = named
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    std::fs::canonicalize(&dir).unwrap_or(dir)
 }
 
 /// `hk compact ...`: the plugin's module reaches the compaction through

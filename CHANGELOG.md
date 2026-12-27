@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk verdict`: the check for other programs. One JSON object says passed, failed or not checked, and how many tests ran; `--run CMD` judges that command, and `--last --session ID` tells how a session's last stop was judged.
+
 ### Changed
 
 - **A run that executed no test is not a pass.** `cargo test`, `go test`, `deno test`, `bun test`, `node --test`, mocha, and jest and vitest with `passWithNoTests`, exit 0 with nothing to run, and most runners with every test skipped: the Stop check now says "not checked", and `hk verify` exits 2. Nor is it a failure where the runner exits 1 because it found none.

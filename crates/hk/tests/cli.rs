@@ -440,6 +440,135 @@ fn verify_by_hand_does_not_call_unchecked_work_a_pass() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// `hk verdict` is read by other programs (Relay keeps a copy of these
+/// samples): the same keys, and the same kind of value in each.
+#[cfg(unix)]
+#[test]
+fn the_verdict_for_programs_keeps_its_shape() {
+    let repo = verify_repo("verify-json", "");
+    let run = |cmd: &str| {
+        let (code, out, _) = hk_in(&repo, &["verdict", ".", "--run", cmd]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        (code, v)
+    };
+    let sample = |name: &str| -> serde_json::Value {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/verdict/");
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}{name}.json")).unwrap())
+            .unwrap()
+    };
+    for (cmd, want, name) in [
+        (
+            "printf 'test result: ok. 12 passed; 0 failed\\n'",
+            0,
+            "passed",
+        ),
+        ("echo broken; exit 1", 1, "failed"),
+        (
+            "printf 'test result: ok. 0 passed; 0 failed\\n'",
+            2,
+            "not_checked",
+        ),
+    ] {
+        let (code, got) = run(cmd);
+        let want_v = sample(name);
+        assert_eq!(code, want, "{cmd}: {got}");
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(keys(&got), keys(&want_v));
+        for k in ["hk_verdict", "verdict", "tests"] {
+            assert_eq!(got[k], want_v[k], "{k} of {name}");
+        }
+        assert_eq!(got["commands"], serde_json::json!([cmd]));
+        assert!(got["text"].is_string());
+    }
+    // Where it was asked for, which may be one folder of the repository.
+    std::fs::create_dir_all(repo.join("web")).unwrap();
+    let (code, out, _) = hk_in(&repo, &["verdict", "web", "--run", "touch here"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(repo.join("web/here").exists());
+    // Also when the folder is called like the command.
+    std::fs::create_dir_all(repo.join("go")).unwrap();
+    let script = repo.join("go/go");
+    std::fs::write(&script, "#!/bin/sh\ntouch there\n").unwrap();
+    let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&script, runs).unwrap();
+    let (code, out, _) = hk_in(&repo, &["verdict", "./go", "--run", "./go"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(repo.join("go/there").exists());
+    // A command that says nothing of tests: it passed, and nobody counted.
+    let (code, v) = run("true");
+    assert_eq!((code, &v["tests"]), (0, &serde_json::Value::Null), "{v}");
+    let (code, out, _) = hk_in(
+        &repo,
+        &["verdict", ".", "--run", "sleep 5", "--timeout", "1"],
+    );
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("still running at the time limit"), "{out}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// What Relay asks before it starts the next leg.
+#[cfg(unix)]
+#[test]
+fn the_last_stop_of_a_session_can_be_asked_for() {
+    let toml = "[verify]\ncommands = [\"sh check.sh\"]\nmax_blocks = 1\n";
+    let repo = verify_repo("verify-last", toml);
+    let last = || {
+        let (code, out, _) = hk_in(&repo, &["verdict", ".", "--last", "--session", "v"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        (code, v["verdict"].as_str().unwrap().to_string(), v)
+    };
+    session_begins(&repo);
+    let (code, verdict, _) = last();
+    assert_eq!((code, verdict.as_str()), (2, "not_checked"));
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+    // Let through on red: the person is told, and so is whoever asks.
+    std::fs::write(repo.join("state.txt"), "worse\n").unwrap();
+    assert!(stop_hook(&repo)["decision"].is_null());
+    let (code, verdict, v) = last();
+    assert_eq!((code, verdict.as_str()), (1, "failed"), "{v}");
+    assert_eq!(v["commands"], serde_json::json!(["sh check.sh"]));
+    // A turn that changes nothing leaves the same tree: nothing new to say.
+    assert!(v["tree"].is_string(), "{v}");
+    stop_hook(&repo);
+    assert_eq!(last().2["tree"], v["tree"]);
+    std::fs::write(repo.join("state.txt"), "ok again\n").unwrap();
+    stop_hook(&repo);
+    assert_eq!(last().0, 0);
+    // Broken, then put back as it was: nothing is red any more.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    stop_hook(&repo);
+    assert_eq!(last().0, 1);
+    std::fs::write(repo.join("state.txt"), "ok again\n").unwrap();
+    stop_hook(&repo);
+    assert_ne!(last().0, 1);
+    // Red, and then nobody checks any more: an old answer is no answer.
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    stop_hook(&repo);
+    assert_eq!(last().0, 1);
+    std::fs::write(repo.join(".claude/hk.toml"), "[verify]\nenabled = false\n").unwrap();
+    assert_eq!(last().1, "not_checked");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A turn that no test covers did not pass: nobody knows.
+#[cfg(unix)]
+#[test]
+fn a_last_stop_that_tested_nothing_is_not_a_pass() {
+    let repo = verify_repo("verify-last-untested", "");
+    session_begins(&repo);
+    std::fs::write(repo.join("tax.py"), "def vat(x):\n    return x * 0.2\n").unwrap();
+    let stop = stop_hook(&repo);
+    assert!(stop["decision"].is_null(), "{stop}");
+    let args = ["verdict", ".", "--last", "--session", "v"];
+    let (code, out, _) = hk_in(&repo, &args);
+    assert_eq!(code, 2, "{stop} {out}");
+    assert!(out.contains("nothing tested the last turn"), "{stop} {out}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// `cargo test` exits 0 for a crate without a single test.
 #[cfg(unix)]
 #[test]
@@ -450,7 +579,7 @@ fn a_crate_without_tests_is_not_a_pass() {
     std::fs::write(repo.join(".gitignore"), "target\nCargo.lock\n").unwrap();
     std::fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"untested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     std::fs::write(&lib, "pub fn vat(x: f64) -> f64 {\n    x * 0.19\n}\n").unwrap();
@@ -460,7 +589,7 @@ fn a_crate_without_tests_is_not_a_pass() {
     let (code, out, _) = hk_in(&repo, &["verify"]);
     assert_eq!(code, 2, "{out}");
     assert!(
-        out.contains("not checked: `cargo test -p x` ran no tests"),
+        out.contains("not checked: `cargo test -p untested` ran no tests"),
         "{out}"
     );
     // At a stop it is said, and holds nothing back.
@@ -916,7 +1045,7 @@ fn a_check_turned_off_is_said_once_and_a_stranger_cannot_turn_it_off() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"cloned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     std::fs::write(&lib, "#[test]\nfn holds() {\n    assert!(true);\n}\n").unwrap();
