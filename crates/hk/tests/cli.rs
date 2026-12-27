@@ -510,6 +510,66 @@ fn the_verdict_for_programs_keeps_its_shape() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// Relay's queue: its hook keeps the prompt from Claude while hk's, on the same
+/// submit, records it. Whichever writes first, Claude must not be told of it.
+#[cfg(unix)]
+#[test]
+fn a_prompt_another_program_holds_is_not_shown_to_claude() {
+    let repo = verify_repo("requests-held", "[verify]\nenabled = false\n");
+    let submit = |prompt: &str| {
+        let input = serde_json::json!({"session_id": "v", "cwd": repo, "prompt": prompt});
+        hook_in(&repo, "user-prompt-submit", input);
+    };
+    let hold = |prompt: &str| {
+        let mut child = Command::new(HK)
+            .args(["requests", "hold", "--session", "v", "--by", "relay"])
+            .current_dir(&repo)
+            .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+            .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
+            .env("HK_CONFIG", "/nonexistent/hk.toml")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(prompt.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    };
+    session_begins(&repo);
+    submit("add the login test");
+    submit(">> drop the old tables");
+    hold(">> drop the old tables");
+    hold("rename the module\nand its docs");
+    submit("rename the module\nand its docs");
+    let told = |session: &str, source: &str| {
+        let input = serde_json::json!({"session_id": session, "cwd": repo, "source": source});
+        hook_in(&repo, "session-start", input)
+    };
+    for note in [told("v", "compact"), told("other", "startup")] {
+        assert!(note.contains("add the login test"), "{note}");
+        assert!(!note.contains("old tables"), "{note}");
+        assert!(!note.contains("rename the module"), "{note}");
+    }
+    let (_, list, _) = hk_in(&repo, &["requests", "list", "--here"]);
+    assert_eq!(list.matches("[held by relay]").count(), 2, "{list}");
+    // Asked again, and this time it reaches Claude: open like any other.
+    submit(">> drop the old tables");
+    assert!(told("v", "compact").contains("old tables"));
+    let (code, _, _) = hk_in(
+        &repo,
+        &[
+            "requests",
+            "done",
+            "2",
+            "--evidence",
+            "relay: goal met",
+            "--here",
+        ],
+    );
+    assert_eq!(code, 0, "a held request closes like an open one");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// What Relay asks before it starts the next leg.
 #[cfg(unix)]
 #[test]
