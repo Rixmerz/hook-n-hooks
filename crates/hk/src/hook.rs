@@ -452,7 +452,9 @@ fn post_shell(input: &Value, cwd: &Path, cfg: &Config) -> Option<Value> {
         }
     }
     if cfg.rules.enabled {
-        notes.extend(crate::rules::hand_over(&files, &root, &session));
+        // What the checks found goes whole; the rules take the room left.
+        let used = notes.iter().map(|n: &String| n.chars().count() + 1).sum();
+        notes.extend(crate::rules::hand_over(&files, &root, &session, used));
     }
     added_context(notes)
 }
