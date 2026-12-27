@@ -708,6 +708,56 @@ fn a_shell_edit_gets_the_rules_an_edit_would() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// The rules for the language must not lose their place to the general ones,
+/// and a rule only named is not one handed over.
+#[cfg(unix)]
+#[test]
+fn the_rules_that_say_most_about_the_file_go_first() {
+    let repo = verify_repo("shell-rules-order", "[check]\nenabled = false\n");
+    std::fs::create_dir_all(repo.join(".claude/rules")).unwrap();
+    let rule = |name: &str, paths: &str, size: usize| {
+        let body = format!("{name} says {}", "x".repeat(size));
+        // One that applies to some of those files only, and says so.
+        let held = if name == "aab-framework" {
+            "priority: 80\n"
+        } else {
+            ""
+        };
+        let text = format!("---\npaths: \"{paths}\"\n{held}---\n{body}\n");
+        std::fs::write(repo.join(format!(".claude/rules/{name}.md")), text).unwrap();
+    };
+    rule("aaa-general", "**/*.{py,go,txt}", 2_500);
+    rule("aab-framework", "**/*.txt", 2_500);
+    rule("bbb-style", "**/*.txt", 4_000);
+    rule("zzz-language", "**/*.txt", 5_500);
+    session_begins(&repo);
+    let edit = |n: u32| {
+        std::fs::write(
+            repo.join("state.txt"),
+            format!("ok {n}{}\n", "!".repeat(n as usize)),
+        )
+        .unwrap();
+        let input = serde_json::json!({"session_id": "v", "cwd": repo, "tool_name": "Bash",
+            "tool_input": {"command": "sed -i s/a/b/ state.txt"}, "tool_response": {"stdout": ""}});
+        hook_in(&repo, "post-tool-use", input)
+    };
+    let first = edit(1);
+    let has = |text: &str, what: &str| assert!(text.contains(what), "{what}");
+    // Among those for the same files the longest one goes first, and a general
+    // one that still fits does not wait.
+    has(&first, "zzz-language says");
+    has(&first, "aaa-general says");
+    has(&first, "bbb-style.md");
+    assert!(!first.contains("bbb-style says"));
+    assert!(first.find("zzz-language says") < first.find("aaa-general says"));
+    assert!(first.chars().count() < 10_000);
+    let second = edit(2);
+    has(&second, "bbb-style says");
+    has(&second, "aab-framework says");
+    assert_eq!(edit(3), "");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_background_process_does_not_hold_the_run() {

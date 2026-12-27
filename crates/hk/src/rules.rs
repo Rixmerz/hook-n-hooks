@@ -13,15 +13,33 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Claude Code cuts the context a hook adds at 10,000 characters: past this
-/// many, the remaining rules are named and Claude reads them.
-const MAX_CHARS: usize = 7_000;
+/// many, the remaining rules are named and Claude reads them. What is left is
+/// for those names.
+const MAX_CHARS: usize = 9_300;
+/// The room for them.
+const MAX_NAMES: usize = 500;
+
+/// The `priority:` of a rule that does not say one. Claude Code ignores the
+/// field. hk hands the lowest number first, so a set can hold back the rules
+/// that only apply to some of the files their `paths:` match.
+const PRIORITY: i64 = 50;
 
 /// A rule file with a `paths:` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub file: PathBuf,
     pub paths: Vec<String>,
+    priority: i64,
     body: String,
+}
+
+/// The `priority:` of a rule's frontmatter.
+fn priority(text: &str) -> i64 {
+    text.lines()
+        .skip(1)
+        .take_while(|l| l.trim_end() != "---")
+        .find_map(|l| l.strip_prefix("priority:")?.trim().parse().ok())
+        .unwrap_or(PRIORITY)
 }
 
 /// The `paths:` of a rule's frontmatter and the text after it.
@@ -124,10 +142,12 @@ fn read_dir(dir: &Path, depth: usize, out: &mut Vec<Rule>) {
                 read_dir(&p, depth - 1, out);
             }
         } else if p.extension().is_some_and(|e| e == "md") {
-            if let Some((paths, body)) = std::fs::read_to_string(&p).ok().and_then(|t| parse(&t)) {
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            if let Some((paths, body)) = parse(&text) {
                 out.push(Rule {
                     file: p,
                     paths,
+                    priority: priority(&text),
                     body,
                 });
             }
@@ -135,7 +155,9 @@ fn read_dir(dir: &Path, depth: usize, out: &mut Vec<Rule>) {
     }
 }
 
-/// The user's and the project's rules that apply to `file`.
+/// The user's and the project's rules that apply to `file`, the ones that say
+/// most about it first: by `priority`, then the narrowest `paths`, then the
+/// longest, which is the hardest to find room for later.
 pub fn applying(file: &Path, root: &Path) -> Vec<Rule> {
     let mut all = Vec::new();
     read_dir(
@@ -149,6 +171,10 @@ pub fn applying(file: &Path, root: &Path) -> Vec<Rule> {
     };
     let rel = rel.to_string_lossy().replace('\\', "/");
     all.retain(|r| matches(r, &rel));
+    all.sort_by_key(|r| {
+        let width: usize = r.paths.iter().map(|p| expand(p).len()).sum();
+        (r.priority, width, std::cmp::Reverse(r.body.len()))
+    });
     all
 }
 
@@ -206,30 +232,37 @@ pub fn loaded(input: &Value, session: &str) {
 }
 
 /// The rules for `files` that this session has not got yet, to hand to
-/// Claude. Marks them as handed.
-pub fn hand_over(files: &[PathBuf], root: &Path, session: &str) -> Option<String> {
+/// Claude with the `used` characters the hook already has to say. Marks the
+/// ones handed. One that found no room is only named, and is handed the next
+/// time there is; one that never fits is named once.
+pub fn hand_over(files: &[PathBuf], root: &Path, session: &str, used: usize) -> Option<String> {
+    let room = MAX_CHARS.saturating_sub(used);
     let mut out = String::new();
-    let mut left = Vec::new();
+    let mut left: Vec<String> = Vec::new();
     for rule in files.iter().flat_map(|f| applying(f, root)) {
-        if !mark(session, &rule.file) {
+        let name = rule.file.display().to_string();
+        if left.contains(&name) || seen(session).contains(&name) {
             continue;
         }
-        tally("hk", &rule.file);
-        if out.chars().count() + rule.body.chars().count() > MAX_CHARS {
-            left.push(rule.file.display().to_string());
-        } else {
-            out.push_str(&format!(
-                "[hk] rules for the file you just changed through the shell ({}):\n{}\n\n",
-                rule.file.display(),
-                rule.body
-            ));
+        let block = format!(
+            "[hk] rules for the file you just changed through the shell ({name}):\n{}\n\n",
+            rule.body
+        );
+        let size = block.chars().count();
+        if out.chars().count() + size <= room {
+            mark(session, &rule.file);
+            tally("hk", &rule.file);
+            out.push_str(&block);
+            continue;
         }
+        if size > MAX_CHARS {
+            mark(session, &rule.file);
+        }
+        tally("named", &rule.file);
+        left.push(name);
     }
     if !left.is_empty() {
-        out.push_str(&format!(
-            "[hk] more rules apply to the file you just changed; read them now: {}\n",
-            left.join(", ")
-        ));
+        out.push_str(&to_read(&left));
     }
     if out.is_empty() {
         return None;
@@ -238,6 +271,26 @@ pub fn hand_over(files: &[PathBuf], root: &Path, session: &str) -> Option<String
         "[hk] Check what you wrote against these rules and fix what does not follow them.",
     );
     Some(out)
+}
+
+/// The rules that found no room, by name. Past the cut Claude Code shows
+/// none of what the hook says whole, so a long list ends early.
+fn to_read(left: &[String]) -> String {
+    let mut said =
+        String::from("[hk] more rules apply to the file you just changed; read them now: ");
+    for (i, name) in left.iter().enumerate() {
+        if i > 0 && said.chars().count() + name.chars().count() > MAX_NAMES {
+            let rest = left.len() - i;
+            said.push_str(&format!(" and {rest} more (`hk rules FILE` lists them)"));
+            break;
+        }
+        if i > 0 {
+            said.push_str(", ");
+        }
+        said.push_str(name);
+    }
+    said.push('\n');
+    said
 }
 
 /// `hk rules [FILE]`: the rules that apply to a file, or how rules reached
@@ -252,9 +305,10 @@ pub fn report(file: Option<&Path>, cwd: &Path) -> String {
         };
         return format!(
             "Path-scoped rules that reached Claude:\n  loaded by Claude Code: {}\n  \
-             handed over by hk after a shell edit: {}",
+             handed over by hk after a shell edit: {}\n  only named, for lack of room: {}",
             count("claude"),
-            count("hk")
+            count("hk"),
+            count("named")
         );
     };
     let file = cwd.join(file);
@@ -271,6 +325,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_list_of_names_stays_under_the_cut() {
+        let left: Vec<String> = (0..40)
+            .map(|i| format!("/home/ana/projects/shop/.claude/rules/good-practices/{i}.md"))
+            .collect();
+        let said = to_read(&left);
+        assert!(said.chars().count() + MAX_CHARS + 100 < 10_000, "{said}");
+        assert!(said.contains("/0.md, ") && said.contains(" more (`hk rules FILE`"));
+        assert!(to_read(&left[..2])
+            .ends_with("/0.md, /home/ana/projects/shop/.claude/rules/good-practices/1.md\n"));
+    }
+
+    #[test]
     fn reads_every_way_to_write_paths() {
         let list = "---\ndescription: x\npaths:\n  - \"**/*.py\"\n  - 'a/*.md'\n---\n# T\nbody\n";
         assert_eq!(
@@ -281,6 +347,8 @@ mod tests {
         assert_eq!(parse(line).unwrap().0, ["**/*.{ts,tsx}", "src/**"]);
         let flow = "---\npaths: [\"*.rs\", 'b']\nother:\n  - no\n---\nb";
         assert_eq!(parse(flow).unwrap().0, ["*.rs", "b"]);
+        assert_eq!(priority("---\npaths: a\npriority: 80\n---\nb"), 80);
+        assert_eq!(priority("---\npaths: a\n---\npriority: 3"), PRIORITY);
         // Always loaded: not hk's business.
         assert_eq!(parse("---\ndescription: x\n---\nb"), None);
         assert_eq!(parse("# no frontmatter"), None);
@@ -291,6 +359,7 @@ mod tests {
         let rule = |p: &str| Rule {
             file: PathBuf::new(),
             paths: vec![p.into()],
+            priority: PRIORITY,
             body: String::new(),
         };
         for (p, f, want) in [

@@ -318,6 +318,13 @@ to git, and count as this session's work. It also hands Claude the rules that
 match, once per session and rule, and again after a compaction. Rules Claude
 Code loaded by itself are not repeated.
 
+Claude Code cuts what a hook adds at 10,000 characters, so the rules that say
+most about the file go first: those with the fewest `paths:`, then the longest.
+A rule that applies only to some of the files it matches (a framework's) can
+hold itself back with `priority: 80` in its frontmatter; the default is 50, and
+Claude Code ignores the field. One that finds no room is named, and handed the
+next time.
+
 `hk rules FILE` lists the rules that apply to a file, and `hk rules` counts how
 many reached Claude by each way. The files a single command wrote are limited
 to 5 checks and 20 seconds; it needs a git repository.

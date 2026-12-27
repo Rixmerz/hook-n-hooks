@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `hk verify`, run by hand or by another program, leaves out the commands of a folder nobody trusted in Claude Code, like the Stop check. A cloned repository's `hk.toml` could run its commands through it.
 
+### Fixed
+
+- After a shell edit, the rules that say most about the file are handed over first (`hk rules FILE` lists them in that order), and one that was only named, for lack of room, is handed the next time. `priority:` in a rule's frontmatter holds back one that applies to some of its files only.
+
 ## [1.20.0] - 2026-12-23
 
 ### Added
