@@ -97,6 +97,10 @@ Usage:
       or outside a session: the current one): every request the user made,
       open until closed with evidence (a commit, a URL or text) or dropped
       with a reason. Open ones are shown at SessionStart and at Stop.
+  hk requests hold --session ID --by NAME
+      For a program whose own hook kept a prompt from Claude to ask for it
+      later (a queue): reads the prompt from stdin. Claude is not shown it as
+      open; `done` and `drop` close it as usual.
   hk requests drop [--older DURATION] [--session ID] --reason TEXT [--here] [--json]
       Drop every open request older than DURATION (12h, 7d, 2w) and/or from
       one session, with one reason. Ids never change.

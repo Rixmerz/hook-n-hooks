@@ -177,6 +177,9 @@ fn last_message(tail: &[u8]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Open,
+    /// Kept from Claude by the program named: it will ask for it, and close
+    /// it, in its own time. Claude is not told, so it does not go ahead.
+    Held(String),
     Done(String),
     Dropped(String),
 }
@@ -195,6 +198,7 @@ impl Request {
     fn json(&self) -> Value {
         let (status, note) = match &self.status {
             Status::Open => ("open", None),
+            Status::Held(by) => ("held", Some(by)),
             Status::Done(e) => ("done", Some(e)),
             Status::Dropped(r) => ("dropped", Some(r)),
         };
@@ -266,6 +270,7 @@ pub(crate) fn append(file: &Path, event: &Value) -> std::io::Result<()> {
 pub fn load(file: &Path) -> Vec<Request> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let mut all: Vec<Request> = Vec::new();
+    let mut holds = Vec::new();
     for v in text
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -292,10 +297,57 @@ pub fn load(file: &Path) -> Vec<Request> {
                     r.closed_ts = Some(ts);
                 }
             }
+            Some("hold") => holds.push((ts, v)),
             _ => {}
         }
     }
+    // Both hooks run on the same submit, so a hold can be written before the
+    // request it is about: matched last, by what was asked and when.
+    for (ts, v) in holds {
+        let held = all
+            .iter_mut()
+            .filter(|r| {
+                r.status == Status::Open
+                    && v["session"] == r.session.as_str()
+                    && v["text"] == r.text.as_str()
+                    && r.ts.abs_diff(ts) <= HOLD_WINDOW
+            })
+            .min_by_key(|r| r.ts.abs_diff(ts));
+        if let Some(r) = held {
+            r.status = Status::Held(v["by"].as_str().unwrap_or("another program").to_string());
+        }
+    }
     all
+}
+
+/// Seconds between a request and the hold about it: one submit wrote both.
+const HOLD_WINDOW: u64 = 30;
+
+/// Another program's hook kept `prompt` from Claude (a queue such as Relay's).
+pub fn hold(file: &Path, session: &str, prompt: &str, by: &str, now: u64) -> std::io::Result<()> {
+    let ev = json!({"op": "hold", "ts": now, "session": session, "text": stored(prompt), "by": by});
+    append(file, &ev)
+}
+
+/// What the ledger keeps of a prompt: secrets masked, and cut.
+fn stored(prompt: &str) -> String {
+    let mut mask = crate::redact::Masker::default();
+    let mut masked: Vec<String> = prompt
+        .trim()
+        .lines()
+        .map(|l| mask.line(l.trim_end()))
+        .collect();
+    masked.dedup(); // the lines of one masked key
+    cut(&masked.join("\n"), STORED_CHARS)
+}
+
+/// The prompts of `session` that never reached Claude.
+pub fn held(session: &str, cwd: &Path) -> Vec<String> {
+    load(&session_ledger(session, cwd))
+        .into_iter()
+        .filter(|r| r.session == session && matches!(r.status, Status::Held(_)))
+        .map(|r| r.text)
+        .collect()
 }
 
 /// UserPromptSubmit: record `prompt` as an open request, unless it carries
@@ -304,14 +356,7 @@ pub fn record(file: &Path, session: &str, prompt: &str, now: u64) {
     if !is_request(prompt) {
         return;
     }
-    let mut mask = crate::redact::Masker::default();
-    let mut masked: Vec<String> = prompt
-        .trim()
-        .lines()
-        .map(|l| mask.line(l.trim_end()))
-        .collect();
-    masked.dedup(); // the lines of one masked key
-    let text = cut(&masked.join("\n"), STORED_CHARS);
+    let text = stored(prompt);
     let dup = load(file)
         .iter()
         .any(|r| r.status == Status::Open && r.session == session && r.text == text);
@@ -339,7 +384,7 @@ pub fn close(file: &Path, id: usize, done: bool, note: &str, now: u64) -> Result
         .checked_sub(1)
         .and_then(|i| all.get(i))
         .ok_or_else(|| format!("no request #{id} in this project"))?;
-    if r.status != Status::Open {
+    if !matches!(r.status, Status::Open | Status::Held(_)) {
         return Err(format!("request #{id} is already closed"));
     }
     let op = if done { "done" } else { "drop" };
@@ -490,13 +535,17 @@ pub(crate) fn date(ts: u64) -> String {
 
 pub const USAGE: &str = "\
 Usage: hk requests [list [--all]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
-drop [--older DURATION] [--session ID] --reason TEXT] [--here] [--json]";
+drop [--older DURATION] [--session ID] --reason TEXT|\
+hold --session ID --by NAME] [--here] [--json]";
 
 /// `hk requests ...` for the ledger of the running session, or, outside one
 /// or with `--here`, of the project that holds `cwd`. Returns the exit code.
 pub fn cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
     let here = args.iter().any(|a| a == "--here");
     let args: Vec<String> = args.iter().filter(|a| *a != "--here").cloned().collect();
+    if args.first().is_some_and(|a| a == "hold") {
+        return hold_cli(&args, cwd, out);
+    }
     let ledger = match crate::tmpguard::current_session().filter(|_| !here) {
         Some(s) => session_ledger(&crate::hook::sanitize_session(&s), cwd),
         None => ledger(cwd),
@@ -504,14 +553,38 @@ pub fn cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
     cli_with(&args, &ledger, out)
 }
 
+/// `hk requests hold --session ID --by NAME`, with the prompt on stdin.
+fn hold_cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
+    let (Some(session), Some(by)) = (value(args, "--session"), value(args, "--by")) else {
+        let _ = writeln!(out, "hk requests: {USAGE}");
+        return 1;
+    };
+    let session = crate::hook::sanitize_session(&session);
+    let mut prompt = String::new();
+    let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt);
+    let kept = read.and_then(|_| {
+        let ledger = session_ledger(&session, cwd);
+        hold(&ledger, &session, &prompt, &by, crate::paths::now())
+    });
+    match kept {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(out, "hk requests: could not write the ledger: {e}");
+            1
+        }
+    }
+}
+
+fn value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
     let json_out = args.iter().any(|a| a == "--json");
-    let flag = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
+    let flag = |name: &str| value(args, name);
     let id = args
         .get(1)
         .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
@@ -526,7 +599,7 @@ fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
             let every = args.iter().any(|a| a == "--all");
             let shown: Vec<&Request> = all
                 .iter()
-                .filter(|r| every || r.status == Status::Open)
+                .filter(|r| every || matches!(r.status, Status::Open | Status::Held(_)))
                 .collect();
             if json_out {
                 let v: Vec<Value> = shown.iter().map(|r| r.json()).collect();
@@ -537,6 +610,7 @@ fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
                 for r in shown {
                     let st = match &r.status {
                         Status::Open => String::new(),
+                        Status::Held(by) => format!(" [held by {by}]"),
                         Status::Done(e) => format!(" [done: {e}]"),
                         Status::Dropped(x) => format!(" [dropped: {x}]"),
                     };
@@ -560,6 +634,7 @@ fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
             } else {
                 let st = match &r.status {
                     Status::Open => "open".to_string(),
+                    Status::Held(by) => format!("held by {by}"),
                     Status::Done(e) => format!("done: {e}"),
                     Status::Dropped(x) => format!("dropped: {x}"),
                 };

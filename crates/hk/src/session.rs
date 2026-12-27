@@ -211,7 +211,15 @@ pub fn resume_note(session: &str, root: &Path) -> Option<String> {
         }
     }
     if let Ok(t) = std::fs::read_to_string(file(session, "prompts")) {
-        let asked: Vec<&str> = t.lines().filter(|l| !l.is_empty()).collect();
+        // One that another program kept from Claude is not its to do yet.
+        let held: Vec<String> = crate::requests::held(session, root)
+            .iter()
+            .filter_map(|p| prompt_record(p))
+            .collect();
+        let asked: Vec<&str> = t
+            .lines()
+            .filter(|l| !l.is_empty() && !held.iter().any(|h| h == l))
+            .collect();
         if !asked.is_empty() {
             out.push_str("[hk] what the user asked in this session (verbatim, cut):\n");
             for a in asked {
