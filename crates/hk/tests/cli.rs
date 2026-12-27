@@ -2594,3 +2594,16 @@ fn session_start_shows_the_cached_prune_hint_and_refreshes_a_missing_one() {
     assert!(!start().contains("never calls"));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// Relay looks there: the plugin's own copy is on nobody's PATH.
+#[cfg(unix)]
+#[test]
+fn the_start_of_a_session_leaves_the_path_of_the_binary() {
+    let repo = verify_repo("bin-path", "");
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "source": "startup"});
+    hook_in(&repo, "session-start", input);
+    let data = repo.parent().unwrap().join("data");
+    let noted = std::fs::read_to_string(data.join("bin-path")).unwrap();
+    assert_eq!(noted.trim(), HK);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `hk verdict`: the check for other programs. One JSON object says passed, failed or not checked, and how many tests ran; `--run CMD` judges that command, and `--last --session ID` tells how a session's last stop was judged.
 - `hk requests hold`: a program that keeps a prompt from Claude to ask for it later says so, and Claude is not reminded of it meanwhile.
+- The start of a session leaves the path of the binary in `bin-path`, in the data directory, for programs that look for hk outside Claude Code.
 
 ### Changed
 

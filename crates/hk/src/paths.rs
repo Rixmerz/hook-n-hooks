@@ -128,6 +128,20 @@ pub fn errors_file() -> PathBuf {
     data_dir().join("errors.jsonl")
 }
 
+/// Where a program that is not Claude Code (Relay) finds the binary these
+/// hooks run: the plugin's own copy is on nobody's PATH.
+pub fn note_binary() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let (file, exe) = (data_dir().join("bin-path"), exe.display().to_string());
+    if std::fs::read_to_string(&file).is_ok_and(|old| old.trim() == exe) {
+        return;
+    }
+    let _ = create_private_dir(&data_dir());
+    let _ = write_private(&file, &format!("{exe}\n"));
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
