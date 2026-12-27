@@ -797,6 +797,7 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push_str(&n);
         notes.push('\n');
     }
+    crate::paths::note_binary();
     if cfg.tmp_guard.enabled {
         let session = input.get("session_id").and_then(Value::as_str);
         if let Some(n) = crate::tmpguard::session_note(session) {
