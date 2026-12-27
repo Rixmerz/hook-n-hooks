@@ -448,12 +448,13 @@ fn verify_cmd(args: &[String]) -> i32 {
         eprintln!("hk verify: cannot find the hk binary");
         return 2;
     };
-    hk::verify::run_now(
-        &root,
-        &hk::config::Config::load(&root),
-        &exe,
-        base.as_deref(),
-    )
+    // The Stop hook's rule holds here too: programs call this one (Relay's
+    // gates, scripts), and a cloned repository's commands are a stranger's.
+    let (cfg, stranger) = hk::config::Config::load_for_hook(&root);
+    if stranger {
+        println!("{}", hk::verify::UNTRUSTED);
+    }
+    hk::verify::run_now(&root, &cfg, &exe, base.as_deref())
 }
 
 /// `hk compact ...`: the plugin's module reaches the compaction through

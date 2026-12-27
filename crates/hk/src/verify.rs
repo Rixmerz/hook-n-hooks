@@ -38,6 +38,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+/// Said when a project's own commands are left out ([`Config::load_for_hook`]).
+pub const UNTRUSTED: &str = "hk: the commands in this project's .claude/hk.toml were not run: the \
+     folder is not trusted in Claude Code (open `claude` in it once and accept).";
+
 /// What the last check of a session saw.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct State {

@@ -334,8 +334,10 @@ fn verify_repo(name: &str, toml: &str) -> std::path::PathBuf {
 fn trust(repo: &std::path::Path, accepted: bool) {
     let dir = repo.parent().unwrap().join("claude");
     std::fs::create_dir_all(&dir).unwrap();
+    // Claude Code keeps the real path; on macOS the temporary folder is a link.
+    let real = std::fs::canonicalize(repo).unwrap();
     let v = serde_json::json!({"projects": {
-        repo.to_str().unwrap(): {"hasTrustDialogAccepted": accepted}}});
+        real.to_str().unwrap(): {"hasTrustDialogAccepted": accepted}}});
     std::fs::write(dir.join(".claude.json"), v.to_string()).unwrap();
 }
 
@@ -396,6 +398,11 @@ fn a_strangers_commands_and_plan_mode_run_nothing() {
     assert!(v["systemMessage"].as_str().unwrap().contains("not trusted"));
     // Said once.
     assert!(stop_hook(&repo).is_null());
+    assert!(!repo.join("ran").exists());
+    // By hand, or from another program, it is the same stranger's file.
+    let (code, out, _) = hk_in(&repo, &["verify"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("not trusted"), "{out}");
     assert!(!repo.join("ran").exists());
 
     trust(&repo, true);
@@ -863,6 +870,8 @@ fn manual_verify_runs_also_and_reports_it_in_the_exit_code() {
             .arg("verify")
             .arg(repo)
             .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
+            // Where the fixture says the person trusted the folder.
+            .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
             .env("HK_CONFIG", "/nonexistent/hk.toml")
             .output()
             .unwrap();

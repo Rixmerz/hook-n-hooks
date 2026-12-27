@@ -543,11 +543,7 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     let session = session_of(input);
     let mut notes = Vec::new();
     if stranger && cfg.verify.enabled && crate::session::once(&session, "untrusted") {
-        notes.push(
-            "hk: the commands in this project's .claude/hk.toml were not run: the folder is not \
-             trusted in Claude Code (open `claude` in it once and accept)."
-                .to_string(),
-        );
+        notes.push(crate::verify::UNTRUSTED.to_string());
     }
     let planning = input.get("permission_mode").and_then(Value::as_str) == Some("plan");
     if cfg.format.enabled && cfg.format.when == "stop" && !planning {

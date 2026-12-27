@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A run that executed no test is not a pass.** `cargo test`, `go test`, `deno test`, `bun test`, `node --test`, mocha, and jest and vitest with `passWithNoTests`, exit 0 with nothing to run, and most runners with every test skipped: the Stop check now says "not checked", and `hk verify` exits 2. Nor is it a failure where the runner exits 1 because it found none.
 
+### Security
+
+- `hk verify`, run by hand or by another program, leaves out the commands of a folder nobody trusted in Claude Code, like the Stop check. A cloned repository's `hk.toml` could run its commands through it.
+
 ## [1.20.0] - 2026-12-23
 
 ### Added
