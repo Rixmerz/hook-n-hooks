@@ -393,8 +393,9 @@ the full log is saved.
   fail, and the next session start says the tree was left red.
 - **Never stuck:** a command that cannot start, or that runs past
   `verify.timeout_secs` (240 by default, all commands together), does not hold
-  the stop back; the notice says it was not checked. So does a pytest run that
-  collected no tests (exit 5: nothing ran, nothing failed).
+  the stop back; the notice says it was not checked. So does a run that
+  executed no test at all, whatever its exit code: `cargo test`, `go test`,
+  `deno test` and `node --test` exit 0 with none, and pytest exits 5.
 - **This session's work, all of it:** hk remembers the commit and the
   uncommitted files a session starts from, so work the session commits and
   files it deletes or renames are checked, and changes that were there before
