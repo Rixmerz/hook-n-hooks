@@ -2655,3 +2655,22 @@ fn the_start_of_a_session_leaves_the_path_of_the_binary() {
     assert_eq!(noted.trim(), HK);
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// A typo in the file is said at the start and by `hk doctor`.
+#[cfg(unix)]
+#[test]
+fn the_start_of_a_session_names_unknown_settings() {
+    let repo = verify_repo("unknown-key", "[verify]\ncommand = [\"make test\"]\n");
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "source": "startup"});
+    let start = hook_in(&repo, "session-start", input);
+    assert!(
+        start.contains("hk has no setting `verify.command`"),
+        "{start}"
+    );
+    let (_, doctor, _) = hk_in(&repo, &["doctor"]);
+    assert!(
+        doctor.contains("hk has no setting `verify.command`"),
+        "{doctor}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

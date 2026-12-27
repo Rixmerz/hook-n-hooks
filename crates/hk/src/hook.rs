@@ -800,6 +800,9 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push('\n');
     }
     crate::paths::note_binary();
+    for n in Config::unknown_keys(&cwd) {
+        notes.push_str(&format!("[hk] {n}; it was ignored\n"));
+    }
     if cfg.tmp_guard.enabled {
         let session = input.get("session_id").and_then(Value::as_str);
         if let Some(n) = crate::tmpguard::session_note(session) {
