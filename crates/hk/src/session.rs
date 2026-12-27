@@ -46,12 +46,18 @@ pub(crate) fn once(session: &str, what: &str) -> bool {
 /// Record that `path` was edited in `session`.
 pub fn note_edit(session: &str, path: &Path) {
     let f = file(session, "edits");
-    let mut list = std::fs::read_to_string(&f).unwrap_or_default();
+    let list = std::fs::read_to_string(&f).unwrap_or_default();
     let p = path.display().to_string();
-    if !list.lines().any(|l| l == p) {
-        list.push_str(&p);
-        list.push('\n');
-        write(&f, &list);
+    if list.lines().any(|l| l == p) {
+        return;
+    }
+    if let Some(d) = f.parent() {
+        let _ = crate::paths::create_private_dir(d);
+    }
+    // Appended, not rewritten: parallel edits (several agents, or one message
+    // with many) each run this, and the last to write would drop the others.
+    if let Ok(mut f) = crate::paths::private().create(true).append(true).open(f) {
+        let _ = std::io::Write::write_all(&mut f, format!("{p}\n").as_bytes());
     }
 }
 
@@ -183,8 +189,11 @@ pub fn note_run(session: &str, filter: &str, argv: &[String], now: u64) {
 pub fn resume_note(session: &str, root: &Path) -> Option<String> {
     let mut out = String::new();
     let edits = std::fs::read_to_string(file(session, "edits")).unwrap_or_default();
+    // Two edits of one file at once may both have noted it.
+    let mut once = std::collections::HashSet::new();
     let files: Vec<String> = edits
         .lines()
+        .filter(|l| once.insert(*l))
         .map(Path::new)
         .filter(|p| p.is_file())
         .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string())
@@ -252,6 +261,28 @@ pub fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_noted_at_the_same_time_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("hk-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::paths::test_dir::set(&dir);
+        for round in 0..20 {
+            let session = format!("s{round}");
+            std::thread::scope(|s| {
+                for i in 0..8 {
+                    let (dir, session) = (&dir, &session);
+                    s.spawn(move || {
+                        crate::paths::test_dir::set(dir);
+                        note_edit(session, &dir.join(format!("{i}.rs")));
+                    });
+                }
+            });
+            let noted = std::fs::read_to_string(file(&session, "edits")).unwrap();
+            assert_eq!(noted.lines().count(), 8, "round {round}: {noted}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn skips_short_prompts_and_slash_commands() {
