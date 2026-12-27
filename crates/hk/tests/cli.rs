@@ -896,10 +896,60 @@ fn manual_verify_runs_also_and_reports_it_in_the_exit_code() {
 
 #[cfg(unix)]
 #[test]
-fn stop_is_silent_when_verify_is_off() {
-    let name = "verify-off";
-    let repo = verify_repo(name, "[verify]\nenabled = false\n");
+fn a_check_turned_off_is_said_once_and_a_stranger_cannot_turn_it_off() {
+    let repo = verify_repo("verify-off", "[verify]\nenabled = false\n");
     std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let v = stop_hook(&repo);
+    assert!(v["decision"].is_null(), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("off in this folder"),
+        "{v}"
+    );
+    assert!(stop_hook(&repo).is_null());
+
+    // The same file in a cloned repository: the check runs as if it said nothing.
+    trust(&repo, false);
+    let lib = repo.join("src/lib.rs");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(&lib, "#[test]\nfn holds() {\n    assert!(true);\n}\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target\nCargo.lock\n").unwrap();
+    commit_all(&repo);
+    let session = serde_json::json!({"session_id": "v", "cwd": repo, "source": "startup"});
+    hook_in(&repo, "session-start", session);
+    std::fs::write(&lib, "#[test]\nfn holds() {\n    assert!(false);\n}\n").unwrap();
+    assert_eq!(stop_hook(&repo)["decision"], "block");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_changed_during_the_session_is_said() {
+    let toml = "[verify]\ncommands = [\"sh check.sh\"]\n";
+    let repo = verify_repo("verify-changed", toml);
+    session_begins(&repo);
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    let config = repo.join(".claude/hk.toml");
+    let said = |toml: &str| {
+        std::fs::write(&config, toml).unwrap();
+        let v = stop_hook(&repo);
+        v["systemMessage"].as_str().unwrap_or_default().to_string()
+    };
+    let m = said("[verify]\ncommands = [\"true\"]\n");
+    assert!(
+        m.contains("changed during this session") && m.contains("`true`"),
+        "{m}"
+    );
+    let m = said("[verify]\nenabled = false\n");
+    assert!(m.contains("off in this folder"), "{m}");
+    // Said once for each change.
     assert!(stop_hook(&repo).is_null());
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }

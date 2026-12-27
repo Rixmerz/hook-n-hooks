@@ -465,8 +465,8 @@ impl Config {
 
     /// [`Config::load`] for a hook that is about to run commands nobody typed.
     /// In a folder the person did not trust, the project's file is a
-    /// stranger's: the command lines in it are left out. The second value says
-    /// whether some were.
+    /// stranger's: it neither brings command lines nor turns the check off.
+    /// The second value says whether it tried.
     pub fn load_for_hook(dir: &Path) -> (Config, bool) {
         let Some(file) = Self::project_file(dir) else {
             return (Self::load(dir), false);
@@ -478,7 +478,7 @@ impl Config {
         let dropped = std::fs::read_to_string(&file)
             .ok()
             .and_then(|s| s.parse::<toml::Table>().ok())
-            .is_some_and(|mut t| drop_commands(&mut t));
+            .is_some_and(|mut t| drop_strangers(&mut t));
         (Self::load_from(dir, false), dropped)
     }
 
@@ -491,7 +491,7 @@ impl Config {
             match s.parse::<toml::Table>() {
                 Ok(mut t) => {
                     if !keep {
-                        drop_commands(&mut t);
+                        drop_strangers(&mut t);
                     }
                     merge(&mut merged, t)
                 }
@@ -524,6 +524,19 @@ impl Config {
             .find(|p| p.is_file())
     }
 
+    /// The project's own `[verify]`, empty without one: what decides the Stop
+    /// check in this folder.
+    pub fn project_verify(dir: &Path) -> toml::Table {
+        Self::project_file(dir)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| s.parse::<toml::Table>().ok())
+            .and_then(|mut t| match t.remove("verify") {
+                Some(toml::Value::Table(v)) => Some(v),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     pub fn parse(s: &str) -> Result<Config, toml::de::Error> {
         toml::from_str(s)
     }
@@ -533,13 +546,17 @@ impl Config {
     }
 }
 
-/// Take the command lines out of a project's config. True when it had any.
-fn drop_commands(t: &mut toml::Table) -> bool {
+/// Take what a stranger may not decide out of a project's config: the command
+/// lines, and whether the check runs at all. True when it had any.
+fn drop_strangers(t: &mut toml::Table) -> bool {
     let Some(toml::Value::Table(v)) = t.get_mut("verify") else {
         return false;
     };
-    let commands = v.remove("commands").is_some();
-    v.remove("also").is_some() || commands
+    ["commands", "also", "enabled"]
+        .iter()
+        .filter(|k| v.remove(**k).is_some())
+        .count()
+        > 0
 }
 
 /// Deep-merge `over` into `base`: tables merge key by key, anything else
@@ -585,15 +602,17 @@ mod tests {
     }
 
     #[test]
-    fn a_strangers_config_brings_no_commands() {
-        let mut t: toml::Table = "[verify]\ncommands = [\"x\"]\nalso = [\"y\"]\nmax_blocks = 1\n"
-            .parse()
-            .unwrap();
-        assert!(drop_commands(&mut t));
+    fn a_strangers_config_neither_brings_commands_nor_turns_the_check_off() {
+        let mut t: toml::Table =
+            "[verify]\nenabled = false\ncommands = [\"x\"]\nalso = [\"y\"]\nmax_blocks = 1\n"
+                .parse()
+                .unwrap();
+        assert!(drop_strangers(&mut t));
         let c: Config = toml::Value::Table(t.clone()).try_into().unwrap();
         assert!(c.verify.commands.is_empty() && c.verify.also.is_empty());
+        assert!(c.verify.enabled);
         assert_eq!(c.verify.max_blocks, 1);
-        assert!(!drop_commands(&mut t));
+        assert!(!drop_strangers(&mut t));
     }
 
     #[test]
