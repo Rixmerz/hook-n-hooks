@@ -146,7 +146,10 @@ fn save(session: &str, st: &State) {
 /// Where the failing check of a project is remembered for the next session.
 fn project_file(root: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    root.hash(&mut h);
+    // One folder, one file: the hook and `hk verdict` may reach it by a link.
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .hash(&mut h);
     crate::paths::data_dir()
         .join("verify")
         .join(format!("project-{:016x}.txt", h.finish()))
