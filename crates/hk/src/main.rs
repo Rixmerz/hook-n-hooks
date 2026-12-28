@@ -115,7 +115,22 @@ Usage:
   hk version
 ";
 
+/// `hk log | head`: the reader left early, which is no crash. `println!`
+/// panics there, and the message would be the last thing Claude reads.
+fn end_quietly_on_a_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info.payload().downcast_ref::<String>();
+        if said.is_some_and(|m| m.starts_with("failed printing to stdout")) {
+            // As a shell reports SIGPIPE; 0 would call a cut-off `hk verify` a pass.
+            std::process::exit(141);
+        }
+        report(info);
+    }));
+}
+
 fn main() {
+    end_quietly_on_a_closed_pipe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("run") => run_cmd(&args[1..]),
@@ -476,6 +491,9 @@ fn verify_cmd(args: &[String]) -> i32 {
     let (cfg, stranger) = hk::config::Config::load_for_hook(&root);
     if stranger {
         println!("{}", hk::verify::UNTRUSTED);
+    }
+    if let Some(n) = hk::config::Config::misplaced(&root) {
+        println!("hk: {n}");
     }
     hk::verify::run_now(&root, &cfg, &exe, base.as_deref())
 }

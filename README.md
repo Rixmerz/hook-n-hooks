@@ -351,7 +351,11 @@ the full log is saved.
   (`hk verify: no go.mod: not a Go module, tests skipped`), once per tree.
   The other languages already need their manifest to run anything (a
   `package.json` with vitest or jest, a Deno config, a Maven, Gradle or .NET
-  project); Python runs `pytest` on test files, which needs no manifest.
+  project); Python runs `pytest` on test files, which needs no manifest: the
+  one in the `.venv` or `venv` closest to the tests, else `uv run` or `poetry
+  run` with their lockfile, else the one on the `PATH`. When all that fails is
+  the import of dependencies the project declares, the environment lacks them:
+  hk says "not checked" and names them, and the stop goes through.
 - **They fail:** the stop is sent back with the failing tests, and Claude
   goes on with the turn to fix them. The message ends with one line asking
   Claude to add the cause to the project's instructions as a requirement when
@@ -417,6 +421,7 @@ the full log is saved.
   says so and ignores them, at a stop and in `hk verify`. Your own
   `~/.config/hk/hk.toml` always counts. On a CI machine nobody accepted the
   folder: there, name the file yourself with `HK_CONFIG=.claude/hk.toml`.
+  An `hk.toml` in the project's root is not read, and hk says so.
 
 It is on without any configuration, so no project needs an `hk.toml` to get
 it. It is the one hook that changes what Claude does rather than what it
@@ -632,6 +637,7 @@ install = false
 
 [limits]
 generic_max_lines = 80   # generic filter: truncate above this many lines
+line_chars = 4000        # any filter: a longer line keeps its two ends
 diff_lines = 300         # git diff/show: whole up to this long, then shared among the files
 head = 30
 tail = 30

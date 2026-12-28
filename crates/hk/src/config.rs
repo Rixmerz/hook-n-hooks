@@ -402,6 +402,9 @@ pub struct Limits {
     pub max_errors: usize,
     /// Lines of context kept per failing test.
     pub stack_lines: usize,
+    /// A longer line keeps its two ends: minified code and one-line JSON are
+    /// one line of any size.
+    pub line_chars: usize,
     /// Per-program cap for the generic filter, e.g. `{ openspec = 40 }`.
     /// A program listed here is also wrapped with the generic filter.
     pub commands: BTreeMap<String, usize>,
@@ -465,6 +468,7 @@ impl Default for Limits {
             tail: 30,
             max_errors: 20,
             stack_lines: 5,
+            line_chars: 4000,
             commands: BTreeMap::new(),
         }
     }
@@ -580,6 +584,23 @@ impl Config {
             })
             .chain(misplaced)
             .collect()
+    }
+
+    /// An `hk.toml` in the project's root, where hk does not look. Only one
+    /// with a section of hk's: another tool of the same name uses that path.
+    pub fn misplaced(dir: &Path) -> Option<String> {
+        let p = crate::paths::project_root(dir).join("hk.toml");
+        if crate::paths::user_config().is_some_and(|u| u == p) {
+            return None;
+        }
+        let given: toml::Table = std::fs::read_to_string(&p).ok()?.parse().ok()?;
+        let known = serde_json::to_value(Config::default()).ok()?;
+        given.keys().any(|k| known.get(k).is_some()).then(|| {
+            format!(
+                "{} is not read: hk reads the project's settings from .claude/hk.toml, move it there",
+                p.display()
+            )
+        })
     }
 
     /// The project's `.claude/hk.toml`, if any.

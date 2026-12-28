@@ -85,17 +85,12 @@ impl Prepared {
 /// Changed lines grouped by file (relative to the root).
 pub type Lines = BTreeMap<String, Vec<u32>>;
 
-fn is_pytest(cmd: &str) -> bool {
-    let cmd = crate::affected::split_env(cmd).1;
-    cmd == "pytest" || cmd.starts_with("pytest ")
+fn runner(cmd: &str) -> Option<&str> {
+    crate::affected::pytest_runner(crate::affected::split_env(cmd).1)
 }
 
-fn has_pytest_cov(root: &Path) -> bool {
-    Command::new("python3")
-        .args(["-c", "import pytest_cov"])
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| o.status.success())
+fn is_pytest(cmd: &str) -> bool {
+    runner(cmd).is_some()
 }
 
 /// A vitest needs a coverage provider it can resolve; jest has its own.
@@ -159,10 +154,9 @@ fn dotnet_measurable(root: &Path, cmd: &str) -> bool {
 /// selected). Thresholds configured in the project are set to zero, so
 /// measuring cannot fail a run that passes without it.
 pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -> Option<Prepared> {
-    let py = cmds
-        .iter()
-        .position(|c| is_pytest(c))
-        .filter(|_| has_pytest_cov(root));
+    let py = cmds.iter().position(|c| is_pytest(c)).filter(|&at| {
+        runner(&cmds[at]).is_some_and(|r| crate::affected::python_has(root, r, "pytest_cov"))
+    });
     let js = cmds.iter().position(|c| can_measure_js(root, c));
     let mvn: Vec<usize> = (0..cmds.len())
         .filter(|&i| maven_test(&cmds[i]).is_some())
@@ -216,12 +210,13 @@ pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -
     if let Some(at) = py {
         let report = dir.join(format!("{session}-cov.json"));
         let (env, bare) = crate::affected::split_env(&cmds[at]);
-        let base = if bare == "pytest --testmon" {
+        let runner = crate::affected::pytest_runner(bare)?;
+        let base = if bare[runner.len()..] == *" --testmon" {
             let sel = crate::affected::pytest_selection(files, root);
             if sel.is_empty() {
-                format!("{env}pytest")
+                format!("{env}{runner}")
             } else {
-                format!("{env}pytest {}", crate::affected::quoted(&sel))
+                format!("{env}{runner} {}", crate::affected::quoted(&sel))
             }
         } else {
             cmds[at].clone()
@@ -631,6 +626,7 @@ mod tests {
         assert!(is_pytest("pytest --testmon"));
         assert!(is_pytest("PYTHONPATH='/p/src' pytest tests/a.py"));
         assert!(!is_pytest("PYTHONPATH=/p pytester"));
+        assert!(is_pytest("PYTHONPATH=/p .venv/bin/pytest tests/a.py"));
         assert!(!is_pytest("npx jest"));
     }
 
