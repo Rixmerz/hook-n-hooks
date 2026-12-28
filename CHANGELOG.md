@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Stop check runs pytest from the project's `.venv`, or through `uv run` or `poetry run`, before the one on the `PATH`. With a pytest installed for the whole system, a project's tests failed on missing modules. Coverage and testmon are looked for in that same Python.
+- `hk run` cuts the middle out of a line longer than `limits.line_chars` (4000). Limits counted lines only, so one line of minified code or JSON was printed whole, whatever its size.
+- `hk log --lines` refuses a range it cannot read. It printed the log as if none had been given. A very long line is cut there too, unless its number is asked for.
+- `hk log | head`, and any other command whose reader leaves early, ends quietly. It printed a Rust panic.
+- A folder of a repository with its own `.venv` has its tests run with it.
+- Tests that cannot start because the Python lacks dependencies the project declares are "not checked", with their names, instead of a failure of the change.
 
 ## [1.21.0] - 2026-12-27
 

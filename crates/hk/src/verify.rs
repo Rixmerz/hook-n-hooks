@@ -268,6 +268,10 @@ fn no_verdict(argv: &[String], code: i32, out: &str) -> Option<&'static str> {
     found_none.then_some("ran no tests")
 }
 
+fn is_pytest(argv: &[String]) -> bool {
+    crate::filters::Cmd::from_argv(argv).is_some_and(|c| c.program == "pytest")
+}
+
 /// How many tests a passing run executed, from what it printed (compacted by
 /// `hk run` or not); `None` when the output does not say. `Some(0)` is the
 /// case that matters: `cargo test`, `go test`, `deno test` and `node --test`
@@ -409,7 +413,16 @@ fn run_one(
         Some(s) if s.code() == Some(127) => Ran::Unknown(format!("`{cmd}` could not be started")),
         Some(s) => match s.code().and_then(|c| no_verdict(&argv, c, &text)) {
             Some(why) => Ran::Unknown(format!("`{cmd}` {why} (exit {})", s.code().unwrap_or(0))),
-            None => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
+            // 2 and 4: stopped while collecting, before any test.
+            None => match (is_pytest(&argv) && matches!(s.code(), Some(2 | 4)))
+                .then(|| crate::pyenv::missing(root, &text))
+            {
+                Some(Some(lacks)) => Ran::Unknown(format!(
+                    "`{cmd}`: its Python lacks `{lacks}`, which the project declares; install the \
+                     dependencies, or set `verify.commands` in .claude/hk.toml"
+                )),
+                _ => Ran::Fail(s.code().unwrap_or(1), text.trim_end().to_string()),
+            },
         },
     }
 }

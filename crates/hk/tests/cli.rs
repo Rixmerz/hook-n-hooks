@@ -2701,3 +2701,90 @@ fn a_config_in_the_root_is_said_where_claude_reads() {
     assert!(doctor.contains("is not read"), "{doctor}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// An environment without the declared dependencies is not the change's
+/// fault; a module nobody declared, or any other error with it, is.
+#[cfg(unix)]
+#[test]
+fn stop_does_not_blame_the_change_for_a_dependency_not_installed() {
+    if !has_pytest() {
+        return;
+    }
+    for (i, (requirements, test, blocks)) in [
+        ("hk_absent_dep>=1\n", "import hk_absent_dep\n", false),
+        ("other\n", "import hk_absent_dep\n", true),
+        ("hk_absent_dep\n", "def test_a(:\n", true),
+        (
+            "hk_absent_dep\n",
+            "def test_a():\n    import hk_absent_dep\n",
+            true,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo = verify_repo(&format!("py-dep-{i}"), "");
+        write_files(&repo, &[("requirements.txt", requirements)]);
+        commit_all(&repo);
+        session_begins(&repo);
+        write_files(&repo, &[("tests/test_dep.py", test)]);
+        let v = stop_hook(&repo);
+        assert_eq!(v["decision"] == "block", *blocks, "case {i}: {v}");
+        if !blocks {
+            let m = v["systemMessage"].as_str().unwrap();
+            assert!(
+                m.contains("not checked") && m.contains("lacks `hk_absent_dep`"),
+                "{m}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+}
+
+/// The stand-in answers instead of the system's pytest.
+#[cfg(unix)]
+#[test]
+fn stop_uses_the_environment_of_the_folder_that_holds_the_tests() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = verify_repo("py-own-env", "");
+    let own = "api/.venv/bin/pytest";
+    write_files(
+        &repo,
+        &[
+            (".gitignore", ".venv\n"),
+            (own, "#!/bin/sh\necho \"own env ran $*\"\nexit 1\n"),
+        ],
+    );
+    std::fs::set_permissions(repo.join(own), std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(&repo);
+    session_begins(&repo);
+    write_files(&repo, &[("api/test_a.py", "def test_a():\n    pass\n")]);
+    let v = stop_hook(&repo);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("own env ran api/test_a.py"),
+        "{v}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_leaves_early_is_not_a_crash() {
+    let data = data_dir("closed-pipe");
+    std::fs::create_dir_all(data.join("logs")).unwrap();
+    // More than a pipe holds, so hk is still writing when the reader leaves.
+    std::fs::write(data.join("logs/a.log"), "0123456789\n".repeat(20_000)).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", "\"$HK\" log a.log --lines 1: | head -1"])
+        .env("HK", HK)
+        .env("HK_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(!out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err, "");
+    let _ = std::fs::remove_dir_all(&data);
+}

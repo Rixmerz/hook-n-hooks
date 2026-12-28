@@ -372,6 +372,9 @@ pub struct Limits {
     pub max_errors: usize,
     /// Lines of context kept per failing test.
     pub stack_lines: usize,
+    /// A longer line keeps its two ends: minified code and one-line JSON are
+    /// one line of any size.
+    pub line_chars: usize,
     /// Per-program cap for the generic filter, e.g. `{ openspec = 40 }`.
     /// A program listed here is also wrapped with the generic filter.
     pub commands: BTreeMap<String, usize>,
@@ -434,6 +437,7 @@ impl Default for Limits {
             tail: 30,
             max_errors: 20,
             stack_lines: 5,
+            line_chars: 4000,
             commands: BTreeMap::new(),
         }
     }

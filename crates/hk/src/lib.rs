@@ -28,6 +28,7 @@ pub mod proc;
 pub mod prune;
 pub mod prune_hint;
 pub mod prune_sources;
+pub mod pyenv;
 pub mod redact;
 pub mod repomap;
 pub mod requests;

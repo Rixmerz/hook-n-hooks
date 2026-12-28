@@ -79,6 +79,26 @@ pub fn head_tail(text: &str, max: usize, head: usize, tail: usize) -> Option<Str
     Some(out)
 }
 
+/// Cut the middle out of every line longer than `max` characters.
+pub fn cut_lines(text: String, max: usize) -> String {
+    let long = |l: &str| l.len() > max && l.chars().count() > max;
+    if !text.lines().any(long) {
+        return text;
+    }
+    let cut = |l: &str| {
+        if !long(l) {
+            return l.to_string();
+        }
+        let chars: Vec<char> = l.chars().collect();
+        let half = max / 2;
+        let head: String = chars[..half].iter().collect();
+        let tail: String = chars[chars.len() - half..].iter().collect();
+        let omitted = chars.len() - 2 * half;
+        format!("{head} [hk] ... {omitted} characters omitted ... {tail}")
+    };
+    text.split('\n').map(cut).collect::<Vec<_>>().join("\n")
+}
+
 /// Push `items` into `out`, capped at `cap`, adding a `+N more` line.
 pub fn push_capped(out: &mut Vec<String>, items: Vec<String>, cap: usize) {
     let total = items.len();
@@ -158,6 +178,16 @@ pub fn coverage_lines(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lines_keep_their_two_ends() {
+        let short = "a\n\u{f1}\u{f1}\u{f1}\u{f1}\n".to_string();
+        assert_eq!(cut_lines(short.clone(), 4), short);
+        assert_eq!(
+            cut_lines("ok\n\u{f1}bcdefg\u{f1}\n".into(), 4),
+            "ok\n\u{f1}b [hk] ... 4 characters omitted ... g\u{f1}\n"
+        );
+    }
 
     #[test]
     fn strips_csi_and_osc() {

@@ -621,9 +621,9 @@ fn tests_by_name(files: &[PathBuf], root: &Path, exts: &[&str]) -> Vec<PathBuf> 
     select(files, root, exts).tests
 }
 
-/// Whether the Python that runs the project's tests can import `module`.
-pub fn python_has(root: &Path, module: &str) -> bool {
-    let runner = pytest(root);
+/// Whether the Python behind `runner` (see [`pytest_runner`]) can import
+/// `module`.
+pub fn python_has(root: &Path, runner: &str, module: &str) -> bool {
     let python = match runner.rsplit_once("/pytest") {
         // The interpreter next to the environment's pytest.
         Some((bin, exe)) => root.join(bin).join(format!("python{exe}")),
@@ -705,14 +705,17 @@ fn python(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
         return (None, Vec::new());
     }
     let env = python_path(files, root);
-    if python_has(root, "testmon") {
-        return (Some(format!("{env}{} --testmon", pytest(root))), Vec::new());
+    let changed: Vec<PathBuf> = files.iter().filter(|f| ext(f) == "py").cloned().collect();
+    let runner = pytest(root, &changed);
+    // Testmon runs the whole tree, so only with the environment of all of it.
+    if python_has(root, &runner, "testmon") && runner == pytest(root, &[]) {
+        return (Some(format!("{env}{runner} --testmon")), Vec::new());
     }
     let s = select(files, root, &["py"]);
     let cmd = (!s.tests.is_empty()).then(|| {
         format!(
             "{env}{} {}",
-            pytest(root),
+            pytest(root, &s.tests),
             rel_list(&s.tests.iter().collect::<Vec<_>>(), root)
         )
     });
@@ -722,13 +725,15 @@ fn python(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
 /// How the project starts pytest: from its own environment, else the one on
 /// the `PATH`. The system's pytest comes last because its Python lacks the
 /// project's dependencies, and every import would fail as if the code did.
-fn pytest(root: &Path) -> String {
-    for venv in [".venv", "venv"] {
-        for bin in ["bin/pytest", "Scripts/pytest.exe"] {
-            if root.join(venv).join(bin).is_file() {
-                return format!("{venv}/{bin}");
-            }
-        }
+/// The environment may be in the folder of a repository that holds `files`.
+fn pytest(root: &Path, files: &[PathBuf]) -> String {
+    let mut own: Vec<Option<String>> = files.iter().map(|f| venv_above(f, root)).collect();
+    own.dedup();
+    if let [Some(one)] = own.as_slice() {
+        return one.clone();
+    }
+    if let Some(shared) = venv_pytest(root, root) {
+        return shared;
     }
     for (lock, tool) in [("uv.lock", "uv"), ("poetry.lock", "poetry")] {
         if root.join(lock).is_file() && crate::format::which(tool, root).is_some() {
@@ -738,22 +743,54 @@ fn pytest(root: &Path) -> String {
     "pytest".into()
 }
 
+/// The pytest of the environment closest to `file`, not above `root`.
+fn venv_above(file: &Path, root: &Path) -> Option<String> {
+    file.ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .find_map(|d| venv_pytest(d, root))
+}
+
+/// The pytest of the environment in `dir`, as a command to run in `root`.
+fn venv_pytest(dir: &Path, root: &Path) -> Option<String> {
+    let bins = [
+        ".venv/bin/pytest",
+        ".venv/Scripts/pytest.exe",
+        "venv/bin/pytest",
+        "venv/Scripts/pytest.exe",
+    ];
+    let bin = bins.iter().find(|b| dir.join(b).is_file())?;
+    let at = dir
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if at.is_empty() {
+        return Some((*bin).into());
+    }
+    // A folder that needs quotes would not be recognised as pytest later.
+    let path = format!("{at}/{bin}");
+    (quoted(std::slice::from_ref(&path)) == path).then_some(path)
+}
+
 /// The part of `cmd` (without its environment) that starts pytest, in any of
 /// the forms [`pytest`] gives.
 pub fn pytest_runner(cmd: &str) -> Option<&str> {
     let end = cmd.find("pytest")? + "pytest".len();
     let end = end + if cmd[end..].starts_with(".exe") { 4 } else { 0 };
     let (runner, rest) = cmd.split_at(end);
-    let known = [
-        "pytest",
-        ".venv/bin/pytest",
-        "venv/bin/pytest",
-        ".venv/Scripts/pytest.exe",
-        "venv/Scripts/pytest.exe",
-        "uv run pytest",
-        "poetry run pytest",
-    ];
-    (known.contains(&runner) && (rest.is_empty() || rest.starts_with(' '))).then_some(runner)
+    let in_venv = [".venv/bin/", "venv/bin/", ".venv/Scripts/", "venv/Scripts/"]
+        .iter()
+        .any(|d| {
+            let dir = runner
+                .strip_suffix(".exe")
+                .unwrap_or(runner)
+                .strip_suffix("pytest")
+                .and_then(|r| r.strip_suffix(d));
+            dir.is_some_and(|r| r.is_empty() || (r.ends_with('/') && !r.contains(' ')))
+        });
+    let known = in_venv || matches!(runner, "pytest" | "uv run pytest" | "poetry run pytest");
+    (known && (rest.is_empty() || rest.starts_with(' '))).then_some(runner)
 }
 
 fn deno(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
@@ -1258,16 +1295,26 @@ mod tests {
     #[test]
     fn pytest_comes_from_the_projects_environment_first() {
         let d = project("own-env", &["test_a.py"]);
-        assert_eq!(pytest(&d), "pytest");
+        assert_eq!(pytest(&d, &[]), "pytest");
         for (file, want) in [
             ("venv/bin/pytest", "venv/bin/pytest"),
             (".venv/bin/pytest", ".venv/bin/pytest"),
         ] {
             std::fs::create_dir_all(d.join(file).parent().unwrap()).unwrap();
             std::fs::write(d.join(file), "").unwrap();
-            assert_eq!(pytest(&d), want);
+            assert_eq!(pytest(&d, &[]), want);
             assert_eq!(pytest_runner(&format!("{want} a.py")), Some(want));
         }
+        // A folder with its own environment; tests of two folders share the root's.
+        let own = "api/.venv/bin/pytest";
+        std::fs::create_dir_all(d.join("api/.venv/bin")).unwrap();
+        std::fs::write(d.join(own), "").unwrap();
+        let (a, b) = (d.join("api/tests/test_b.py"), d.join("test_a.py"));
+        assert_eq!(pytest(&d, std::slice::from_ref(&a)), own);
+        assert_eq!(pytest(&d, &[a, b]), ".venv/bin/pytest");
+        assert_eq!(pytest_runner("api/.venv/bin/pytest x.py"), Some(own));
+        assert_eq!(pytest_runner("rm x/.venv/bin/pytest"), None);
+        assert_eq!(pytest_runner("my.venv/bin/pytest"), None);
         assert_eq!(pytest_runner("uv run pytest"), Some("uv run pytest"));
         assert_eq!(pytest_runner("pytester a.py"), None);
         assert_eq!(pytest_runner("make pytest"), None);

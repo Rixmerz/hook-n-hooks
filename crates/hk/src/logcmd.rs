@@ -47,6 +47,10 @@ pub fn run(args: &[String]) -> i32 {
         .filter(|a| !a.starts_with("--"))
         .map(String::as_str)
         .unwrap_or("last");
+    if let Some(r) = flag(args, "--lines").filter(|r| range(r, usize::MAX).is_none()) {
+        eprintln!("hk: --lines takes A:B, :B or A:, not `{r}`");
+        return 2;
+    }
     let logs = list(session.as_deref());
     match sub {
         "list" => {
@@ -121,6 +125,7 @@ pub fn show(path: &Path, grep: Option<&str>, lines: Option<&str>) -> String {
     let (a, b) = lines
         .and_then(|r| range(r, all.len()))
         .unwrap_or((1, all.len()));
+    let max_chars = crate::config::Limits::default().line_chars;
     let mut shown = 0;
     for (i, l) in all.iter().enumerate() {
         let n = i + 1;
@@ -130,6 +135,13 @@ pub fn show(path: &Path, grep: Option<&str>, lines: Option<&str>) -> String {
         if grep.is_some_and(|g| !l.contains(g)) {
             continue;
         }
+        // A line asked for by its number is wanted whole.
+        let max = if lines.is_none() {
+            max_chars
+        } else {
+            usize::MAX
+        };
+        let l = crate::text::cut_lines((*l).to_string(), max);
         out.push_str(&format!("{n:>6}  {l}\n"));
         shown += 1;
         if shown >= 400 && lines.is_none() {
@@ -219,6 +231,7 @@ mod tests {
         assert_eq!(range(":4", 10), Some((1, 4)));
         assert_eq!(range("8:", 10), Some((8, 10)));
         assert_eq!(range("x", 10), None);
+        assert_eq!(range("a:b", 10), None);
     }
 
     #[test]
@@ -230,6 +243,9 @@ mod tests {
         assert!(!g.contains("  a\n"));
         let r = show(&p, None, Some("3:3"));
         assert!(r.contains("     3  b") && !r.contains("error"));
+        std::fs::write(&p, "x".repeat(9000)).unwrap();
+        assert!(show(&p, None, None).contains("characters omitted"));
+        assert!(show(&p, None, Some("1:1")).len() > 9000);
         let _ = std::fs::remove_file(&p);
     }
 

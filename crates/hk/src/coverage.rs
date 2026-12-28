@@ -85,8 +85,12 @@ impl Prepared {
 /// Changed lines grouped by file (relative to the root).
 pub type Lines = BTreeMap<String, Vec<u32>>;
 
+fn runner(cmd: &str) -> Option<&str> {
+    crate::affected::pytest_runner(crate::affected::split_env(cmd).1)
+}
+
 fn is_pytest(cmd: &str) -> bool {
-    crate::affected::pytest_runner(crate::affected::split_env(cmd).1).is_some()
+    runner(cmd).is_some()
 }
 
 /// A vitest needs a coverage provider it can resolve; jest has its own.
@@ -150,10 +154,9 @@ fn dotnet_measurable(root: &Path, cmd: &str) -> bool {
 /// selected). Thresholds configured in the project are set to zero, so
 /// measuring cannot fail a run that passes without it.
 pub fn prepare(root: &Path, cmds: &[String], files: &[PathBuf], session: &str) -> Option<Prepared> {
-    let py = cmds
-        .iter()
-        .position(|c| is_pytest(c))
-        .filter(|_| crate::affected::python_has(root, "pytest_cov"));
+    let py = cmds.iter().position(|c| is_pytest(c)).filter(|&at| {
+        runner(&cmds[at]).is_some_and(|r| crate::affected::python_has(root, r, "pytest_cov"))
+    });
     let js = cmds.iter().position(|c| can_measure_js(root, c));
     let mvn: Vec<usize> = (0..cmds.len())
         .filter(|&i| maven_test(&cmds[i]).is_some())

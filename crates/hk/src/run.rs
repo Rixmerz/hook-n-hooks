@@ -70,6 +70,7 @@ pub fn compact(
         }
         _ => (generic::NAME, generic::filter(&cleaned, &cfg.limits)),
     };
+    let text = text::cut_lines(text, cfg.limits.line_chars);
     let changed = text != cleaned_trim || raw.trim_end() != cleaned_trim;
     Compacted {
         filter: name,
