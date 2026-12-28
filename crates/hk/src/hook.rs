@@ -575,6 +575,15 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     if let Some(m) = out.get("systemMessage").and_then(Value::as_str) {
         notes.push(m.to_string());
     }
+    if let Some(n) = Config::misplaced(&cwd).filter(|_| cfg.verify.enabled) {
+        // Claude reads the reason, not the note: a check it configured in the
+        // wrong place looks to it like hk refusing the file.
+        if let Some(r) = out.get("reason").and_then(Value::as_str) {
+            out["reason"] = json!(format!("{r}\nhk: {n}"));
+        } else if crate::session::once(&session, "misplaced") {
+            notes.push(format!("hk: {n}"));
+        }
+    }
     // After verify, which goes first: at a good moment, offer the compaction.
     let tree = if out.get("decision").and_then(Value::as_str) == Some("block") {
         crate::compact::Tree::Blocked
@@ -802,6 +811,9 @@ pub fn session_start(input: &Value) -> Option<String> {
     crate::paths::note_binary();
     for n in Config::unknown_keys(&cwd) {
         notes.push_str(&format!("[hk] {n}; it was ignored\n"));
+    }
+    if let Some(n) = Config::misplaced(&cwd) {
+        notes.push_str(&format!("[hk] {n}\n"));
     }
     if cfg.tmp_guard.enabled {
         let session = input.get("session_id").and_then(Value::as_str);

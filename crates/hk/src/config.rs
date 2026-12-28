@@ -535,6 +535,23 @@ impl Config {
             .collect()
     }
 
+    /// An `hk.toml` in the project's root, where hk does not look. Only one
+    /// with a section of hk's: another tool of the same name uses that path.
+    pub fn misplaced(dir: &Path) -> Option<String> {
+        let p = crate::paths::project_root(dir).join("hk.toml");
+        if crate::paths::user_config().is_some_and(|u| u == p) {
+            return None;
+        }
+        let given: toml::Table = std::fs::read_to_string(&p).ok()?.parse().ok()?;
+        let known = serde_json::to_value(Config::default()).ok()?;
+        given.keys().any(|k| known.get(k).is_some()).then(|| {
+            format!(
+                "{} is not read: hk reads the project's settings from .claude/hk.toml, move it there",
+                p.display()
+            )
+        })
+    }
+
     /// The project's `.claude/hk.toml`, if any.
     pub fn project_file(dir: &Path) -> Option<std::path::PathBuf> {
         dir.ancestors()

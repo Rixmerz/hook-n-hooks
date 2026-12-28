@@ -461,6 +461,9 @@ fn verify_cmd(args: &[String]) -> i32 {
     if stranger {
         println!("{}", hk::verify::UNTRUSTED);
     }
+    if let Some(n) = hk::config::Config::misplaced(&root) {
+        println!("hk: {n}");
+    }
     hk::verify::run_now(&root, &cfg, &exe, base.as_deref())
 }
 

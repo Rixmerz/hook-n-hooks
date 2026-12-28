@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An `hk.toml` in the project's root, which hk does not read, is named at the start of a session, in `hk doctor`, in `hk verify` and when the Stop check fails. It was ignored without a word.
+
+### Fixed
+
+- The Stop check runs pytest from the project's `.venv`, or through `uv run` or `poetry run`, before the one on the `PATH`. With a pytest installed for the whole system, a project's tests failed on missing modules. Coverage and testmon are looked for in that same Python.
+
 ## [1.21.0] - 2026-12-27
 
 ### Added

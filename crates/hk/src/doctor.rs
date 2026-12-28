@@ -150,7 +150,11 @@ pub fn report(cwd: &Path) -> String {
             None => out.push(format!("· {label}: none")),
         }
     }
-    for n in crate::config::Config::unknown_keys(cwd) {
+    let unread = crate::config::Config::misplaced(cwd);
+    for n in crate::config::Config::unknown_keys(cwd)
+        .into_iter()
+        .chain(unread)
+    {
         out.push(format!("✗ {n}"));
     }
     // Data directory.

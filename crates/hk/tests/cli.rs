@@ -2676,3 +2676,28 @@ fn the_start_of_a_session_names_unknown_settings() {
     );
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// Claude wrote the check in the root and took hk's silence for a refusal.
+#[cfg(unix)]
+#[test]
+fn a_config_in_the_root_is_said_where_claude_reads() {
+    let repo = verify_repo("misplaced", "[verify]\ncommands = [\"sh check.sh\"]\n");
+    session_begins(&repo);
+    std::fs::write(repo.join("hk.toml"), "[hooks]\nx = 1\n").unwrap();
+    std::fs::write(repo.join("state.txt"), "bad\n").unwrap();
+    // Another tool's file of that name is none of hk's business.
+    let (_, out, _) = hk_in(&repo, &["verify"]);
+    assert!(!out.contains("is not read"), "{out}");
+
+    std::fs::write(repo.join("hk.toml"), "[verify]\ncommands = [\"true\"]\n").unwrap();
+    let v = stop_hook(&repo);
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("is not read"), "{v}");
+    let (_, out, _) = hk_in(&repo, &["verify"]);
+    assert!(out.contains("move it there"), "{out}");
+    let input = serde_json::json!({"session_id": "v", "cwd": repo, "source": "startup"});
+    assert!(hook_in(&repo, "session-start", input).contains("is not read"));
+    let (_, doctor, _) = hk_in(&repo, &["doctor"]);
+    assert!(doctor.contains("is not read"), "{doctor}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

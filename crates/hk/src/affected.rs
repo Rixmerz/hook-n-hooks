@@ -621,9 +621,18 @@ fn tests_by_name(files: &[PathBuf], root: &Path, exts: &[&str]) -> Vec<PathBuf> 
     select(files, root, exts).tests
 }
 
-fn has_testmon(root: &Path) -> bool {
-    Command::new("python3")
-        .args(["-c", "import testmon"])
+/// Whether the Python that runs the project's tests can import `module`.
+pub fn python_has(root: &Path, module: &str) -> bool {
+    let runner = pytest(root);
+    let python = match runner.rsplit_once("/pytest") {
+        // The interpreter next to the environment's pytest.
+        Some((bin, exe)) => root.join(bin).join(format!("python{exe}")),
+        None if runner == "pytest" => PathBuf::from("python3"),
+        // `uv run` would build the environment only to answer this.
+        None => return false,
+    };
+    Command::new(python)
+        .args(["-c", &format!("import {module}")])
         .current_dir(root)
         .output()
         .is_ok_and(|o| o.status.success())
@@ -696,7 +705,7 @@ fn python(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
         return (None, Vec::new());
     }
     let env = python_path(files, root);
-    if has_testmon(root) {
+    if python_has(root, "testmon") {
         return (Some(format!("{env}{} --testmon", pytest(root))), Vec::new());
     }
     let s = select(files, root, &["py"]);
@@ -710,12 +719,10 @@ fn python(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
     (cmd, s.untested)
 }
 
-/// `pytest`, or how the project starts it when it is not on the `PATH`.
+/// How the project starts pytest: from its own environment, else the one on
+/// the `PATH`. The system's pytest comes last because its Python lacks the
+/// project's dependencies, and every import would fail as if the code did.
 fn pytest(root: &Path) -> String {
-    let on_path = |p: &str| crate::format::which(p, root).is_some();
-    if on_path("pytest") {
-        return "pytest".into();
-    }
     for venv in [".venv", "venv"] {
         for bin in ["bin/pytest", "Scripts/pytest.exe"] {
             if root.join(venv).join(bin).is_file() {
@@ -724,11 +731,29 @@ fn pytest(root: &Path) -> String {
         }
     }
     for (lock, tool) in [("uv.lock", "uv"), ("poetry.lock", "poetry")] {
-        if root.join(lock).is_file() && on_path(tool) {
+        if root.join(lock).is_file() && crate::format::which(tool, root).is_some() {
             return format!("{tool} run pytest");
         }
     }
     "pytest".into()
+}
+
+/// The part of `cmd` (without its environment) that starts pytest, in any of
+/// the forms [`pytest`] gives.
+pub fn pytest_runner(cmd: &str) -> Option<&str> {
+    let end = cmd.find("pytest")? + "pytest".len();
+    let end = end + if cmd[end..].starts_with(".exe") { 4 } else { 0 };
+    let (runner, rest) = cmd.split_at(end);
+    let known = [
+        "pytest",
+        ".venv/bin/pytest",
+        "venv/bin/pytest",
+        ".venv/Scripts/pytest.exe",
+        "venv/Scripts/pytest.exe",
+        "uv run pytest",
+        "poetry run pytest",
+    ];
+    (known.contains(&runner) && (rest.is_empty() || rest.starts_with(' '))).then_some(runner)
 }
 
 fn deno(files: &[PathBuf], root: &Path) -> (Option<String>, Vec<PathBuf>) {
@@ -1227,6 +1252,25 @@ mod tests {
         std::fs::write(d.join("__init__.py"), "").unwrap();
         assert_eq!(import_root(&d.join("pkg/a.py"), &d), d);
         assert_eq!(import_root(&d.join("billing.py"), &d), d);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pytest_comes_from_the_projects_environment_first() {
+        let d = project("own-env", &["test_a.py"]);
+        assert_eq!(pytest(&d), "pytest");
+        for (file, want) in [
+            ("venv/bin/pytest", "venv/bin/pytest"),
+            (".venv/bin/pytest", ".venv/bin/pytest"),
+        ] {
+            std::fs::create_dir_all(d.join(file).parent().unwrap()).unwrap();
+            std::fs::write(d.join(file), "").unwrap();
+            assert_eq!(pytest(&d), want);
+            assert_eq!(pytest_runner(&format!("{want} a.py")), Some(want));
+        }
+        assert_eq!(pytest_runner("uv run pytest"), Some("uv run pytest"));
+        assert_eq!(pytest_runner("pytester a.py"), None);
+        assert_eq!(pytest_runner("make pytest"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
