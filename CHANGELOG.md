@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.22.1] - 2026-12-28
+
 ### Added
 
 - An `hk.toml` in the project's root, which hk does not read, is named at the start of a session, in `hk doctor`, in `hk verify` and when the Stop check fails. It was ignored without a word.
