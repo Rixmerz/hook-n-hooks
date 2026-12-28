@@ -4,7 +4,8 @@
 //! Caches are found by the Cache Directory Tagging spec: a folder holding a
 //! `CACHEDIR.TAG` file that starts with the standard signature (Cargo's
 //! `target`, uv, pip and many others write one), plus a few well-known
-//! package caches that do not tag themselves. Nothing here deletes anything.
+//! package caches that do not tag themselves. Nothing here deletes anything;
+//! [`crate::disk_clean`] does.
 
 use std::fs;
 use std::io::Read;
@@ -133,7 +134,7 @@ pub fn caches(home: &Path, budget: Duration) -> Vec<Cache> {
     v
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
