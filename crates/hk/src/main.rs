@@ -91,6 +91,11 @@ Usage:
       How full the home file system is, and the caches under it that rebuild
       themselves (CACHEDIR.TAG folders such as Cargo's target, plus uv, pip,
       npm, pnpm, Gradle and pacman caches), largest first. Deletes nothing.
+  hk disk clean [--apply] [--days N]
+      The Cargo target, node_modules and .next folders of projects under the
+      home directory that nobody opened for N days (default 30), and the
+      projects in use whose caches are over [disk_clean] warn_gib. Lists
+      them; only --apply deletes. Never needs root.
   hk requests [list [--all] | show <id> | done <id> --evidence TEXT |
               drop <id> --reason TEXT] [--here] [--json]
       The request ledger of the project this session started in (--here,
@@ -271,6 +276,17 @@ fn main() {
             let file = args.get(1).map(std::path::Path::new);
             println!("{}", hk::rules::report(file, &cwd));
             0
+        }
+        Some("disk") if args.get(1).is_some_and(|a| a == "clean") => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let cfg = hk::config::Config::load(&cwd).disk_clean;
+            let (code, text) = hk::disk_clean::cli(&args[2..], &cfg, &cwd);
+            if code == 2 {
+                eprint!("{text}");
+            } else {
+                print!("{text}");
+            }
+            code
         }
         Some("disk") => {
             print!("{}", hk::disk::report(20));

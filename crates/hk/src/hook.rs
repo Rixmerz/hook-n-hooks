@@ -816,6 +816,9 @@ pub fn session_start(input: &Value) -> Option<String> {
             notes.push('\n');
         }
     }
+    if let Some(n) = crate::disk_clean::session_note(&cfg.disk_clean, &cwd, crate::paths::now()) {
+        notes.push_str(&n);
+    }
     // A compaction goes on with the same session, and its first `[verify]`.
     if input.get("source").and_then(Value::as_str) != Some("compact") {
         crate::verify::note_config(&session_of(input), &cwd);

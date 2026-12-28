@@ -2676,3 +2676,122 @@ fn the_start_of_a_session_names_unknown_settings() {
     );
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// A home with one Rust project, every file and folder of it 40 days old.
+#[cfg(unix)]
+fn idle_home(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = data_dir(name);
+    let app = base.join("home/projects/idle app");
+    std::fs::create_dir_all(app.join("target/debug")).unwrap();
+    std::fs::create_dir_all(base.join("work/.claude")).unwrap();
+    let base = std::fs::canonicalize(base).unwrap();
+    let app = base.join("home/projects/idle app");
+    std::fs::write(app.join("Cargo.toml"), "[package]").unwrap();
+    std::fs::write(
+        app.join("target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+    for p in [
+        "Cargo.toml",
+        "target/CACHEDIR.TAG",
+        "target/debug",
+        "target",
+        "",
+    ] {
+        let f = std::fs::File::open(app.join(p)).unwrap();
+        f.set_modified(old).unwrap();
+    }
+    (base, app)
+}
+
+#[cfg(unix)]
+fn hk_at(base: &std::path::Path, args: &[&str], input: &str) -> (i32, String) {
+    let mut child = Command::new(HK)
+        .args(args)
+        .current_dir(base.join("work"))
+        .env("HOME", base.join("home"))
+        .env("HK_DATA_DIR", base.join("data"))
+        .env("CLAUDE_CONFIG_DIR", base.join("claude"))
+        .env("HK_CONFIG", base.join("hk.toml"))
+        .env("CLAUDE_CODE_TMPDIR", "/nonexistent/claude-tmp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code().unwrap(), text)
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_clean_lists_first_and_deletes_only_with_apply() {
+    let (base, app) = idle_home("dclean-cli");
+    let (code, text) = hk_at(&base, &["disk", "clean"], "");
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("would delete") && text.contains("idle app"),
+        "{text}"
+    );
+    assert!(app.join("target").exists());
+    for bad in [&["--days", "0"][..], &["--days"], &["--aply"]] {
+        let args = [&["disk", "clean", "--apply"], bad].concat();
+        assert_eq!(hk_at(&base, &args, "").0, 2, "{bad:?}");
+    }
+    hk_at(&base, &["disk", "clean", "--apply", "--days", "41"], "");
+    assert!(app.join("target").exists());
+    let (code, text) = hk_at(&base, &["disk", "clean", "--apply"], "");
+    assert_eq!(code, 0);
+    assert!(text.contains("deleted the caches of 1 idle"), "{text}");
+    assert!(!app.join("target").exists() && app.join("Cargo.toml").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daily_disk_clean_runs_only_when_the_user_turned_it_on() {
+    let (base, app) = idle_home("dclean-auto");
+    let input =
+        serde_json::json!({"session_id": "s1", "cwd": base.join("work"), "source": "startup"})
+            .to_string();
+    let start = || hk_at(&base, &["hook", "session-start"], &input).1;
+    let state = base.join("data/disk-clean.json");
+
+    // A repository's own file must not turn on deleting in other projects.
+    std::fs::write(
+        base.join("work/.claude/hk.toml"),
+        "[disk_clean]\nenabled = true\nidle_days = 1\n",
+    )
+    .unwrap();
+    let text = start();
+    assert!(
+        text.contains("`disk_clean` belongs in the user's hk.toml"),
+        "{text}"
+    );
+    assert!(!state.exists() && app.join("target").exists());
+
+    std::fs::write(base.join("hk.toml"), "[disk_clean]\nenabled = true\n").unwrap();
+    assert!(!start().contains("disk clean: deleted"));
+    let note = base.join("data/disk-clean.note");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !note.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!app.join("target").exists());
+
+    // Said once, and no second run the same day.
+    let first = std::fs::read_to_string(&state).unwrap();
+    let text = start();
+    assert!(
+        text.contains("disk clean: deleted") && text.contains("idle app"),
+        "{text}"
+    );
+    assert!(!start().contains("disk clean: deleted"));
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), first);
+    let _ = std::fs::remove_dir_all(&base);
+}

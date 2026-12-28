@@ -10,6 +10,7 @@ pub mod config;
 pub mod context;
 pub mod coverage;
 pub mod disk;
+pub mod disk_clean;
 pub mod doctor;
 pub mod drift;
 pub mod filters;
