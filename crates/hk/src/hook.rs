@@ -363,7 +363,10 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
             {
                 notes = with_note(notes, &told);
             }
-            if let Some(told) = batch_note(input, &cfg) {
+            for told in [batch_note(input, &cfg), requests_note(input, &cwd, &cfg)]
+                .into_iter()
+                .flatten()
+            {
                 notes = with_note(notes, &told);
             }
             let Some(shown) = shown else {
@@ -524,6 +527,26 @@ fn format_after_edit(
     crate::format::process(path, cfg, &edited)
 }
 
+/// After a commit or a merge: the session's open requests, to close those it
+/// finishes. The reminder at Stop is shown to the person, not to the agent.
+fn requests_note(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
+    let command = input.get("tool_input")?.get("command")?.as_str()?;
+    if !cfg.requests.enabled
+        || input.get("agent_id").is_some_and(|a| !a.is_null())
+        || !crate::requests::lands_work(command)
+    {
+        return None;
+    }
+    let session = session_of(input);
+    let stdout = input["tool_response"]["stdout"].as_str().unwrap_or("");
+    crate::requests::mark_landed(&session, stdout);
+    crate::requests::commit_note(
+        &crate::requests::session_ledger(&session, cwd),
+        &session,
+        cfg.requests.auto_close,
+    )
+}
+
 fn batch_note(input: &Value, cfg: &Config) -> Option<String> {
     cfg.batch
         .enabled
@@ -564,12 +587,18 @@ pub fn note_prompt(input: &Value) {
                 .and_then(Value::as_str)
                 .and_then(|t| crate::compact::tail(Path::new(t)))
                 .unwrap_or_default();
-            if crate::requests::goes_ahead(p, &tail) {
-                crate::requests::reopen(&ledger, &session, p, crate::paths::now());
+            if crate::requests::interrupted(&tail) {
+                crate::requests::end_turn(&session);
             }
+            let now = crate::paths::now();
+            let mut open = crate::requests::goes_ahead(p, &tail)
+                && crate::requests::reopen(&ledger, &session, p, now);
             if !crate::requests::is_answer(p, &tail) {
                 let root = crate::requests::session_root(&session, &cwd);
-                crate::requests::record_in(&ledger, &session, p, crate::paths::now(), Some(&root));
+                open |= crate::requests::record_in(&ledger, &session, p, now, Some(&root));
+            }
+            if open {
+                crate::requests::mark_turn(&ledger, &session);
             }
         }
     }
@@ -645,17 +674,25 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     if cfg.requests.enabled {
         let seen = crate::session::file(&session, "requests");
         let ledger = crate::requests::session_ledger(&session, &cwd);
-        if out.get("decision").and_then(Value::as_str) != Some("block") {
-            if let Some(t) = input.get("transcript_path").and_then(Value::as_str) {
-                let tail = crate::compact::tail(Path::new(t)).unwrap_or_default();
-                let said = input.get("last_assistant_message").and_then(Value::as_str);
-                crate::requests::close_answered(
-                    &ledger,
-                    &session,
-                    &tail,
-                    said,
-                    crate::paths::now(),
-                );
+        let ends = out.get("decision").and_then(Value::as_str) != Some("block");
+        if ends && cfg.requests.auto_close {
+            // The transcript may not hold the last message yet.
+            let reply = match input.get("last_assistant_message").and_then(Value::as_str) {
+                Some(m) => m.to_string(),
+                None => input
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .and_then(|t| crate::compact::tail(Path::new(t)))
+                    .and_then(|tail| crate::requests::last_message(&tail))
+                    .unwrap_or_default(),
+            };
+            let red = matches!(tree, crate::compact::Tree::Red);
+            for (id, note) in
+                crate::requests::settle(&ledger, &session, &reply, red, crate::paths::now())
+            {
+                notes.push(format!(
+                    "[hk] closed request #{id}: {note}. Not done? hk requests reopen {id}"
+                ));
             }
         }
         if let Some(n) = crate::requests::stop_note(&ledger, &session, &seen) {

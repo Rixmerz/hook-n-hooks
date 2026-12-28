@@ -5,8 +5,8 @@
 //!
 //! One append-only JSON-lines file per project under `<data>/requests/`,
 //! named after the project root. Each line is an event: `add` (a request),
-//! `done` or `drop` (closing one), `reopen` (a go-ahead to what the answer to
-//! a question offered). A request's id is its position among the
+//! `done` or `drop` (closing one), `reopen` (by hand, or a go-ahead to what
+//! the reply that closed it offered). A request's id is its position among the
 //! `add` lines, so ids never change and two sessions appending at once
 //! cannot hand out the same id.
 
@@ -216,6 +216,8 @@ const ASKING_BACK: usize = 300;
 
 /// The evidence of a question hk closed by itself.
 const ANSWERED: &str = "answered in the reply (closed by hk)";
+/// How the evidence of every request hk closed by itself ends.
+const BY_HK: &str = "(closed by hk)";
 
 /// Whether `text` only asks something: one short question, with no other
 /// sentence around it and no word that asks for work.
@@ -237,68 +239,182 @@ fn only_a_question(text: &str) -> bool {
         && !words.iter().any(|w| WORK.contains(&w.as_str()))
 }
 
-/// Stop: close the question this turn answered. Only the prompt the turn
-/// began with, when it is nothing but a question and Claude replied to it.
-/// `said` is the final message when the hook input carries it: the transcript
-/// may not hold it yet.
-pub fn close_answered(file: &Path, session: &str, tail: &[u8], said: Option<&str>, now: u64) {
-    let Some(prompt) = last_prompt(tail).filter(|p| only_a_question(p)) else {
-        return;
-    };
-    let Some(reply) = said.map(String::from).or_else(|| last_message(tail)) else {
-        return;
-    };
-    if reply.trim().is_empty() || (reply.chars().count() < ASKING_BACK && asks(&reply)) {
+/// Said of work that is not over, in the languages hk's users write.
+const PENDING: &[&str] = &[
+    "falta",
+    "faltan",
+    "pendiente",
+    "pendientes",
+    "todavía no",
+    "todavia no",
+    "aún no",
+    "no pude",
+    "no alcancé",
+    "sigue corriendo",
+    "segundo plano",
+    "te aviso",
+    "a medias",
+    "still running",
+    "in the background",
+    "could not",
+    "couldn't",
+    "not done",
+    "not yet",
+    "remaining",
+    "pending",
+    "blocked",
+    "bloqueado",
+];
+
+/// Whether the end of `reply` asks anything, wherever on its line. Broader
+/// than [`asks`]: here a doubt keeps the request open.
+fn mentions_a_question(reply: &str) -> bool {
+    let lines = reply.lines().rev().filter(|l| !l.trim().is_empty());
+    lines.take(QUESTION_LINES).any(|l| l.contains(['?', '？']))
+}
+
+fn leaves_something(reply: &str) -> bool {
+    let text = one_line(&reply.to_lowercase());
+    PENDING.iter().any(|p| {
+        text.match_indices(p).any(|(i, _)| {
+            let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            !letter(text[..i].chars().next_back()) && !letter(text[i + p.len()..].chars().next())
+        })
+    })
+}
+
+/// The first request of the turn under way: written when it is recorded,
+/// taken when the turn ends. Messages sent meanwhile belong to the same turn.
+fn turn_file(session: &str) -> PathBuf {
+    crate::session::file(session, "turn")
+}
+
+/// The commit of the turn under way.
+fn landed_file(session: &str) -> PathBuf {
+    crate::session::file(session, "landed")
+}
+
+/// UserPromptSubmit, once a request is open: the turn starts with it unless
+/// one is under way.
+pub fn mark_turn(file: &Path, session: &str) {
+    let mark = turn_file(session);
+    if mark.exists() {
         return;
     }
-    let text = stored(&prompt);
-    let id = load(file)
-        .iter()
-        .rev()
-        .find(|r| r.status == Status::Open && r.session == session && r.text == text)
-        .map(|r| r.id);
-    if let Some(id) = id {
-        let _ = close(file, id, true, ANSWERED, now);
+    let last = load(file).into_iter().rev().find(|r| r.session == session);
+    if let Some(r) = last.filter(|r| r.status == Status::Open) {
+        crate::session::write(&mark, &r.id.to_string());
     }
 }
 
-/// A go-ahead belongs to what came before it: when that is a question hk
-/// closed, what Claude offered in its answer is now asked for.
-pub fn reopen(file: &Path, session: &str, prompt: &str, now: u64) {
+/// PostToolUse: what the turn committed, as evidence for its request. Git
+/// says `[main 1a2b3c4] title`, unless it was told to be quiet.
+pub fn mark_landed(session: &str, stdout: &str) {
+    let hash = stdout.lines().find_map(|l| {
+        let (head, _) = l.trim().strip_prefix('[')?.split_once(']')?;
+        let hash = head.split_whitespace().next_back()?;
+        (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+    });
+    let what = hash.map_or("the turn committed".into(), |h| format!("commit {h}"));
+    crate::session::write(&landed_file(session), &what);
+}
+
+pub fn end_turn(session: &str) {
+    let _ = std::fs::remove_file(turn_file(session));
+    let _ = std::fs::remove_file(landed_file(session));
+}
+
+/// Whether the last turn was interrupted: it never reached its Stop, so what
+/// it left marked is not of the next one.
+pub fn interrupted(tail: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(tail);
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\""));
+    last.is_some_and(|l| l.contains("[Request interrupted"))
+}
+
+/// Stop: close the requests this turn finished, and return them with their
+/// evidence. The agent forgets to, and the list stops meaning anything.
+///
+/// - A question, when it was answered.
+/// - The request the turn began with, when the turn committed.
+/// - Any request of the turn, when the reply neither asks nor leaves
+///   something pending.
+///
+/// With failing tests only questions are closed. A complaint about the result
+/// is a new request, so a wrong close loses nothing.
+pub fn settle(
+    file: &Path,
+    session: &str,
+    reply: &str,
+    red: bool,
+    now: u64,
+) -> Vec<(usize, String)> {
+    let first = std::fs::read_to_string(turn_file(session))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let landed = std::fs::read_to_string(landed_file(session)).ok();
+    end_turn(session);
+    let Some(first) = first.filter(|_| !reply.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let asking = mentions_a_question(reply);
+    let over = !asking && !leaves_something(reply);
+    let asked_back = asking && reply.chars().count() < ASKING_BACK;
+    load(file)
+        .iter()
+        .filter(|r| r.id >= first && r.session == session && r.status == Status::Open)
+        .filter_map(|r| {
+            let note = if only_a_question(&r.text) && !asked_back {
+                ANSWERED.to_string()
+            } else if red {
+                return None;
+            } else if let Some(c) = landed.as_ref().filter(|_| r.id == first) {
+                format!("{c} {BY_HK}")
+            } else if over {
+                format!("the turn ended with nothing pending {BY_HK}")
+            } else {
+                return None;
+            };
+            close(file, r.id, true, &note, now).ok()?;
+            Some((r.id, note))
+        })
+        .collect()
+}
+
+fn reopening(id: usize, then: &str, now: u64) -> Value {
+    json!({"op": "reopen", "id": id, "ts": now, "text": then})
+}
+
+/// `hk requests reopen <id>`: a closed request is open again.
+fn reopen_closed(file: &Path, id: usize, now: u64) -> Result<(), String> {
+    let all = load(file);
+    let r = id
+        .checked_sub(1)
+        .and_then(|i| all.get(i))
+        .ok_or_else(|| format!("no request #{id} in this project"))?;
+    if matches!(r.status, Status::Open | Status::Held(_)) {
+        return Err(format!("request #{id} is already open"));
+    }
+    append(file, &reopening(id, "", now)).map_err(|e| format!("could not write the ledger: {e}"))
+}
+
+/// A go-ahead belongs to what came before it: when that is a request hk
+/// closed, what Claude offered next is now asked for.
+pub fn reopen(file: &Path, session: &str, prompt: &str, now: u64) -> bool {
     let all = load(file);
     let last = all.iter().rev().find(|r| r.session == session);
-    let Some(r) = last.filter(|r| r.status == Status::Done(ANSWERED.into())) else {
-        return;
+    let by_hk = |r: &&Request| matches!(&r.status, Status::Done(n) if n.ends_with(BY_HK));
+    let Some(r) = last.filter(by_hk) else {
+        return false;
     };
-    let ev = json!({"op": "reopen", "id": r.id, "ts": now, "text": stored(prompt)});
-    if let Err(e) = append(file, &ev) {
+    if let Err(e) = append(file, &reopening(r.id, &stored(prompt), now)) {
         crate::doctor::record_error("requests", &format!("could not write the ledger: {e}"));
+        return false;
     }
-}
-
-/// The last thing the user typed in `tail`.
-fn last_prompt(tail: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(tail).lines().rev().find_map(|l| {
-        if !l.contains("\"user\"") {
-            return None;
-        }
-        let v: Value = serde_json::from_str(l).ok()?;
-        let is = |k: &str| v[k].as_bool() == Some(true);
-        if v["type"] != "user" || is("isSidechain") || is("isMeta") {
-            return None;
-        }
-        let content = &v["message"]["content"];
-        let text = match content.as_str() {
-            Some(s) => s.to_string(),
-            None => content
-                .as_array()?
-                .iter()
-                .filter_map(|b| b["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        (!text.trim().is_empty() && !crate::session::not_the_user(text.trim())).then_some(text)
-    })
+    true
 }
 
 fn asks(message: &str) -> bool {
@@ -312,7 +428,7 @@ fn asks(message: &str) -> bool {
 }
 
 /// The text of the main conversation's last assistant message with any.
-fn last_message(tail: &[u8]) -> Option<String> {
+pub(crate) fn last_message(tail: &[u8]) -> Option<String> {
     String::from_utf8_lossy(tail).lines().rev().find_map(|l| {
         if !l.contains("\"assistant\"") {
             return None; // most lines; not worth parsing
@@ -467,7 +583,9 @@ pub fn load(file: &Path) -> Vec<Request> {
                 if let Some(r) = id.checked_sub(1).and_then(|i| all.get_mut(i)) {
                     r.status = Status::Open;
                     r.closed_ts = None;
-                    r.text = format!("{} → {}", r.text, v["text"].as_str().unwrap_or(""));
+                    if let Some(then) = v["text"].as_str().filter(|t| !t.is_empty()) {
+                        r.text = format!("{} → {then}", r.text);
+                    }
                 }
             }
             Some("hold") => holds.push((ts, v)),
@@ -530,16 +648,17 @@ pub fn record(file: &Path, session: &str, prompt: &str, now: u64) {
 }
 
 /// [`record`], naming the project the ledger is about for `--global`.
-pub fn record_in(file: &Path, session: &str, prompt: &str, now: u64, root: Option<&Path>) {
+/// Returns whether the ledger now holds it as open.
+pub fn record_in(file: &Path, session: &str, prompt: &str, now: u64, root: Option<&Path>) -> bool {
     if !is_request(prompt) {
-        return;
+        return false;
     }
     let text = stored(prompt);
     let dup = load(file)
         .iter()
         .any(|r| r.status == Status::Open && r.session == session && r.text == text);
     if dup {
-        return;
+        return true;
     }
     let mut ev = json!({"op": "add", "ts": now, "session": session, "text": text});
     if let Some(root) = root {
@@ -547,7 +666,9 @@ pub fn record_in(file: &Path, session: &str, prompt: &str, now: u64, root: Optio
     }
     if let Err(e) = append(file, &ev) {
         crate::doctor::record_error("requests", &format!("could not write the ledger: {e}"));
+        return false;
     }
+    true
 }
 
 /// Close request `id` as done (with evidence) or dropped (with a reason).
@@ -709,6 +830,64 @@ pub fn stop_note(file: &Path, session: &str, seen: &Path) -> Option<String> {
     })
 }
 
+/// Whether `command` commits, or merges a pull request.
+pub fn lands_work(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || ";&|()".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| match *w {
+        "git" => {
+            let mut rest = words[i + 1..].iter();
+            while let Some(w) = rest.next() {
+                match *w {
+                    "-C" | "-c" => {
+                        rest.next();
+                    }
+                    w if w.starts_with('-') => {}
+                    w => return w == "commit",
+                }
+            }
+            false
+        }
+        "gh" => words[i + 1..].starts_with(&["pr", "merge"]),
+        _ => false,
+    })
+}
+
+/// Requests named after a commit, and the characters shown of each.
+const COMMIT_SHOWN: usize = 5;
+const COMMIT_CHARS: usize = 70;
+
+/// The note for the agent after a commit, or `None` when nothing is open.
+pub fn commit_note(file: &Path, session: &str, auto_close: bool) -> Option<String> {
+    // hk closes the one the turn began with: naming it costs a call for nothing.
+    let first = std::fs::read_to_string(turn_file(session)).unwrap_or_default();
+    let settled = |r: &Request| auto_close && first.trim() == r.id.to_string();
+    let open: Vec<Request> = load(file)
+        .into_iter()
+        .filter(|r| r.status == Status::Open && r.session == session && !settled(r))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut list: Vec<String> = open
+        .iter()
+        .rev()
+        .take(COMMIT_SHOWN)
+        .map(|r| format!("#{} \"{}\"", r.id, cut(&one_line(&r.text), COMMIT_CHARS)))
+        .collect();
+    if open.len() > COMMIT_SHOWN {
+        list.push(format!("+{} more", open.len() - COMMIT_SHOWN));
+    }
+    Some(format!(
+        "[hk] Other open requests of this session: {}. Close now each one this finishes: `hk requests \
+         done <id> --evidence <commit>`. A later step that waits for the user, such as publishing, \
+         does not keep finished work open: report it as its own pending step.",
+        list.join(", ")
+    ))
+}
+
 pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -743,7 +922,7 @@ pub(crate) fn date(ts: u64) -> String {
 }
 
 pub const USAGE: &str = "\
-Usage: hk requests [list [--all] [--mine|--session ID|--global]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
+Usage: hk requests [list [--all] [--mine|--session ID|--global]|show <id>|done <id> --evidence TEXT|reopen <id>|drop <id> --reason TEXT|\
 drop [--older DURATION] [--session ID] --reason TEXT|\
 hold --session ID --by NAME] [--here] [--json]";
 
@@ -1024,6 +1203,18 @@ fn cli_with(args: &[String], file: &Path, current: Option<&str>, out: &mut dyn W
                 Err(e) => fail(out, &e),
             }
         }
+        Some("reopen") => match id.map(|id| (id, reopen_closed(file, id, now))) {
+            None => fail(out, USAGE),
+            Some((_, Err(e))) => fail(out, &e),
+            Some((id, Ok(()))) if json_out => {
+                let _ = writeln!(out, "{}", json!({"id": id, "status": "open"}));
+                0
+            }
+            Some((id, Ok(()))) => {
+                let _ = writeln!(out, "#{id} open again");
+                0
+            }
+        },
         Some(cmd @ ("done" | "drop")) => {
             let Some(id) = id else {
                 return fail(out, USAGE);
@@ -1078,6 +1269,53 @@ mod tests {
             "que falta",
         ] {
             assert!(!only_a_question(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_question_counts_wherever_it_is_on_its_line() {
+        assert!(mentions_a_question(
+            "Listo.\n¿Qué nombre quieres? Dime solo el nombre."
+        ));
+        assert!(!mentions_a_question(
+            "Is it done? Yes.\n1\n2\n3\n4\n5\n6\n7\n8"
+        ));
+    }
+
+    #[test]
+    fn a_reply_that_leaves_something_says_so() {
+        for r in [
+            "Listo.\nFalta publicarlo.",
+            "The build is still running.",
+            "I could not test it",
+        ] {
+            assert!(leaves_something(r), "{r}");
+        }
+        for r in [
+            "Listo, quedó azul.",
+            "Done: all tests pass.",
+            "Hacía faltante el índice",
+        ] {
+            assert!(!leaves_something(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn sees_a_commit_or_a_merge() {
+        for c in [
+            "git add -A; git commit -qF - <<'E'",
+            "git -C /w -c a=b commit -m x",
+            "cd x && gh pr merge 3 --squash",
+        ] {
+            assert!(lands_work(c), "{c}");
+        }
+        for c in [
+            "git log --grep commit",
+            "git status",
+            "gh pr view 3",
+            "ls commit",
+        ] {
+            assert!(!lands_work(c), "{c}");
         }
     }
 

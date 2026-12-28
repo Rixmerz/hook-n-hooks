@@ -2428,20 +2428,85 @@ fn an_answered_question_closes_itself_until_the_user_says_go() {
     assert!(!stop.contains("still open"), "{stop}");
     assert!(!open().contains("footer blue"), "{}", open());
 
-    turn("dale", "Changed.");
-    assert!(
-        open().contains("#1 ") && open().contains("why is the footer blue? → dale"),
-        "{}",
-        open()
-    );
+    hook("user-prompt-submit", "dale");
+    let list = open();
+    assert!(list.contains("why is the footer blue? → dale"), "{list}");
+    say("assistant", "Changed.");
+    hook("stop", "");
+    assert!(!open().contains("footer blue"), "{}", open());
 
     turn("which palette is the new one?", "Which page do you mean?");
-    turn("can you update the header?", "Done.");
+    turn(
+        "can you update the header?",
+        "The title is done, the logo is pending.",
+    );
     let list = open();
     assert!(
         list.contains("new one?") && list.contains("update the header?"),
         "{list}"
     );
+}
+
+/// A turn that commits, or that ends with nothing pending, closes what it
+/// began with. One that asks or leaves something does not.
+#[test]
+fn a_finished_turn_closes_its_request_by_itself() {
+    let repo = verify_repo("requests-settle", "[verify]\nenabled = false\n");
+    let hook = |event: &str, extra: serde_json::Value| {
+        let mut ev = serde_json::json!({"session_id": "s", "cwd": repo});
+        for (k, v) in extra.as_object().unwrap() {
+            ev[k] = v.clone();
+        }
+        hook_in(&repo, event, ev)
+    };
+    let ask = |p: &str| hook("user-prompt-submit", serde_json::json!({"prompt": p}));
+    let stop = |m: &str| hook("stop", serde_json::json!({"last_assistant_message": m}));
+    let commit = || {
+        hook(
+            "post-tool-use",
+            serde_json::json!({"tool_name": "Bash",
+            "tool_input": {"command": "git commit -m x"},
+            "tool_response": {"stdout": "[main 1a2b3c4] x\\n 1 file changed"}}),
+        )
+    };
+    let open = || hk_in(&repo, &["requests", "--here"]).1;
+
+    ask("paint the footer blue");
+    ask("and rename the header");
+    commit();
+    let out = stop("The footer is blue. Shall I publish it?");
+    assert!(out.contains("closed request #1: commit 1a2b3c4"), "{out}");
+    assert!(
+        !open().contains("footer") && open().contains("rename the header"),
+        "{}",
+        open()
+    );
+
+    ask("install the linter");
+    assert!(!stop("Installed, but the config is pending.").contains("closed"));
+    ask("run the linter on every file");
+    let out = stop("It found no errors.");
+    assert!(
+        out.contains("closed request #4") && !out.contains("#3"),
+        "{out}"
+    );
+    let (_, back, _) = hk_in(&repo, &["requests", "reopen", "4", "--here"]);
+    assert!(
+        back.contains("#4 open again") && open().contains("#4 "),
+        "{back}"
+    );
+
+    // An acknowledgement starts no request: nothing older is closed by it.
+    ask("gracias");
+    assert!(!stop("De nada.").contains("closed"));
+    std::fs::write(
+        repo.join(".claude/hk.toml"),
+        "[requests]\nauto_close = false\n",
+    )
+    .unwrap();
+    ask("delete the old logo");
+    assert!(!stop("Deleted.").contains("closed"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
 /// A plugin synced from claude.ai is switched off as a plugin, by the id
@@ -2492,6 +2557,37 @@ fn prune_switches_off_a_synced_plugin_nobody_uses() {
         found.contains("shop:bills: its plugin is off here: /plugin enable shop@synced"),
         "{found}"
     );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A commit is when finished requests are forgotten: the agent is told which
+/// are open.
+#[test]
+fn a_commit_names_the_open_requests() {
+    let repo = verify_repo("commit-note", "");
+    let ev = |command: &str| {
+        serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Bash",
+            "tool_input": {"command": command}, "tool_response": {"stdout": ""}})
+    };
+    assert!(!hook_in(&repo, "post-tool-use", ev("git commit -m x")).contains("open requests"));
+    hook_in(
+        &repo,
+        "user-prompt-submit",
+        serde_json::json!({"session_id": "s", "cwd": repo, "prompt": "paint the footer blue"}),
+    );
+    // hk closes that one itself when the turn ends.
+    assert!(!hook_in(&repo, "post-tool-use", ev("git commit -m x")).contains("open requests"));
+    hook_in(
+        &repo,
+        "user-prompt-submit",
+        serde_json::json!({"session_id": "s", "cwd": repo, "prompt": "and rename the header"}),
+    );
+    let told = hook_in(&repo, "post-tool-use", ev("git commit -m x"));
+    assert!(
+        told.contains("open requests of this session: #2") && !told.contains("paint the footer"),
+        "{told}"
+    );
+    assert!(!hook_in(&repo, "post-tool-use", ev("git log")).contains("open requests"));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 

@@ -1105,9 +1105,16 @@ hk keeps every request you make, per project, until it is closed:
   that says how to see them, so that one session does not take up another's
   work. `others = "list"` lists the ones younger than `stale_days` too, each
   marked as another session's.
-- **A question** closes by itself when the turn answers it, and opens again
-  when the next message is a go-ahead to what the answer offered. One that asks
-  for work ("can you send it again?") stays open.
+- **At the end of a turn** hk closes what the turn finished, and says so: a
+  question that was answered; the request the turn began with, when the turn
+  committed; and any request of the turn, when the reply neither asks nor
+  leaves something pending. While the project's check fails only questions are
+  closed. `hk requests reopen <id>` undoes it, and a go-ahead to what the reply
+  offered opens it again. Over 45 days of one person's sessions, 4% of the
+  turns that committed were followed by a complaint, which is recorded as a
+  request of its own.
+- **After a commit** or a merged pull request, the agent is told which
+  other requests of the session are open, to close the ones it finished.
 - **Stop** shows a one-line reminder of this session's open requests
   (`systemMessage`, never blocking), only when that list changed since the
   last reminder.
@@ -1120,6 +1127,7 @@ hk requests list --global            # every project's
 hk requests show 3                   # one request, whole
 hk requests done 3 --evidence 1a2b3c # closing needs a commit, a URL or text
 hk requests drop 4 --reason "not needed after #3"
+hk requests reopen 3                 # closed too early
 hk requests drop --older 7d --reason "stale"      # every open one older than 7 days
 hk requests drop --session 1f2e --reason "other topic"  # every open one of a session
 hk requests list --json
@@ -1139,6 +1147,7 @@ folder's project, as a terminal outside Claude Code does.
 [requests]
 enabled = true     # false: no ledger, no notes
 others = "count"   # other sessions' requests at SessionStart: "count" or "list"
+auto_close = true  # close at the end of a turn what it finished
 stale_days = 7     # with "list", only those younger than this; 0 lists all
 ```
 

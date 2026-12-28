@@ -226,6 +226,9 @@ pub struct Requests {
     /// sessions: `"count"` (default) says how many there are, `"list"` lists
     /// them as this session's.
     pub others: String,
+    /// Close at Stop the requests the turn finished (see
+    /// [`crate::requests::settle`]).
+    pub auto_close: bool,
 }
 
 impl Default for Requests {
@@ -234,6 +237,7 @@ impl Default for Requests {
             enabled: true,
             stale_days: 7,
             others: "count".into(),
+            auto_close: true,
         }
     }
 }
