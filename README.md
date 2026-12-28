@@ -300,6 +300,14 @@ hk tune                                                # what was decided here, 
 
 Turn it off with `[tune] enabled = false`.
 
+## Look-ups that could go together
+
+Every turn reads the whole context again. When the agent sends three look-ups
+(`Read`, `Grep`, `Glob`, or a Bash command that only reads) one per turn, and
+none uses a word or number the one before found, a PostToolUse hook suggests
+sending such calls in one message. It says so once per session, and again after
+a compaction. Turn it off with `[batch] enabled = false`.
+
 ## Formatting
 
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
@@ -757,6 +765,9 @@ tighten = false          # show fewer lines of a filter whose logs are never re-
 [tune]                   # limits the agent sets itself (see "Limits the agent sets itself")
 enabled = true
 
+[batch]                  # say so when independent look-ups go one per turn
+enabled = true
+
 [session_start]
 enabled = true
 ```
@@ -1094,6 +1105,9 @@ hk keeps every request you make, per project, until it is closed:
   that says how to see them, so that one session does not take up another's
   work. `others = "list"` lists the ones younger than `stale_days` too, each
   marked as another session's.
+- **A question** closes by itself when the turn answers it, and opens again
+  when the next message is a go-ahead to what the answer offered. One that asks
+  for work ("can you send it again?") stays open.
 - **Stop** shows a one-line reminder of this session's open requests
   (`systemMessage`, never blocking), only when that list changed since the
   last reminder.
@@ -1143,6 +1157,7 @@ Code's own toggles use:
 | MCP server, claude.ai connector | `disabledMcpServers`, project entry of `~/.claude.json` |
 | `.mcp.json` server | `disabledMcpjsonServers`, `.claude/settings.local.json` |
 | Plugin with skills, agents, commands or MCP | `enabledPlugins`, `.claude/settings.local.json` |
+| Plugin synced from claude.ai (`<name>@synced`) | `enabledPlugins`, `.claude/settings.local.json` |
 | User skill (`~/.claude/skills`) | `skillOverrides`, `.claude/settings.local.json` |
 
 Global settings are never edited and nothing is uninstalled. Hook-only and
@@ -1156,13 +1171,19 @@ project from then on. Changes take effect in the next session.
 enabled = true       # report at SessionStart (fresh starts only)
 auto_apply = false   # also switch them off
 sessions = 10        # newest sessions audited
-min_sessions = 5     # fewer sessions than this: nothing goes off for lack of use
+min_sessions = 5     # fewer than this: only what no project uses goes off (see below)
 keep = []            # names never switched off (server, plugin or skill)
 hint_tokens = 3000   # one SessionStart line when the never-called set costs this much; 0 = off
 
 [prune.require]      # name -> file: on only where the file exists
 po-agent = "product-context.md"
 ```
+
+A folder with fewer than `min_sessions` sessions says little about what it
+needs, so there hk goes by the whole machine, as Claude Code counts it: a plugin
+unused in the last 50 session starts goes off, and a skill unused for 30 days is
+listed by name only. Skills you added in the last 30 days, and MCP servers, are
+left alone.
 
 With `enabled = false` (the default), a fresh SessionStart still prints one
 line when what the project never calls costs at least `hint_tokens` tokens

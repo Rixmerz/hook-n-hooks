@@ -44,6 +44,9 @@ pub struct Config {
     /// Limits the agent sets itself for outputs that keep coming back (see
     /// [`crate::tune`]).
     pub tune: Toggle,
+    /// PostToolUse: say so when independent look-ups go one per turn (see
+    /// [`crate::batch`]).
+    pub batch: Toggle,
     /// PostToolUse(Bash): treat a file a shell command wrote like one edited
     /// with Edit or Write: check it, and format it when it is new.
     pub shell_edits: Toggle,
@@ -465,6 +468,7 @@ impl Default for Config {
             misses: Misses::default(),
             adapt: Adapt::default(),
             tune: Toggle { enabled: true },
+            batch: Toggle { enabled: true },
             shell_edits: Toggle { enabled: true },
             rules: Toggle { enabled: true },
         }

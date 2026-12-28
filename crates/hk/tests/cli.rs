@@ -2392,6 +2392,137 @@ fn an_answer_to_a_question_is_not_a_request() {
     );
 }
 
+/// A question is closed by its answer, and opened again by a go-ahead to what
+/// the answer offered. A question asked back, or a request, stays open.
+#[test]
+fn an_answered_question_closes_itself_until_the_user_says_go() {
+    let base = data_dir("requests-answered");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let t = base.join("transcript.jsonl");
+    std::fs::write(&t, "").unwrap();
+    let say = |role: &str, text: &str| {
+        let line = serde_json::json!({"type": role, "message": {"content": [{"type": "text", "text": text}]}});
+        let all = std::fs::read_to_string(&t).unwrap();
+        std::fs::write(&t, format!("{all}{line}\n")).unwrap();
+    };
+    let hook = |event: &str, prompt: &str| {
+        let ev = serde_json::json!({"session_id": "s", "cwd": repo, "prompt": prompt, "transcript_path": t});
+        hk_ledger(&repo, &data, &["hook", event], &ev.to_string())
+    };
+    let turn = |prompt: &str, reply: &str| {
+        hook("user-prompt-submit", prompt);
+        say("user", prompt);
+        say("assistant", reply);
+        hook("stop", "")
+    };
+    let open = || hk_ledger(&repo, &data, &["requests"], "");
+    let long = "The footer uses the old palette. ".repeat(12);
+
+    let stop = turn(
+        "why is the footer blue?",
+        &format!("{long}\n\nShall I change it?"),
+    );
+    assert!(!stop.contains("still open"), "{stop}");
+    assert!(!open().contains("footer blue"), "{}", open());
+
+    turn("dale", "Changed.");
+    assert!(
+        open().contains("#1 ") && open().contains("why is the footer blue? → dale"),
+        "{}",
+        open()
+    );
+
+    turn("which palette is the new one?", "Which page do you mean?");
+    turn("can you update the header?", "Done.");
+    let list = open();
+    assert!(
+        list.contains("new one?") && list.contains("update the header?"),
+        "{list}"
+    );
+}
+
+/// A plugin synced from claude.ai is switched off as a plugin, by the id
+/// Claude Code uses, also in a folder with no history, and `hk find` still
+/// finds its skills.
+#[test]
+fn prune_switches_off_a_synced_plugin_nobody_uses() {
+    let repo = verify_repo(
+        "prune-synced",
+        "[prune]\nenabled = true\nauto_apply = true\n",
+    );
+    let claude = repo.parent().unwrap().join("claude");
+    for name in ["shop", "used"] {
+        let dir = claude.join("plugins/synced/acct").join(name);
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/bills")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            format!("{{\"name\": \"{name}\"}}"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("skills/bills/SKILL.md"),
+            format!("---\nname: bills\ndescription: Chase overdue invoices in {name}\n---\n"),
+        )
+        .unwrap();
+    }
+    let json = claude.join(".claude.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    cfg["numStartups"] = 200.into();
+    cfg["pluginUsage"] = serde_json::json!({
+        "shop@synced": {"lastUsedNumStartups": 10}, "used@synced": {"lastUsedNumStartups": 190}});
+    std::fs::write(&json, cfg.to_string()).unwrap();
+    let out = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s", "cwd": repo, "source": "startup"}),
+    );
+    assert!(out.contains("switched off: shop@synced"), "{out}");
+    let local = std::fs::read_to_string(repo.join(".claude/settings.local.json")).unwrap();
+    assert!(
+        local.contains("\"shop@synced\": false") && !local.contains("used@synced"),
+        "{local}"
+    );
+    let (_, found, _) = hk_in(&repo, &["find", "overdue", "invoices", "shop"]);
+    assert!(
+        found.contains("shop:bills: its plugin is off here: /plugin enable shop@synced"),
+        "{found}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// Three look-ups in a row that need nothing from each other: said once.
+#[test]
+fn independent_lookups_one_per_turn_are_pointed_out_once() {
+    let repo = verify_repo("batch", "");
+    let t = repo.parent().unwrap().join("transcript.jsonl");
+    let mut lines = String::new();
+    for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        let a = serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"), "content": [
+            {"type": "tool_use", "id": format!("t{i}"), "name": "Read", "input": {"file_path": name}}]}});
+        let r = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": format!("t{i}"), "content": "x"}]}});
+        lines.push_str(&format!("{a}\n{r}\n"));
+    }
+    std::fs::write(&t, lines).unwrap();
+    let read = |agent: serde_json::Value| {
+        hook_in(
+            &repo,
+            "post-tool-use",
+            serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Read", "agent_id": agent,
+                "tool_input": {"file_path": "gamma"}, "transcript_path": t}),
+        )
+    };
+    assert!(!read("a1".into()).contains("one per turn"));
+    assert!(read(serde_json::Value::Null).contains("one per turn"));
+    assert!(!read(serde_json::Value::Null).contains("one per turn"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_diff_run_again_into_a_file_counts_as_a_reread() {

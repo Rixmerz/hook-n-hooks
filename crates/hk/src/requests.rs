@@ -5,7 +5,8 @@
 //!
 //! One append-only JSON-lines file per project under `<data>/requests/`,
 //! named after the project root. Each line is an event: `add` (a request),
-//! `done` or `drop` (closing one). A request's id is its position among the
+//! `done` or `drop` (closing one), `reopen` (a go-ahead to what the answer to
+//! a question offered). A request's id is its position among the
 //! `add` lines, so ids never change and two sessions appending at once
 //! cannot hand out the same id.
 
@@ -22,6 +23,15 @@ const STORED_CHARS: usize = 4_000;
 
 /// Words that, alone or together, only acknowledge or say "go on".
 const ACKS: &[&str] = &[
+    "hola",
+    "hello",
+    "hi",
+    "hey",
+    "nomas",
+    "nomás",
+    "sipo",
+    "po",
+    "obvio",
     "ok",
     "okay",
     "okey",
@@ -143,6 +153,152 @@ pub fn is_answer(prompt: &str, tail: &[u8]) -> bool {
         ANSWER_WORDS
     };
     words <= max && last_message(tail).is_some_and(|m| asks(&m))
+}
+
+/// Words that tell Claude to go on with what it proposed.
+const GO: &[&str] = &[
+    "si", "sí", "sipo", "yes", "yep", "yeah", "ok", "okay", "okey", "oki", "dale", "hazlo",
+    "hagalo", "hágalo", "go", "continue", "sigue", "adelante", "procede", "proceed", "sure",
+];
+
+/// Whether `prompt` is a bare go-ahead to what Claude's last message offered.
+pub fn goes_ahead(prompt: &str, tail: &[u8]) -> bool {
+    let first = prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .map(str::to_lowercase);
+    first.is_some_and(|w| GO.contains(&w.as_str()))
+        && !is_request(prompt)
+        && last_message(tail).is_some_and(|m| asks(&m))
+}
+
+/// Words that ask for work in the form of a question ("can you send it
+/// again?"). A question with one stays open until it is closed.
+const WORK: &[&str] = &[
+    "puede",
+    "puedes",
+    "podes",
+    "podés",
+    "podrias",
+    "podrías",
+    "podria",
+    "podría",
+    "podemos",
+    "podriamos",
+    "podríamos",
+    "haz",
+    "hace",
+    "hacer",
+    "hacerlo",
+    "dame",
+    "dime",
+    "quiero",
+    "necesito",
+    "favor",
+    "porfa",
+    "arregla",
+    "revisa",
+    "can",
+    "could",
+    "would",
+    "will",
+    "please",
+    "want",
+    "need",
+    "make",
+    "fix",
+    "add",
+];
+/// A longer question usually carries work or context worth keeping.
+const QUESTION_WORDS: usize = 25;
+/// A reply under this many characters that ends by asking is asking back.
+const ASKING_BACK: usize = 300;
+
+/// The evidence of a question hk closed by itself.
+const ANSWERED: &str = "answered in the reply (closed by hk)";
+
+/// Whether `text` only asks something: one short question, with no other
+/// sentence around it and no word that asks for work.
+fn only_a_question(text: &str) -> bool {
+    let t = text.trim().trim_start_matches('¿');
+    let Some(body) = t.strip_suffix(['?', '？']) else {
+        return false;
+    };
+    let body = body.trim_end_matches(['?', '？']);
+    let words: Vec<String> = body
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    !body.contains(['\n', '?', '!', ';'])
+        && !body.contains(". ")
+        && !body.contains("://")
+        && words.len() <= QUESTION_WORDS
+        && !words.iter().any(|w| WORK.contains(&w.as_str()))
+}
+
+/// Stop: close the question this turn answered. Only the prompt the turn
+/// began with, when it is nothing but a question and Claude replied to it.
+/// `said` is the final message when the hook input carries it: the transcript
+/// may not hold it yet.
+pub fn close_answered(file: &Path, session: &str, tail: &[u8], said: Option<&str>, now: u64) {
+    let Some(prompt) = last_prompt(tail).filter(|p| only_a_question(p)) else {
+        return;
+    };
+    let Some(reply) = said.map(String::from).or_else(|| last_message(tail)) else {
+        return;
+    };
+    if reply.trim().is_empty() || (reply.chars().count() < ASKING_BACK && asks(&reply)) {
+        return;
+    }
+    let text = stored(&prompt);
+    let id = load(file)
+        .iter()
+        .rev()
+        .find(|r| r.status == Status::Open && r.session == session && r.text == text)
+        .map(|r| r.id);
+    if let Some(id) = id {
+        let _ = close(file, id, true, ANSWERED, now);
+    }
+}
+
+/// A go-ahead belongs to what came before it: when that is a question hk
+/// closed, what Claude offered in its answer is now asked for.
+pub fn reopen(file: &Path, session: &str, prompt: &str, now: u64) {
+    let all = load(file);
+    let last = all.iter().rev().find(|r| r.session == session);
+    let Some(r) = last.filter(|r| r.status == Status::Done(ANSWERED.into())) else {
+        return;
+    };
+    let ev = json!({"op": "reopen", "id": r.id, "ts": now, "text": stored(prompt)});
+    if let Err(e) = append(file, &ev) {
+        crate::doctor::record_error("requests", &format!("could not write the ledger: {e}"));
+    }
+}
+
+/// The last thing the user typed in `tail`.
+fn last_prompt(tail: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(tail).lines().rev().find_map(|l| {
+        if !l.contains("\"user\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_str(l).ok()?;
+        let is = |k: &str| v[k].as_bool() == Some(true);
+        if v["type"] != "user" || is("isSidechain") || is("isMeta") {
+            return None;
+        }
+        let content = &v["message"]["content"];
+        let text = match content.as_str() {
+            Some(s) => s.to_string(),
+            None => content
+                .as_array()?
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        (!text.trim().is_empty() && !crate::session::not_the_user(text.trim())).then_some(text)
+    })
 }
 
 fn asks(message: &str) -> bool {
@@ -304,6 +460,14 @@ pub fn load(file: &Path) -> Vec<Request> {
                         Status::Dropped(note)
                     };
                     r.closed_ts = Some(ts);
+                }
+            }
+            Some("reopen") => {
+                let id = v["id"].as_u64().unwrap_or(0) as usize;
+                if let Some(r) = id.checked_sub(1).and_then(|i| all.get_mut(i)) {
+                    r.status = Status::Open;
+                    r.closed_ts = None;
+                    r.text = format!("{} → {}", r.text, v["text"].as_str().unwrap_or(""));
                 }
             }
             Some("hold") => holds.push((ts, v)),
@@ -895,6 +1059,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("ledger.jsonl")
+    }
+
+    #[test]
+    fn a_question_that_asks_for_work_is_not_only_a_question() {
+        for q in [
+            "que falta?",
+            "¿Quién aprueba la reversa?",
+            "what version is this?",
+        ] {
+            assert!(only_a_question(q), "{q}");
+        }
+        for q in [
+            "puedes hacerlo de nuevo?",
+            "can you send it again?",
+            "fix the footer. is it ready?",
+            "cambia el logo\nquedo bien?",
+            "que falta",
+        ] {
+            assert!(!only_a_question(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn greetings_and_go_aheads_are_not_requests() {
+        for p in ["hola", "si dale nomas", "sipo", "dale po"] {
+            assert!(!is_request(p), "{p}");
+        }
+        assert!(is_request("si pero cambia el color"));
     }
 
     #[test]

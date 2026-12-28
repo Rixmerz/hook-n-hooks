@@ -363,6 +363,9 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
             {
                 notes = with_note(notes, &told);
             }
+            if let Some(told) = batch_note(input, &cfg) {
+                notes = with_note(notes, &told);
+            }
             let Some(shown) = shown else {
                 return notes;
             };
@@ -373,7 +376,7 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
         }
         "Read" => {
             record_reread(input, &cwd);
-            None
+            added_context(vec![batch_note(input, &cfg)?])
         }
         t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg).or_else(|| {
             let raw = crate::mcp::untouched_chars(input, &cfg)?;
@@ -521,6 +524,12 @@ fn format_after_edit(
     crate::format::process(path, cfg, &edited)
 }
 
+fn batch_note(input: &Value, cfg: &Config) -> Option<String> {
+    cfg.batch
+        .enabled
+        .then(|| crate::batch::advice(input, &session_of(input)))?
+}
+
 fn session_of(input: &Value) -> String {
     sanitize_session(
         input
@@ -550,12 +559,15 @@ pub fn note_prompt(input: &Value) {
             let session = session_of(input);
             crate::requests::pin(&session, &cwd);
             let ledger = crate::requests::session_ledger(&session, &cwd);
-            let answer = input
+            let tail = input
                 .get("transcript_path")
                 .and_then(Value::as_str)
                 .and_then(|t| crate::compact::tail(Path::new(t)))
-                .is_some_and(|tail| crate::requests::is_answer(p, &tail));
-            if !answer {
+                .unwrap_or_default();
+            if crate::requests::goes_ahead(p, &tail) {
+                crate::requests::reopen(&ledger, &session, p, crate::paths::now());
+            }
+            if !crate::requests::is_answer(p, &tail) {
                 let root = crate::requests::session_root(&session, &cwd);
                 crate::requests::record_in(&ledger, &session, p, crate::paths::now(), Some(&root));
             }
@@ -633,6 +645,19 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     if cfg.requests.enabled {
         let seen = crate::session::file(&session, "requests");
         let ledger = crate::requests::session_ledger(&session, &cwd);
+        if out.get("decision").and_then(Value::as_str) != Some("block") {
+            if let Some(t) = input.get("transcript_path").and_then(Value::as_str) {
+                let tail = crate::compact::tail(Path::new(t)).unwrap_or_default();
+                let said = input.get("last_assistant_message").and_then(Value::as_str);
+                crate::requests::close_answered(
+                    &ledger,
+                    &session,
+                    &tail,
+                    said,
+                    crate::paths::now(),
+                );
+            }
+        }
         if let Some(n) = crate::requests::stop_note(&ledger, &session, &seen) {
             notes.push(n);
         }
@@ -908,6 +933,7 @@ pub fn session_start(input: &Value) -> Option<String> {
     let short = compacted || matches!(source, Some("resume" | "fork"));
     if compacted {
         crate::rules::forget(&session_of(input));
+        crate::batch::forget(&session_of(input));
     }
     // What the agent asked to keep before this compaction, once.
     let handoff = if compacted {

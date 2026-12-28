@@ -5,6 +5,7 @@
 pub mod affected;
 pub mod base;
 pub mod bash_out;
+pub mod batch;
 pub mod check;
 pub mod compact;
 pub mod config;
