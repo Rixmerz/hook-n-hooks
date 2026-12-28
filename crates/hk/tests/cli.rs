@@ -2449,6 +2449,7 @@ fn an_answered_question_closes_itself_until_the_user_says_go() {
 
 /// A turn that commits, or that ends with nothing pending, closes what it
 /// began with. One that asks or leaves something does not.
+#[cfg(unix)]
 #[test]
 fn a_finished_turn_closes_its_request_by_itself() {
     let repo = verify_repo("requests-settle", "[verify]\nenabled = false\n");
@@ -2512,6 +2513,7 @@ fn a_finished_turn_closes_its_request_by_itself() {
 /// A plugin synced from claude.ai is switched off as a plugin, by the id
 /// Claude Code uses, also in a folder with no history, and `hk find` still
 /// finds its skills.
+#[cfg(unix)]
 #[test]
 fn prune_switches_off_a_synced_plugin_nobody_uses() {
     let repo = verify_repo(
@@ -2562,6 +2564,7 @@ fn prune_switches_off_a_synced_plugin_nobody_uses() {
 
 /// A commit is when finished requests are forgotten: the agent is told which
 /// are open.
+#[cfg(unix)]
 #[test]
 fn a_commit_names_the_open_requests() {
     let repo = verify_repo("commit-note", "");
@@ -2592,6 +2595,7 @@ fn a_commit_names_the_open_requests() {
 }
 
 /// Three look-ups in a row that need nothing from each other: said once.
+#[cfg(unix)]
 #[test]
 fn independent_lookups_one_per_turn_are_pointed_out_once() {
     let repo = verify_repo("batch", "");

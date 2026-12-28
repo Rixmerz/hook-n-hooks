@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.24.0] - 2026-12-28
+## [1.24.1] - 2026-12-28
+
+### Fixed
+
+- The tests build on Windows again. 1.24.0 was tagged but never released because of it; its changes ship here.
+
+## [1.24.0] - 2026-12-28 [not released]
 
 ### Added
 
