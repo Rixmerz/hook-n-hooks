@@ -26,6 +26,14 @@ fn home() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// The user's home folder, when the environment names one.
+pub fn home_dir() -> Option<PathBuf> {
+    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    set("HOME")
+        .or_else(|| set("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 fn config_dir_env() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())

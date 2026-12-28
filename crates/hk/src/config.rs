@@ -216,6 +216,10 @@ pub struct Requests {
     /// days (and this session's), plus one line counting the older ones.
     /// `0` lists them all.
     pub stale_days: u64,
+    /// What SessionStart says of the open requests of the project's other
+    /// sessions: `"count"` (default) says how many there are, `"list"` lists
+    /// them as this session's.
+    pub others: String,
 }
 
 impl Default for Requests {
@@ -223,6 +227,7 @@ impl Default for Requests {
         Requests {
             enabled: true,
             stale_days: 7,
+            others: "count".into(),
         }
     }
 }
@@ -405,6 +410,9 @@ pub struct Limits {
     /// A longer line keeps its two ends: minified code and one-line JSON are
     /// one line of any size.
     pub line_chars: usize,
+    /// The same for a Bash output no filter owns, shortened after it ran: the
+    /// whole output goes to a log. `0` leaves it alone.
+    pub bash_line_chars: usize,
     /// Per-program cap for the generic filter, e.g. `{ openspec = 40 }`.
     /// A program listed here is also wrapped with the generic filter.
     pub commands: BTreeMap<String, usize>,
@@ -469,6 +477,7 @@ impl Default for Limits {
             max_errors: 20,
             stack_lines: 5,
             line_chars: 4000,
+            bash_line_chars: 2000,
             commands: BTreeMap::new(),
         }
     }

@@ -57,30 +57,8 @@ pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
     if out_chars >= raw_chars {
         return None;
     }
-    let session = input
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    let _ = crate::stats::append(
-        &crate::paths::stats_file(),
-        &crate::stats::Record {
-            ts: crate::paths::now(),
-            session,
-            filter: tool.chars().take(60).collect(),
-            raw: raw_chars,
-            out: out_chars,
-            project: crate::paths::project_root(&cwd).display().to_string(),
-            exit: None,
-            ms: None,
-            kind: "mcp".into(),
-        },
-    );
+    let name: String = tool.chars().take(60).collect();
+    crate::stats::note_hook(input, &name, "mcp", raw_chars, out_chars);
     Some(serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
@@ -150,26 +128,30 @@ fn shrink_text(s: &str, cfg: &Config, budget: usize, head: usize, tail: usize) -
 }
 
 fn save_log(tool: &str, resp: &Value) -> Option<String> {
+    save_text(tool, &serde_json::to_string_pretty(resp).ok()?)
+}
+
+/// Keep `body` in a private log, secrets masked; returns its path.
+pub(crate) fn save_text(name: &str, body: &str) -> Option<String> {
     let dir = crate::paths::logs_dir();
     crate::paths::create_private_dir(&dir).ok()?;
-    let safe: String = tool
+    let safe: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(60)
+        .take(64)
         .collect();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    let path = dir.join(format!("{nanos}-{}-mcp-{safe}.log", std::process::id()));
+    let path = dir.join(format!("{nanos}-{}-{safe}.log", std::process::id()));
     let mut f = crate::paths::private()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)
         .ok()?;
-    let body = serde_json::to_string_pretty(resp).ok()?;
-    writeln!(f, "{}", crate::redact::text(&body)).ok()?;
+    writeln!(f, "{}", crate::redact::text(body)).ok()?;
     Some(path.display().to_string())
 }
 

@@ -190,6 +190,8 @@ pub struct Request {
     pub ts: u64,
     pub session: String,
     pub text: String,
+    /// The project's folder; empty in entries written before 1.23.
+    pub project: String,
     pub status: Status,
     pub closed_ts: Option<u64>,
 }
@@ -221,6 +223,12 @@ pub fn session_ledger(session: &str, cwd: &Path) -> PathBuf {
         Some(root) => ledger(&root),
         None => ledger(cwd),
     }
+}
+
+/// The project whose ledger `session` writes to.
+pub fn session_root(session: &str, cwd: &Path) -> PathBuf {
+    pinned(&crate::session::file(session, "project"))
+        .unwrap_or_else(|| crate::paths::project_root(cwd))
 }
 
 /// Remember the project `session` started in: that of `cwd` the first time.
@@ -282,6 +290,7 @@ pub fn load(file: &Path) -> Vec<Request> {
                 ts,
                 session: v["session"].as_str().unwrap_or("").to_string(),
                 text: v["text"].as_str().unwrap_or("").to_string(),
+                project: v["project"].as_str().unwrap_or("").to_string(),
                 status: Status::Open,
                 closed_ts: None,
             }),
@@ -353,6 +362,11 @@ pub fn held(session: &str, cwd: &Path) -> Vec<String> {
 /// UserPromptSubmit: record `prompt` as an open request, unless it carries
 /// no intent or is the same text as an open request of this session.
 pub fn record(file: &Path, session: &str, prompt: &str, now: u64) {
+    record_in(file, session, prompt, now, None);
+}
+
+/// [`record`], naming the project the ledger is about for `--global`.
+pub fn record_in(file: &Path, session: &str, prompt: &str, now: u64, root: Option<&Path>) {
     if !is_request(prompt) {
         return;
     }
@@ -363,7 +377,10 @@ pub fn record(file: &Path, session: &str, prompt: &str, now: u64) {
     if dup {
         return;
     }
-    let ev = json!({"op": "add", "ts": now, "session": session, "text": text});
+    let mut ev = json!({"op": "add", "ts": now, "session": session, "text": text});
+    if let Some(root) = root {
+        ev["project"] = json!(root.display().to_string());
+    }
     if let Err(e) = append(file, &ev) {
         crate::doctor::record_error("requests", &format!("could not write the ledger: {e}"));
     }
@@ -426,55 +443,83 @@ pub fn drop_many(
     Ok(ids)
 }
 
-/// The SessionStart note: the project's open requests younger than
-/// `stale_days` (all of them with `0`) and this session's, oldest first,
-/// then one line counting the older ones; `None` when there are none.
-pub fn session_note(file: &Path, session: &str, now: u64, stale_days: u64) -> Option<String> {
+/// The SessionStart note. This session's open requests are listed, oldest
+/// first. Those of the project's other sessions are only counted, so that one
+/// session does not take up another's work; with `others = "list"` the ones
+/// younger than `stale_days` (all of them with `0`) are listed too, each named
+/// as another session's. `None` when nothing is open.
+pub fn session_note(
+    file: &Path,
+    session: &str,
+    now: u64,
+    cfg: &crate::config::Requests,
+) -> Option<String> {
+    let stale_days = cfg.stale_days;
     let cutoff = now.saturating_sub(stale_days.saturating_mul(86_400));
-    let (open, old): (Vec<Request>, Vec<Request>) = load(file)
+    let list_others = cfg.others == "list";
+    let (listed, counted): (Vec<Request>, Vec<Request>) = load(file)
         .into_iter()
         .filter(|r| r.status == Status::Open)
-        .partition(|r| stale_days == 0 || r.ts >= cutoff || r.session == session);
-    if open.is_empty() && old.is_empty() {
-        return None;
+        .partition(|r| {
+            r.session == session || (list_others && (stale_days == 0 || r.ts >= cutoff))
+        });
+    let mut out = String::new();
+    if !listed.is_empty() {
+        let whose = if list_others { "project" } else { "session" };
+        out.push_str(&format!(
+            "[hk] open requests in this {whose} ({}, oldest first). When one is done, run \
+             `hk requests done <id> --evidence \"<commit, URL or proof>\"`; if it no longer \
+             applies, `hk requests drop <id> --reason \"...\"`:\n",
+            listed.len()
+        ));
+        for r in listed.iter().take(MAX_SHOWN) {
+            let theirs = if r.session == session {
+                ""
+            } else {
+                ", another session"
+            };
+            out.push_str(&format!(
+                "  #{} ({}{theirs}) {}\n",
+                r.id,
+                date(r.ts),
+                cut(&one_line(&r.text), SHOWN_CHARS)
+            ));
+        }
+        if listed.len() > MAX_SHOWN {
+            out.push_str(&format!(
+                "  +{} more: hk requests list\n",
+                listed.len() - MAX_SHOWN
+            ));
+        }
     }
-    let hidden = (!old.is_empty()).then(|| {
-        format!(
-            "[hk] {} open request(s) older than {stale_days} days not shown: `hk requests list` \
-             shows them; `hk requests drop --older {stale_days}d --reason \"...\"` closes them.\n",
-            old.len()
-        )
-    });
-    if open.is_empty() {
-        return hidden;
-    }
-    let mut out = format!(
-        "[hk] open requests in this project ({}, oldest first). When one is done, run \
-         `hk requests done <id> --evidence \"<commit, URL or proof>\"`; if it no longer \
-         applies, `hk requests drop <id> --reason \"...\"`:\n",
-        open.len()
-    );
-    for r in open.iter().take(MAX_SHOWN) {
-        let mine = if r.session == session {
-            ", this session"
+    if !counted.is_empty() {
+        let old = counted.iter().filter(|r| r.ts < cutoff).count();
+        let stale = if stale_days > 0 && old > 0 {
+            format!(
+                "; {old} older than {stale_days} days: `hk requests drop --older {stale_days}d \
+                 --reason \"...\"` closes them"
+            )
         } else {
-            ""
+            String::new()
         };
         out.push_str(&format!(
-            "  #{} ({}{mine}) {}\n",
-            r.id,
-            date(r.ts),
-            cut(&one_line(&r.text), SHOWN_CHARS)
+            "[hk] {} open request(s) from other sessions of this project: `hk requests list` \
+             shows them. Leave them to their sessions unless the user asks{stale}.\n",
+            counted.len()
         ));
     }
-    if open.len() > MAX_SHOWN {
-        out.push_str(&format!(
-            "  +{} more: hk requests list\n",
-            open.len() - MAX_SHOWN
-        ));
-    }
-    out.push_str(&hidden.unwrap_or_default());
-    Some(out)
+    (!out.is_empty()).then_some(out)
+}
+
+/// The open requests of `session` that [`session_note`] shows without cutting.
+pub fn shown_whole(session: &str, cwd: &Path) -> Vec<String> {
+    load(&session_ledger(session, cwd))
+        .into_iter()
+        .filter(|r| r.session == session && r.status == Status::Open)
+        .take(MAX_SHOWN)
+        .map(|r| r.text)
+        .filter(|t| one_line(t).chars().count() <= SHOWN_CHARS)
+        .collect()
 }
 
 /// The Stop reminder: this session's open requests, or `None` when there
@@ -534,7 +579,7 @@ pub(crate) fn date(ts: u64) -> String {
 }
 
 pub const USAGE: &str = "\
-Usage: hk requests [list [--all]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
+Usage: hk requests [list [--all] [--mine|--session ID|--global]|show <id>|done <id> --evidence TEXT|drop <id> --reason TEXT|\
 drop [--older DURATION] [--session ID] --reason TEXT|\
 hold --session ID --by NAME] [--here] [--json]";
 
@@ -546,11 +591,22 @@ pub fn cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
     if args.first().is_some_and(|a| a == "hold") {
         return hold_cli(&args, cwd, out);
     }
-    let ledger = match crate::tmpguard::current_session().filter(|_| !here) {
-        Some(s) => session_ledger(&crate::hook::sanitize_session(&s), cwd),
+    let current = crate::tmpguard::current_session().map(|s| crate::hook::sanitize_session(&s));
+    if args.iter().any(|a| a == "--global") {
+        if args
+            .first()
+            .is_some_and(|a| a != "list" && !a.starts_with("--"))
+        {
+            let _ = writeln!(out, "hk requests: --global only lists");
+            return 1;
+        }
+        return list_everywhere(&args, current.as_deref(), out);
+    }
+    let ledger = match current.as_deref().filter(|_| !here) {
+        Some(s) => session_ledger(s, cwd),
         None => ledger(cwd),
     };
-    cli_with(&args, &ledger, out)
+    cli_with(&args, &ledger, current.as_deref(), out)
 }
 
 /// `hk requests hold --session ID --by NAME`, with the prompt on stdin.
@@ -575,6 +631,132 @@ fn hold_cli(args: &[String], cwd: &Path, out: &mut dyn Write) -> i32 {
     }
 }
 
+/// Characters of a session id shown: enough to tell sessions apart, and
+/// `--session` takes them.
+const SESSION_CHARS: usize = 8;
+
+/// One line per request, under a heading per session: the current one first,
+/// then the one asked for something last.
+fn write_by_session(shown: &[&Request], current: Option<&str>, out: &mut dyn Write) {
+    let mut sessions: Vec<(&str, u64)> = Vec::new();
+    for r in shown {
+        match sessions.iter_mut().find(|(s, _)| *s == r.session) {
+            Some((_, last)) => *last = r.ts.max(*last),
+            None => sessions.push((&r.session, r.ts)),
+        }
+    }
+    sessions.sort_by_key(|(s, last)| (Some(*s) != current, std::cmp::Reverse(*last)));
+    let headings = sessions.len() > 1 || sessions.iter().any(|(s, _)| Some(*s) != current);
+    for (session, _) in sessions {
+        if headings {
+            let id: String = session.chars().take(SESSION_CHARS).collect();
+            let mine = if Some(session) == current {
+                " (this session)"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "session {id}{mine}:");
+        }
+        for r in shown.iter().filter(|r| r.session == session) {
+            let st = match &r.status {
+                Status::Open => String::new(),
+                Status::Held(by) => format!(" [held by {by}]"),
+                Status::Done(e) => format!(" [done: {e}]"),
+                Status::Dropped(x) => format!(" [dropped: {x}]"),
+            };
+            let _ = writeln!(
+                out,
+                "#{} {}{st}  {}",
+                r.id,
+                date(r.ts),
+                cut(&one_line(&r.text), SHOWN_CHARS)
+            );
+        }
+    }
+}
+
+/// `hk requests list --global`: every project's requests, by project.
+fn list_everywhere(args: &[String], current: Option<&str>, out: &mut dyn Write) -> i32 {
+    let every = args.iter().any(|a| a == "--all");
+    let json_out = args.iter().any(|a| a == "--json");
+    let wanted = match wanted_session(args, current) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(out, "hk requests: {e}");
+            return 1;
+        }
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(crate::paths::data_dir().join("requests"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    files.sort();
+    let mut rows = Vec::new();
+    let mut first = true;
+    for f in files {
+        let all = load(&f);
+        // Older entries do not name the folder: the file does, less exactly.
+        let project = all
+            .iter()
+            .rev()
+            .map(|r| r.project.clone())
+            .find(|p| !p.is_empty())
+            .unwrap_or_else(|| f.file_stem().unwrap_or_default().to_string_lossy().into());
+        let shown: Vec<&Request> = all
+            .iter()
+            .filter(|r| listed(r, every, wanted.as_deref()))
+            .collect();
+        if shown.is_empty() {
+            continue;
+        }
+        if json_out {
+            rows.extend(shown.iter().map(|r| {
+                let mut v = r.json();
+                v["project"] = json!(project);
+                v
+            }));
+            continue;
+        }
+        if !first {
+            let _ = writeln!(out);
+        }
+        first = false;
+        let _ = writeln!(out, "{project} ({})", shown.len());
+        write_by_session(&shown, current, out);
+    }
+    if json_out {
+        let _ = writeln!(out, "{}", Value::Array(rows));
+    } else if first {
+        let _ = writeln!(out, "No open requests in any project.");
+    }
+    0
+}
+
+/// The session `--session ID` or `--mine` narrows a list to.
+fn wanted_session(args: &[String], current: Option<&str>) -> Result<Option<String>, String> {
+    if args.iter().any(|a| a == "--mine") {
+        return match current {
+            Some(s) => Ok(Some(s.to_string())),
+            None => Err("--mine only works inside a Claude Code session".into()),
+        };
+    }
+    if args.iter().any(|a| a == "--session") {
+        return match value(args, "--session").map(|s| crate::hook::sanitize_session(&s)) {
+            Some(s) if !s.starts_with("--") => Ok(Some(s)),
+            _ => Err("--session takes a session id, or its first characters".into()),
+        };
+    }
+    Ok(None)
+}
+
+fn listed(r: &Request, every: bool, session: Option<&str>) -> bool {
+    (every || matches!(r.status, Status::Open | Status::Held(_)))
+        && session.is_none_or(|s| r.session.starts_with(s))
+}
+
 fn value(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -582,7 +764,7 @@ fn value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
+fn cli_with(args: &[String], file: &Path, current: Option<&str>, out: &mut dyn Write) -> i32 {
     let json_out = args.iter().any(|a| a == "--json");
     let flag = |name: &str| value(args, name);
     let id = args
@@ -595,33 +777,28 @@ fn cli_with(args: &[String], file: &Path, out: &mut dyn Write) -> i32 {
         1
     };
     match args.first().map(String::as_str) {
-        None | Some("list" | "--json" | "--all") => {
+        None | Some("list" | "--json" | "--all" | "--mine" | "--session") => {
             let every = args.iter().any(|a| a == "--all");
+            let wanted = match wanted_session(args, current) {
+                Ok(w) => w,
+                Err(e) => return fail(out, &e),
+            };
             let shown: Vec<&Request> = all
                 .iter()
-                .filter(|r| every || matches!(r.status, Status::Open | Status::Held(_)))
+                .filter(|r| listed(r, every, wanted.as_deref()))
                 .collect();
             if json_out {
                 let v: Vec<Value> = shown.iter().map(|r| r.json()).collect();
                 let _ = writeln!(out, "{}", Value::Array(v));
             } else if shown.is_empty() {
-                let _ = writeln!(out, "No open requests in this project.");
+                let place = if wanted.is_some() {
+                    "session"
+                } else {
+                    "project"
+                };
+                let _ = writeln!(out, "No open requests in this {place}.");
             } else {
-                for r in shown {
-                    let st = match &r.status {
-                        Status::Open => String::new(),
-                        Status::Held(by) => format!(" [held by {by}]"),
-                        Status::Done(e) => format!(" [done: {e}]"),
-                        Status::Dropped(x) => format!(" [dropped: {x}]"),
-                    };
-                    let _ = writeln!(
-                        out,
-                        "#{} {}{st}  {}",
-                        r.id,
-                        date(r.ts),
-                        cut(&one_line(&r.text), SHOWN_CHARS)
-                    );
-                }
+                write_by_session(&shown, current, out);
             }
             0
         }
@@ -818,68 +995,98 @@ mod tests {
         assert_eq!(all[0].closed_ts, Some(4));
     }
 
+    fn cfg(others: &str, stale_days: u64) -> crate::config::Requests {
+        crate::config::Requests {
+            others: others.into(),
+            stale_days,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn session_note_lists_open_oldest_first_and_caps() {
+    fn session_note_lists_its_own_and_counts_the_others() {
         let f = tmp("note");
-        assert!(session_note(&f, "s1", 86_400, 0).is_none());
+        let count = cfg("count", 7);
+        assert!(session_note(&f, "s1", 86_400, &count).is_none());
         for i in 0..18 {
-            record(
-                &f,
-                if i == 0 { "s1" } else { "s2" },
-                &format!("request number {i}"),
-                86_400 + i,
-            );
+            record(&f, "s1", &format!("request number {i}"), 86_400 + i);
         }
         close(&f, 2, true, "done", 999).unwrap();
-        let n = session_note(&f, "s1", 86_400 + 100, 7).unwrap();
-        assert!(n.contains("(17, oldest first)"), "{n}");
-        assert!(
-            n.contains("#1 (1970-01-02 00:00, this session) request number 0"),
-            "{n}"
-        );
-        assert!(!n.contains("#2 "), "{n}");
+        let n = session_note(&f, "s1", 86_400 + 100, &count).unwrap();
+        assert!(n.contains("in this session (17, oldest first)"), "{n}");
+        assert!(n.contains("#1 (1970-01-02 00:00) request number 0"), "{n}");
+        assert!(!n.contains("#2 ") && !n.contains("other sessions"), "{n}");
         assert_eq!(
             n.lines().filter(|l| l.starts_with("  #")).count(),
             MAX_SHOWN
         );
         assert!(n.contains("+2 more: hk requests list"), "{n}");
+        let n = session_note(&f, "s2", 86_400 + 100, &count).unwrap();
+        assert!(
+            n.starts_with("[hk] 17 open request(s) from other sessions"),
+            "{n}"
+        );
+        assert!(
+            !n.contains("request number") && n.lines().count() == 1,
+            "{n}"
+        );
+        assert!(!n.contains("older than"), "{n}");
+        // The old ones of the others are named as such.
+        let n = session_note(&f, "s2", 100 * 86_400, &count).unwrap();
+        assert!(
+            n.contains("17 older than 7 days: `hk requests drop --older 7d"),
+            "{n}"
+        );
     }
 
     #[test]
-    fn session_note_hides_old_requests_behind_one_line() {
+    fn session_note_can_list_the_other_sessions_too() {
         const DAY: u64 = 86_400;
         let f = tmp("stale");
         let now = 30 * DAY;
-        record(
-            &f,
-            "old",
-            "an old request from another topic",
-            now - 9 * DAY,
-        );
+        record(&f, "old", "an old request", now - 9 * DAY);
         record(&f, "s1", "mine, from long ago", now - 20 * DAY);
-        record(&f, "s2", "a recent request", now - 2 * DAY);
         record(&f, "s2", "exactly at the limit", now - 7 * DAY);
-        let n = session_note(&f, "s1", now, 7).unwrap();
-        assert!(n.contains("(3, oldest first)"), "{n}");
-        assert!(n.contains("mine, from long ago") && n.contains("exactly at the limit"));
+        let n = session_note(&f, "s1", now, &cfg("list", 7)).unwrap();
+        assert!(n.contains("in this project (2, oldest first)"), "{n}");
+        assert!(n.contains(") mine, from long ago"), "{n}");
+        assert!(n.contains(", another session) exactly at the limit"), "{n}");
         assert!(!n.contains("an old request"), "{n}");
         assert!(
-            n.ends_with(
-                "[hk] 1 open request(s) older than 7 days not shown: `hk requests list` shows them; \
-                 `hk requests drop --older 7d --reason \"...\"` closes them.\n"
-            ),
+            n.contains("[hk] 1 open request(s) from other sessions"),
             "{n}"
         );
-        // 0 shows everything; only old ones left: the one line alone.
-        assert!(session_note(&f, "s1", now, 0)
-            .unwrap()
-            .contains("(4, oldest first)"));
-        let only_old = session_note(&f, "nobody", 100 * DAY, 7).unwrap();
-        assert!(
-            only_old.starts_with("[hk] 4 open request(s) older than 7 days"),
-            "{only_old}"
+        // 0 shows everything.
+        let n = session_note(&f, "s1", now, &cfg("list", 0)).unwrap();
+        assert!(n.contains("(3, oldest first)"), "{n}");
+    }
+
+    #[test]
+    fn a_list_is_grouped_by_session_and_can_be_narrowed() {
+        let f = tmp("grouped");
+        record(&f, "s2-other", "someone else's", 60);
+        record(&f, "s1", "mine to do", 120);
+        let run = |args: &[&str], current: Option<&str>| {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let mut buf = Vec::new();
+            let code = cli_with(&a, &f, current, &mut buf);
+            (code, String::from_utf8(buf).unwrap())
+        };
+        assert_eq!(
+            run(&["list"], Some("s1")).1,
+            "session s1 (this session):\n#2 1970-01-01 00:02  mine to do\n\
+             session s2-other:\n#1 1970-01-01 00:01  someone else's\n"
         );
-        assert_eq!(only_old.lines().count(), 1);
+        let mine = "#2 1970-01-01 00:02  mine to do\n";
+        assert_eq!(run(&["--mine"], Some("s1")), (0, mine.into()));
+        assert!(run(&["list", "--session", "s2"], Some("s1"))
+            .1
+            .contains("#1 "));
+        assert!(run(&["list", "--session", "zz"], None)
+            .1
+            .contains("in this session"));
+        assert_eq!(run(&["--mine"], None).0, 1, "no session to narrow to");
+        assert_eq!(run(&["list", "--session"], None).0, 1);
     }
 
     #[test]
@@ -945,7 +1152,7 @@ mod tests {
         let run = |args: &[&str]| {
             let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             let mut buf = Vec::new();
-            let code = cli_with(&a, &file, &mut buf);
+            let code = cli_with(&a, &file, Some("s1"), &mut buf);
             (code, String::from_utf8(buf).unwrap())
         };
         assert!(run(&["list"])

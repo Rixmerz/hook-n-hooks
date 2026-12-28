@@ -4,6 +4,7 @@
 
 pub mod affected;
 pub mod base;
+pub mod bash_out;
 pub mod check;
 pub mod compact;
 pub mod config;
@@ -46,4 +47,5 @@ pub mod tmpguard;
 pub mod trust;
 pub mod usage;
 pub mod verify;
+pub mod whole;
 pub mod why;

@@ -243,6 +243,7 @@ fn record(
         ms: Some(started.elapsed().as_millis() as u64),
         // Which filter a passthrough went through, to tell which wraps never pay.
         kind,
+        ver: String::new(),
     };
     let _ = stats::append(&crate::paths::stats_file(), &rec);
     prune_logs(&crate::paths::logs_dir(), &args.session);
