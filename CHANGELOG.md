@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-28
+
 ### Added
 
 - `hk disk clean`: lists the Cargo `target`, `node_modules` and `.next` folders of projects nobody opened for 30 days; `--apply` deletes them. A folder that a program, service or setting uses, that git tracks files in, or that nothing says how to rebuild, is kept. `[disk_clean] enabled = true` in the user's `hk.toml` does it once a day in the background, and names the projects in use with 10 GiB of caches or more. Off by default; a project's `hk.toml` cannot turn it on.
