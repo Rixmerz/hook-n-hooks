@@ -41,6 +41,12 @@ pub struct Config {
     pub mcp: Mcp,
     pub misses: Misses,
     pub adapt: Adapt,
+    /// Limits the agent sets itself for outputs that keep coming back (see
+    /// [`crate::tune`]).
+    pub tune: Toggle,
+    /// PostToolUse: say so when independent look-ups go one per turn (see
+    /// [`crate::batch`]).
+    pub batch: Toggle,
     /// PostToolUse(Bash): treat a file a shell command wrote like one edited
     /// with Edit or Write: check it, and format it when it is new.
     pub shell_edits: Toggle,
@@ -220,6 +226,9 @@ pub struct Requests {
     /// sessions: `"count"` (default) says how many there are, `"list"` lists
     /// them as this session's.
     pub others: String,
+    /// Close at Stop the requests the turn finished (see
+    /// [`crate::requests::settle`]).
+    pub auto_close: bool,
 }
 
 impl Default for Requests {
@@ -228,6 +237,7 @@ impl Default for Requests {
             enabled: true,
             stale_days: 7,
             others: "count".into(),
+            auto_close: true,
         }
     }
 }
@@ -461,6 +471,8 @@ impl Default for Config {
             mcp: Mcp::default(),
             misses: Misses::default(),
             adapt: Adapt::default(),
+            tune: Toggle { enabled: true },
+            batch: Toggle { enabled: true },
             shell_edits: Toggle { enabled: true },
             rules: Toggle { enabled: true },
         }
@@ -503,7 +515,16 @@ impl Config {
     /// Load the user config (`~/.config/hk/hk.toml`, see
     /// [`crate::paths::user_config`]) and then `.claude/hk.toml` from `dir` or
     /// its closest ancestor that has one; project keys win over user keys.
+    ///
+    /// What the agent learned to shorten here fills in what both leave open.
     pub fn load(dir: &Path) -> Config {
+        let mut cfg = Self::written(dir);
+        crate::tune::apply(&mut cfg, dir);
+        cfg
+    }
+
+    /// Only what the person wrote, without the learned limits.
+    pub fn written(dir: &Path) -> Config {
         Self::load_from(dir, true)
     }
 

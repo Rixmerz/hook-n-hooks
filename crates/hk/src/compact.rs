@@ -101,12 +101,17 @@ pub struct Context {
 /// The last [`TAIL_BYTES`] of `path`, from the first whole line on. Seeks to
 /// the end: the file is never read whole.
 pub(crate) fn tail(path: &Path) -> Option<Vec<u8>> {
+    tail_of(path, TAIL_BYTES)
+}
+
+/// [`tail`], of at most `max` bytes.
+pub(crate) fn tail_of(path: &Path, max: u64) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(max);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    f.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    f.take(max).read_to_end(&mut buf).ok()?;
     if start > 0 {
         // The first line was cut in two.
         match buf.iter().position(|b| *b == b'\n') {

@@ -9,6 +9,8 @@
 //! - Skills: names and descriptions from the newest `skill_listing`
 //!   attachments across all projects (bundled skills have no file), plus the
 //!   SKILL.md path when the skill has one, so it can be read directly.
+//! - Skills of installed plugins that no listing shows, because the plugin
+//!   is off: from their SKILL.md.
 //! - Plugins: their manifest descriptions.
 //! - MCP servers and claude.ai connectors: their names.
 //!
@@ -81,6 +83,41 @@ fn listed_skills() -> BTreeMap<String, String> {
     out
 }
 
+/// The skills in a plugin's folder, as `plugin:skill`, with their descriptions.
+fn plugin_skills(plugin: &str, dir: &Path) -> Vec<(String, String)> {
+    std::fs::read_dir(dir.join("skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path().join("SKILL.md")).ok()?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some((format!("{plugin}:{name}"), description(&text)))
+        })
+        .collect()
+}
+
+/// The `description` of a SKILL.md's front matter, on one line. A block
+/// (`description: >`) goes on in the indented lines after it.
+fn description(skill_md: &str) -> String {
+    let mut front = skill_md
+        .lines()
+        .skip(1)
+        .take_while(|l| l.trim() != "---")
+        .skip_while(|l| !l.starts_with("description:"));
+    let first = front.next().unwrap_or("");
+    let first = first.trim_start_matches("description:").trim();
+    let mut out = match first {
+        ">" | "|" | ">-" | "|-" => String::new(),
+        f => f.trim_matches(['"', '\'']).to_string(),
+    };
+    for l in front.take_while(|l| l.starts_with([' ', '\t'])) {
+        out.push(' ');
+        out.push_str(l.trim());
+    }
+    out.trim().to_string()
+}
+
 /// Where a skill's SKILL.md lives, if it has one.
 fn skill_file(name: &str, plugin_dirs: &BTreeMap<String, PathBuf>) -> Option<PathBuf> {
     let skills = src::claude_dir().join("skills");
@@ -106,7 +143,13 @@ pub fn catalog(project: &Path) -> Vec<Entry> {
     let mut seen_desc: BTreeSet<String> = BTreeSet::new();
     // Namespaced names first, so `p:x` wins over a stale bare `x` that an
     // older listing showed with the same description.
-    let mut skills: Vec<(String, String)> = listed_skills().into_iter().collect();
+    let mut listed = listed_skills();
+    for (name, (_, dir)) in &installed {
+        for (skill, description) in plugin_skills(name, dir) {
+            listed.entry(skill).or_insert(description);
+        }
+    }
+    let mut skills: Vec<(String, String)> = listed.into_iter().collect();
     skills.sort_by_key(|(n, _)| !n.contains(':'));
     for (name, description) in skills {
         if !description.is_empty() && !seen_desc.insert(description.clone()) {
@@ -242,6 +285,15 @@ fn how(e: &Entry, project: &Path) -> String {
                 .as_ref()
                 .map(|f| format!("; or read {}", f.display()))
                 .unwrap_or_default();
+            let plugin = e.name.split_once(':').and_then(|(p, _)| {
+                let (id, _) = src::installed_plugins().remove(p)?;
+                (local["enabledPlugins"][&id] == Value::Bool(false)).then_some(id)
+            });
+            if let Some(id) = plugin {
+                return format!(
+                    "its plugin is off here: /plugin enable {id}, then a new session{read}"
+                );
+            }
             match state {
                 "off" | "user-invocable-only" => {
                     format!("hidden here: ask the user to run /{}{read}", e.name)
@@ -381,6 +433,19 @@ pub fn suggest(project: &Path, prompt: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_description_on_one_line_or_in_a_block() {
+        assert_eq!(
+            description("---\nname: a\ndescription: \"Ship it\"\n---\nx"),
+            "Ship it"
+        );
+        assert_eq!(
+            description("---\ndescription: >\n  Ship it\n  now\nname: a\n---\n  body"),
+            "Ship it now"
+        );
+        assert_eq!(description("no front matter"), "");
+    }
 
     #[test]
     fn parses_listing_lines_and_keeps_the_longest_description() {

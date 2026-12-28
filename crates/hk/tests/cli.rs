@@ -2392,6 +2392,233 @@ fn an_answer_to_a_question_is_not_a_request() {
     );
 }
 
+/// A question is closed by its answer, and opened again by a go-ahead to what
+/// the answer offered. A question asked back, or a request, stays open.
+#[test]
+fn an_answered_question_closes_itself_until_the_user_says_go() {
+    let base = data_dir("requests-answered");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hk.toml"), "[suggest]\nenabled = false\n").unwrap();
+    let t = base.join("transcript.jsonl");
+    std::fs::write(&t, "").unwrap();
+    let say = |role: &str, text: &str| {
+        let line = serde_json::json!({"type": role, "message": {"content": [{"type": "text", "text": text}]}});
+        let all = std::fs::read_to_string(&t).unwrap();
+        std::fs::write(&t, format!("{all}{line}\n")).unwrap();
+    };
+    let hook = |event: &str, prompt: &str| {
+        let ev = serde_json::json!({"session_id": "s", "cwd": repo, "prompt": prompt, "transcript_path": t});
+        hk_ledger(&repo, &data, &["hook", event], &ev.to_string())
+    };
+    let turn = |prompt: &str, reply: &str| {
+        hook("user-prompt-submit", prompt);
+        say("user", prompt);
+        say("assistant", reply);
+        hook("stop", "")
+    };
+    let open = || hk_ledger(&repo, &data, &["requests"], "");
+    let long = "The footer uses the old palette. ".repeat(12);
+
+    let stop = turn(
+        "why is the footer blue?",
+        &format!("{long}\n\nShall I change it?"),
+    );
+    assert!(!stop.contains("still open"), "{stop}");
+    assert!(!open().contains("footer blue"), "{}", open());
+
+    hook("user-prompt-submit", "dale");
+    let list = open();
+    assert!(list.contains("why is the footer blue? → dale"), "{list}");
+    say("assistant", "Changed.");
+    hook("stop", "");
+    assert!(!open().contains("footer blue"), "{}", open());
+
+    turn("which palette is the new one?", "Which page do you mean?");
+    turn(
+        "can you update the header?",
+        "The title is done, the logo is pending.",
+    );
+    let list = open();
+    assert!(
+        list.contains("new one?") && list.contains("update the header?"),
+        "{list}"
+    );
+}
+
+/// A turn that commits, or that ends with nothing pending, closes what it
+/// began with. One that asks or leaves something does not.
+#[test]
+fn a_finished_turn_closes_its_request_by_itself() {
+    let repo = verify_repo("requests-settle", "[verify]\nenabled = false\n");
+    let hook = |event: &str, extra: serde_json::Value| {
+        let mut ev = serde_json::json!({"session_id": "s", "cwd": repo});
+        for (k, v) in extra.as_object().unwrap() {
+            ev[k] = v.clone();
+        }
+        hook_in(&repo, event, ev)
+    };
+    let ask = |p: &str| hook("user-prompt-submit", serde_json::json!({"prompt": p}));
+    let stop = |m: &str| hook("stop", serde_json::json!({"last_assistant_message": m}));
+    let commit = || {
+        hook(
+            "post-tool-use",
+            serde_json::json!({"tool_name": "Bash",
+            "tool_input": {"command": "git commit -m x"},
+            "tool_response": {"stdout": "[main 1a2b3c4] x\\n 1 file changed"}}),
+        )
+    };
+    let open = || hk_in(&repo, &["requests", "--here"]).1;
+
+    ask("paint the footer blue");
+    ask("and rename the header");
+    commit();
+    let out = stop("The footer is blue. Shall I publish it?");
+    assert!(out.contains("closed request #1: commit 1a2b3c4"), "{out}");
+    assert!(
+        !open().contains("footer") && open().contains("rename the header"),
+        "{}",
+        open()
+    );
+
+    ask("install the linter");
+    assert!(!stop("Installed, but the config is pending.").contains("closed"));
+    ask("run the linter on every file");
+    let out = stop("It found no errors.");
+    assert!(
+        out.contains("closed request #4") && !out.contains("#3"),
+        "{out}"
+    );
+    let (_, back, _) = hk_in(&repo, &["requests", "reopen", "4", "--here"]);
+    assert!(
+        back.contains("#4 open again") && open().contains("#4 "),
+        "{back}"
+    );
+
+    // An acknowledgement starts no request: nothing older is closed by it.
+    ask("gracias");
+    assert!(!stop("De nada.").contains("closed"));
+    std::fs::write(
+        repo.join(".claude/hk.toml"),
+        "[requests]\nauto_close = false\n",
+    )
+    .unwrap();
+    ask("delete the old logo");
+    assert!(!stop("Deleted.").contains("closed"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A plugin synced from claude.ai is switched off as a plugin, by the id
+/// Claude Code uses, also in a folder with no history, and `hk find` still
+/// finds its skills.
+#[test]
+fn prune_switches_off_a_synced_plugin_nobody_uses() {
+    let repo = verify_repo(
+        "prune-synced",
+        "[prune]\nenabled = true\nauto_apply = true\n",
+    );
+    let claude = repo.parent().unwrap().join("claude");
+    for name in ["shop", "used"] {
+        let dir = claude.join("plugins/synced/acct").join(name);
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/bills")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            format!("{{\"name\": \"{name}\"}}"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("skills/bills/SKILL.md"),
+            format!("---\nname: bills\ndescription: Chase overdue invoices in {name}\n---\n"),
+        )
+        .unwrap();
+    }
+    let json = claude.join(".claude.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    cfg["numStartups"] = 200.into();
+    cfg["pluginUsage"] = serde_json::json!({
+        "shop@synced": {"lastUsedNumStartups": 10}, "used@synced": {"lastUsedNumStartups": 190}});
+    std::fs::write(&json, cfg.to_string()).unwrap();
+    let out = hook_in(
+        &repo,
+        "session-start",
+        serde_json::json!({"session_id": "s", "cwd": repo, "source": "startup"}),
+    );
+    assert!(out.contains("switched off: shop@synced"), "{out}");
+    let local = std::fs::read_to_string(repo.join(".claude/settings.local.json")).unwrap();
+    assert!(
+        local.contains("\"shop@synced\": false") && !local.contains("used@synced"),
+        "{local}"
+    );
+    let (_, found, _) = hk_in(&repo, &["find", "overdue", "invoices", "shop"]);
+    assert!(
+        found.contains("shop:bills: its plugin is off here: /plugin enable shop@synced"),
+        "{found}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A commit is when finished requests are forgotten: the agent is told which
+/// are open.
+#[test]
+fn a_commit_names_the_open_requests() {
+    let repo = verify_repo("commit-note", "");
+    let ev = |command: &str| {
+        serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Bash",
+            "tool_input": {"command": command}, "tool_response": {"stdout": ""}})
+    };
+    assert!(!hook_in(&repo, "post-tool-use", ev("git commit -m x")).contains("open requests"));
+    hook_in(
+        &repo,
+        "user-prompt-submit",
+        serde_json::json!({"session_id": "s", "cwd": repo, "prompt": "paint the footer blue"}),
+    );
+    // hk closes that one itself when the turn ends.
+    assert!(!hook_in(&repo, "post-tool-use", ev("git commit -m x")).contains("open requests"));
+    hook_in(
+        &repo,
+        "user-prompt-submit",
+        serde_json::json!({"session_id": "s", "cwd": repo, "prompt": "and rename the header"}),
+    );
+    let told = hook_in(&repo, "post-tool-use", ev("git commit -m x"));
+    assert!(
+        told.contains("open requests of this session: #2") && !told.contains("paint the footer"),
+        "{told}"
+    );
+    assert!(!hook_in(&repo, "post-tool-use", ev("git log")).contains("open requests"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// Three look-ups in a row that need nothing from each other: said once.
+#[test]
+fn independent_lookups_one_per_turn_are_pointed_out_once() {
+    let repo = verify_repo("batch", "");
+    let t = repo.parent().unwrap().join("transcript.jsonl");
+    let mut lines = String::new();
+    for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        let a = serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"), "content": [
+            {"type": "tool_use", "id": format!("t{i}"), "name": "Read", "input": {"file_path": name}}]}});
+        let r = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": format!("t{i}"), "content": "x"}]}});
+        lines.push_str(&format!("{a}\n{r}\n"));
+    }
+    std::fs::write(&t, lines).unwrap();
+    let read = |agent: serde_json::Value| {
+        hook_in(
+            &repo,
+            "post-tool-use",
+            serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Read", "agent_id": agent,
+                "tool_input": {"file_path": "gamma"}, "transcript_path": t}),
+        )
+    };
+    assert!(!read("a1".into()).contains("one per turn"));
+    assert!(read(serde_json::Value::Null).contains("one per turn"));
+    assert!(!read(serde_json::Value::Null).contains("one per turn"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_diff_run_again_into_a_file_counts_as_a_reread() {
@@ -3066,4 +3293,154 @@ fn stats_puts_the_savings_next_to_all_that_was_spent() {
     assert_eq!(v["total"]["tokens_saved"], 1_000);
     assert!(run(&["stats"]).starts_with("Of everything Claude Code spent (1 calls"));
     assert!(run(&["stats", "--quick"]).starts_with("Estimated tokens saved: 1000"));
+}
+
+/// The whole way of a learned limit: large outputs, what the agent is told,
+/// its answer, the shorter output, and the rule dropped once it does not pay.
+#[test]
+fn the_agent_tunes_a_program_whose_output_keeps_coming_back() {
+    let base = data_dir("tune");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let data = base.join("data");
+    let hk = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(HK)
+            .args(args)
+            .current_dir(&repo)
+            .env("HK_DATA_DIR", &data)
+            .env("HK_CONFIG", base.join("none.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let event = |session: &str, command: &str, stdout: &str| {
+        serde_json::json!({
+            "session_id": session, "cwd": repo, "tool_name": "Bash",
+            "permission_mode": "bypassPermissions",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false},
+        })
+        .to_string()
+    };
+    let big = "one line of a status report\n".repeat(200);
+    let mut told = Vec::new();
+    for i in 0..6 {
+        let out = hk(
+            &["hook", "post-tool-use"],
+            &event(&format!("s{}", i % 2), "acme report", &big),
+        );
+        told.push(out.contains("hk tune set acme"));
+    }
+    assert_eq!(told, [false, false, false, false, true, true]);
+    assert!(hk(&["hook", "pre-tool-use"], &event("s", "acme report", "")).is_empty());
+
+    assert!(hk(&["tune", "set", "acme"], "").contains("this project"));
+    let rewritten = hk(&["hook", "pre-tool-use"], &event("s", "acme report", ""));
+    assert!(rewritten.contains("--filter generic"), "{rewritten}");
+    assert!(!hk(
+        &["hook", "post-tool-use"],
+        &event("s9", "acme report", &big)
+    )
+    .contains("hk tune"));
+
+    // `hk` stands in for acme: tests have no other program on every system.
+    let rule = std::fs::read_to_string(data.join("tune.jsonl")).unwrap();
+    std::fs::write(data.join("tune.jsonl"), rule.replace("\"acme\"", "\"hk\"")).unwrap();
+    let mut log = String::new();
+    for _ in 0..4 {
+        let out = hk(
+            &[
+                "run",
+                "--filter",
+                "generic",
+                "--session",
+                "s",
+                "--",
+                HK,
+                "__emit",
+                "0",
+                "row",
+                "200",
+            ],
+            "",
+        );
+        assert!(
+            out.lines().count() < 50 && out.contains("lines omitted"),
+            "{out}"
+        );
+        log = out
+            .lines()
+            .find_map(|l| l.strip_prefix("[hk] log: "))
+            .unwrap()
+            .to_string();
+    }
+    assert!(hk(&["tune"], "").contains("shortened 4 time(s) here, log opened 0"));
+    for _ in 0..3 {
+        let read = serde_json::json!({
+            "session_id": "s", "cwd": repo, "tool_name": "Read",
+            "tool_input": {"file_path": log},
+        });
+        hk(&["hook", "post-tool-use"], &read.to_string());
+    }
+    assert!(hk(&["tune"], "").contains("dropped  hk"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The same for an MCP tool, whose result only the hook can shorten.
+#[test]
+fn the_agent_tunes_an_mcp_tool() {
+    let base = data_dir("tune-mcp");
+    std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+    let hk = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(HK)
+            .args(args)
+            .current_dir(base.join("repo"))
+            .env("HK_DATA_DIR", base.join("data"))
+            .env("HK_CONFIG", base.join("none.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let event = |session: &str| {
+        serde_json::json!({
+            "session_id": session, "cwd": base.join("repo"),
+            "tool_name": "mcp__some-server__list_all",
+            "tool_response": [{"type": "text", "text": "a row of the listing\n".repeat(300)}],
+        })
+        .to_string()
+    };
+    let mut last = String::new();
+    for i in 0..5 {
+        last = hk(&["hook", "post-tool-use"], &event(&format!("s{i}")));
+    }
+    assert!(
+        last.contains("hk tune set mcp__some-server__list_all --chars 4000"),
+        "{last}"
+    );
+    assert!(!last.contains("updatedToolOutput"));
+    hk(&["tune", "set", "mcp__some-server__list_all"], "");
+    let short = hk(&["hook", "post-tool-use"], &event("s9"));
+    assert!(
+        short.contains("updatedToolOutput") && short.contains("full result:"),
+        "{short}"
+    );
+    assert!(short.len() < 3_000, "{}", short.len());
+    let _ = std::fs::remove_dir_all(&base);
 }

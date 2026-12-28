@@ -353,10 +353,22 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
         "Bash" => {
             record_reread(input, &cwd);
             let shown = crate::bash_out::shorten(input, &cfg);
-            if shown.is_none() {
-                record_miss(input, &cwd, &cfg);
+            let missed = match shown {
+                Some(_) => None,
+                None => record_miss(input, &cwd, &cfg),
+            };
+            let mut notes = post_shell(input, &cwd, &cfg);
+            if let Some(told) =
+                missed.and_then(|p| crate::tune::advice(&cfg, &cwd, &session_of(input), &p))
+            {
+                notes = with_note(notes, &told);
             }
-            let notes = post_shell(input, &cwd, &cfg);
+            for told in [batch_note(input, &cfg), requests_note(input, &cwd, &cfg)]
+                .into_iter()
+                .flatten()
+            {
+                notes = with_note(notes, &told);
+            }
             let Some(shown) = shown else {
                 return notes;
             };
@@ -367,9 +379,18 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
         }
         "Read" => {
             record_reread(input, &cwd);
-            None
+            added_context(vec![batch_note(input, &cfg)?])
         }
-        t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg),
+        t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg).or_else(|| {
+            let raw = crate::mcp::untouched_chars(input, &cfg)?;
+            crate::stats::note_hook(input, t, "miss:mcp", raw, raw);
+            added_context(vec![crate::tune::advice(
+                &cfg,
+                &cwd,
+                &session_of(input),
+                t,
+            )?])
+        }),
         _ => None,
     }
 }
@@ -506,6 +527,32 @@ fn format_after_edit(
     crate::format::process(path, cfg, &edited)
 }
 
+/// After a commit or a merge: the session's open requests, to close those it
+/// finishes. The reminder at Stop is shown to the person, not to the agent.
+fn requests_note(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
+    let command = input.get("tool_input")?.get("command")?.as_str()?;
+    if !cfg.requests.enabled
+        || input.get("agent_id").is_some_and(|a| !a.is_null())
+        || !crate::requests::lands_work(command)
+    {
+        return None;
+    }
+    let session = session_of(input);
+    let stdout = input["tool_response"]["stdout"].as_str().unwrap_or("");
+    crate::requests::mark_landed(&session, stdout);
+    crate::requests::commit_note(
+        &crate::requests::session_ledger(&session, cwd),
+        &session,
+        cfg.requests.auto_close,
+    )
+}
+
+fn batch_note(input: &Value, cfg: &Config) -> Option<String> {
+    cfg.batch
+        .enabled
+        .then(|| crate::batch::advice(input, &session_of(input)))?
+}
+
 fn session_of(input: &Value) -> String {
     sanitize_session(
         input
@@ -535,14 +582,23 @@ pub fn note_prompt(input: &Value) {
             let session = session_of(input);
             crate::requests::pin(&session, &cwd);
             let ledger = crate::requests::session_ledger(&session, &cwd);
-            let answer = input
+            let tail = input
                 .get("transcript_path")
                 .and_then(Value::as_str)
                 .and_then(|t| crate::compact::tail(Path::new(t)))
-                .is_some_and(|tail| crate::requests::is_answer(p, &tail));
-            if !answer {
+                .unwrap_or_default();
+            if crate::requests::interrupted(&tail) {
+                crate::requests::end_turn(&session);
+            }
+            let now = crate::paths::now();
+            let mut open = crate::requests::goes_ahead(p, &tail)
+                && crate::requests::reopen(&ledger, &session, p, now);
+            if !crate::requests::is_answer(p, &tail) {
                 let root = crate::requests::session_root(&session, &cwd);
-                crate::requests::record_in(&ledger, &session, p, crate::paths::now(), Some(&root));
+                open |= crate::requests::record_in(&ledger, &session, p, now, Some(&root));
+            }
+            if open {
+                crate::requests::mark_turn(&ledger, &session);
             }
         }
     }
@@ -618,6 +674,27 @@ pub fn stop(input: &Value, hk: Option<&Path>) -> Option<Value> {
     if cfg.requests.enabled {
         let seen = crate::session::file(&session, "requests");
         let ledger = crate::requests::session_ledger(&session, &cwd);
+        let ends = out.get("decision").and_then(Value::as_str) != Some("block");
+        if ends && cfg.requests.auto_close {
+            // The transcript may not hold the last message yet.
+            let reply = match input.get("last_assistant_message").and_then(Value::as_str) {
+                Some(m) => m.to_string(),
+                None => input
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .and_then(|t| crate::compact::tail(Path::new(t)))
+                    .and_then(|tail| crate::requests::last_message(&tail))
+                    .unwrap_or_default(),
+            };
+            let red = matches!(tree, crate::compact::Tree::Red);
+            for (id, note) in
+                crate::requests::settle(&ledger, &session, &reply, red, crate::paths::now())
+            {
+                notes.push(format!(
+                    "[hk] closed request #{id}: {note}. Not done? hk requests reopen {id}"
+                ));
+            }
+        }
         if let Some(n) = crate::requests::stop_note(&ledger, &session, &seen) {
             notes.push(n);
         }
@@ -698,6 +775,19 @@ pub fn explain(command: &str, cwd: &Path, cfg: &Config) -> String {
     format!("not wrapped:\n  {}", reasons.join("\n  "))
 }
 
+/// `reply` with one more line of context for the agent.
+fn with_note(reply: Option<Value>, note: &str) -> Option<Value> {
+    let Some(mut reply) = reply else {
+        return added_context(vec![note.to_string()]);
+    };
+    let context = &mut reply["hookSpecificOutput"]["additionalContext"];
+    *context = match context.as_str() {
+        Some(said) => json!(format!("{said}\n{note}")),
+        None => json!(note),
+    };
+    Some(reply)
+}
+
 /// A Read or command that goes back to a saved log, or runs the command again
 /// into a file: the summary hid too much
 /// (see [`crate::learn`]).
@@ -707,7 +797,8 @@ fn record_reread(input: &Value, cwd: &Path) {
         let runs = crate::session::file(&session_of(input), "runs");
         crate::learn::rerun_filter(command, &runs, crate::paths::now())
     };
-    let Some(filter) = crate::learn::reread_filter(input).or_else(rerun) else {
+    let again = crate::learn::reread(input).or_else(|| Some((rerun()?, String::new())));
+    let Some((filter, prog)) = again else {
         return;
     };
     let _ = crate::stats::append(
@@ -723,8 +814,10 @@ fn record_reread(input: &Value, cwd: &Path) {
             ms: None,
             kind: "reread".into(),
             ver: String::new(),
+            prog: prog.clone(),
         },
     );
+    crate::tune::review(cwd, &prog);
 }
 
 /// Short machine reason for `hk misses`.
@@ -755,19 +848,14 @@ fn miss_reason(command: &str, cwd: &Path, cfg: &Config) -> String {
     "empty".into()
 }
 
-fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
+/// The program with no filter, when that is why hk left the output alone.
+fn record_miss(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
     if !cfg.misses.enabled {
-        return;
+        return None;
     }
-    let Some(command) = input
-        .get("tool_input")
-        .and_then(|t| t.get("command"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
+    let command = input.get("tool_input")?.get("command")?.as_str()?;
     if command.contains(" run --filter ") {
-        return; // wrapped by hk: already counted by `hk run`
+        return None; // wrapped by hk: already counted by `hk run`
     }
     let resp = input.get("tool_response");
     let size = |k: &str| {
@@ -780,7 +868,7 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
         _ => size("stdout") + size("stderr"),
     };
     if raw < cfg.misses.min_chars {
-        return;
+        return None;
     }
     let reason = miss_reason(command, cwd, cfg);
     let program = shell::split_chain(command)
@@ -801,8 +889,10 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
             ms: None,
             kind: format!("miss:{reason}"),
             ver: String::new(),
+            prog: String::new(),
         },
     );
+    reason.strip_prefix("no-filter:").map(String::from)
 }
 
 /// SessionStart: plain-text repo map (Claude Code adds SessionStart stdout to context).
@@ -880,6 +970,7 @@ pub fn session_start(input: &Value) -> Option<String> {
     let short = compacted || matches!(source, Some("resume" | "fork"));
     if compacted {
         crate::rules::forget(&session_of(input));
+        crate::batch::forget(&session_of(input));
     }
     // What the agent asked to keep before this compaction, once.
     let handoff = if compacted {

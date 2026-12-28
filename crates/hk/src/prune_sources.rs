@@ -9,6 +9,9 @@
 //!   through `plugins/installed_plugins.json` to their install folder and
 //!   manifest name. Plugins that ship only hooks or an LSP cost no context
 //!   and are skipped, and so is the plugin hk itself runs from.
+//! - Plugins synced from the claude.ai account: `plugins/synced/<account>/*`,
+//!   named `<name>@synced`. No settings file lists them: they are on unless
+//!   one says `false`.
 //! - User skills: `~/.claude/skills/*/SKILL.md`.
 
 use serde_json::Value;
@@ -193,7 +196,8 @@ impl Plugin {
 /// Plugin ids switched on in the user and the project's shared settings.
 /// The local settings file is left out: that is where hk switches them off.
 fn enabled_ids(project: &Path) -> Vec<String> {
-    let mut state: BTreeMap<String, bool> = BTreeMap::new();
+    let mut state: BTreeMap<String, bool> =
+        synced_paths().into_keys().map(|id| (id, true)).collect();
     for file in [
         claude_dir().join("settings.json"),
         project.join(".claude").join("settings.json"),
@@ -214,7 +218,32 @@ fn enabled_ids(project: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Plugins synced from the claude.ai account, by the id Claude Code gives them.
+fn synced_paths() -> BTreeMap<String, PathBuf> {
+    let folders = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+    };
+    folders(claude_dir().join("plugins").join("synced"))
+        .flat_map(folders)
+        .filter_map(|dir| {
+            let manifest = read_json(&dir.join(".claude-plugin").join("plugin.json"))?;
+            Some((format!("{}@synced", manifest["name"].as_str()?), dir))
+        })
+        .collect()
+}
+
 fn install_paths() -> BTreeMap<String, PathBuf> {
+    let mut all = synced_paths();
+    all.extend(marketplace_paths());
+    all
+}
+
+fn marketplace_paths() -> BTreeMap<String, PathBuf> {
     let file = claude_dir().join("plugins").join("installed_plugins.json");
     let Some(Value::Object(plugins)) = read_json(&file).and_then(|v| v.get("plugins").cloned())
     else {
@@ -281,6 +310,74 @@ pub fn installed_plugins() -> BTreeMap<String, (String, PathBuf)> {
         .collect()
 }
 
+/// Session starts without a use after which a plugin counts as unused on this
+/// machine.
+const IDLE_STARTS: u64 = 50;
+
+/// Plugins Claude Code has not used in its last [`IDLE_STARTS`] starts, in any
+/// project, by its own count (`pluginUsage` in `~/.claude.json`, which also
+/// starts counting when a plugin is installed).
+pub fn idle_plugins(cfg: &Value) -> BTreeSet<String> {
+    let Some(starts) = cfg["numStartups"].as_u64() else {
+        return BTreeSet::new();
+    };
+    cfg["pluginUsage"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, u)| {
+            u["lastUsedNumStartups"]
+                .as_u64()
+                .is_some_and(|last| starts.saturating_sub(last) >= IDLE_STARTS)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Seconds without a use after which a skill counts as unused, and the age a
+/// user's own skill needs first: a new one has had no chance yet.
+const IDLE_SECS: u64 = 30 * 86_400;
+
+/// Those of `skills` no project has used for [`IDLE_SECS`], by Claude Code's
+/// own count (`skillUsage` in `~/.claude.json`, which only lists used ones).
+/// Empty on a machine with too few starts for that to mean anything.
+pub fn idle_skills(cfg: &Value, skills: &[&str], now: u64) -> BTreeSet<String> {
+    if cfg["numStartups"].as_u64().unwrap_or(0) < IDLE_STARTS {
+        return BTreeSet::new();
+    }
+    let used = |s: &str| {
+        cfg["skillUsage"][s]["lastUsedAt"]
+            .as_u64()
+            .is_some_and(|ms| now.saturating_sub(ms / 1000) < IDLE_SECS)
+    };
+    let new = new_user_skills(now);
+    skills
+        .iter()
+        .filter(|s| !used(s) && !new.contains(**s))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// User skills whose SKILL.md was written in the last [`IDLE_SECS`].
+fn new_user_skills(now: u64) -> BTreeSet<String> {
+    std::fs::read_dir(claude_dir().join("skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let md = e.path().join("SKILL.md");
+            let written = std::fs::metadata(&md).ok()?.modified().ok()?;
+            let at = written
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            (now.saturating_sub(at) < IDLE_SECS).then(|| {
+                skill_name(&md).unwrap_or_else(|| e.file_name().to_string_lossy().into_owned())
+            })
+        })
+        .collect()
+}
+
 /// Every installed plugin's manifest and id names, enabled or not: skills
 /// they prefix belong to a plugin and go on and off with it.
 pub fn plugin_names() -> BTreeSet<String> {
@@ -309,7 +406,7 @@ pub fn override_key(listed: &str, plugins: &BTreeSet<String>) -> Option<String> 
 }
 
 /// The `name:` line of a SKILL.md front matter.
-fn skill_name(skill_md: &Path) -> Option<String> {
+pub fn skill_name(skill_md: &Path) -> Option<String> {
     let text = std::fs::read_to_string(skill_md).ok()?;
     text.lines()
         .skip(1)
@@ -360,6 +457,28 @@ mod tests {
         assert_eq!(override_key("pl:x", &plugins), None);
         assert_eq!(override_key("s:s", &plugins).as_deref(), Some("s"));
         assert_eq!(override_key("v:x", &plugins).as_deref(), Some("v:x"));
+    }
+
+    #[test]
+    fn a_plugin_is_idle_after_many_starts_without_a_use() {
+        let cfg = json!({"numStartups": 100, "pluginUsage": {
+            "old@m": {"lastUsedNumStartups": 50, "usageCount": 3},
+            "recent@m": {"lastUsedNumStartups": 51, "usageCount": 0},
+            "unknown@m": {}}});
+        assert_eq!(idle_plugins(&cfg), ["old@m".to_string()].into());
+        assert!(idle_plugins(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_skill_is_idle_when_no_project_used_it_lately() {
+        let now = 100 * 86_400;
+        let at = |days: u64| json!({"lastUsedAt": days * 86_400 * 1000});
+        let mut cfg = json!({"numStartups": 80, "skillUsage": {"hk-a": at(90), "hk-b": at(10)}});
+        let all = ["hk-a", "hk-b", "hk-c"];
+        let idle: Vec<String> = idle_skills(&cfg, &all, now).into_iter().collect();
+        assert_eq!(idle, ["hk-b", "hk-c"]);
+        cfg["numStartups"] = 5.into();
+        assert!(idle_skills(&cfg, &all, now).is_empty());
     }
 
     #[test]

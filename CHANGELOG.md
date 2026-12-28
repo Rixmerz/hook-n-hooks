@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-28
+
+### Added
+
+- When a program or MCP tool that no filter knows keeps printing large outputs, a hook tells the agent, which decides by itself whether to shorten them (`hk tune set`) or leave them whole (`hk tune keep`). A rule holds in its project, or in every one when three show the pattern, and is dropped when its log is opened too often. `[tune] enabled = false` turns it off.
+- `hk misses` counts MCP results that went through whole.
+- When the agent sends three look-ups one per turn and none uses what the one before found, a hook tells it, once per session, to send such calls together: every turn reads the whole context again. `[batch] enabled = false` turns it off.
+- In a folder with too few sessions to judge, `hk prune` switches off the plugins that no project has used in the last 50 session starts, and lists by name only the skills none has used in 30 days, by Claude Code's own counts. A skill you added less than 30 days ago is left alone. Most sessions run in such folders, where nothing was pruned.
+- After a commit or a merged pull request, the agent is told which other requests of the session are open, to close the ones it finished. Until now only the person saw that list.
+- `hk find` finds the skills of plugins that are off, and says which plugin to switch on.
+
+### Changed
+
+- hk closes a request by itself when the turn it began ends with it finished: a question that was answered, work that was committed, or a reply that neither asks nor leaves something pending. Never while the project's check fails. A line says which one and why, `hk requests reopen <id>` undoes it, and a go-ahead to what the reply offered opens it again. `[requests] auto_close = false` turns it off. Closing depended on the agent remembering to.
+- Greetings and more forms of "go ahead" are not recorded as requests.
+
+### Fixed
+
+- `hk prune` sees the plugins synced from the claude.ai account. It switched their skills off one by one, which Claude Code ignores, so they stayed in every session. It now switches off the plugin (`<name>@synced`) and removes the old entries.
+- A `limits.commands` cap under 60 lines is respected. The first 30 and last 30 lines were shown whatever the cap.
+
 ## [1.23.0] - 2026-12-28
 
 ### Added

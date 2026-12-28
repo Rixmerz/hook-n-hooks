@@ -430,6 +430,8 @@ struct Ctx<'a> {
     /// False when the local settings file is committed: only `~/.claude.json`
     /// items can change then.
     local_ok: bool,
+    /// Plugins and skills no project has used for a long time.
+    idle: BTreeSet<(Kind, String)>,
 }
 
 /// Decide what hk wants for `item`.
@@ -455,6 +457,12 @@ fn decide(item: &Item, ctx: &Ctx) -> (Want, &'static str) {
         Some(true) if hk_off => (Want::On, "required file present"),
         Some(true) => (Want::Leave, "required file present"),
         None if item.calls > 0 => (Want::Leave, ""),
+        // A folder with few sessions says little; the whole machine says more.
+        None if ctx.sessions < ctx.opts.min_sessions.max(1)
+            && ctx.idle.contains(&(item.kind, item.name.clone())) =>
+        {
+            (Want::Off, "unused in any project")
+        }
         None if ctx.sessions < ctx.opts.min_sessions.max(1) => {
             (Want::Leave, "unused, too few sessions to act")
         }
@@ -543,12 +551,50 @@ fn apply(report: &mut Report, docs: &mut Docs, ledger: &mut Ledger) {
     }
 }
 
+fn idle(cfg: &Value, items: &[Item]) -> BTreeSet<(Kind, String)> {
+    let skills: Vec<&str> = items
+        .iter()
+        .filter(|i| i.kind == Kind::Skill)
+        .map(|i| i.name.as_str())
+        .collect();
+    let plugins = src::idle_plugins(cfg).into_iter();
+    let skills = src::idle_skills(cfg, &skills, crate::paths::now()).into_iter();
+    plugins
+        .map(|p| (Kind::Plugin, p))
+        .chain(skills.map(|s| (Kind::Skill, s)))
+        .collect()
+}
+
+/// Until 1.23 the skills of a plugin synced from claude.ai were switched off
+/// one by one, which Claude Code ignores: only their plugin can be. Take those
+/// entries back out.
+fn drop_dead_overrides(docs: &mut Docs, ledger: &mut Ledger) {
+    let plugins = src::plugin_names();
+    let own = src::user_skills();
+    let dead: Vec<String> = ledger
+        .off
+        .get(Kind::Skill.key())
+        .into_iter()
+        .flatten()
+        .filter(|s| match s.split_once(':') {
+            Some((p, _)) => plugins.contains(p),
+            None => plugins.contains(*s) && !own.contains(*s),
+        })
+        .cloned()
+        .collect();
+    for s in dead {
+        docs.set(Kind::Skill, &s, false);
+        ledger.mark(Kind::Skill, &s, false);
+    }
+}
+
 /// Audit `project`; with `write`, apply what the audit wants.
 pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
     let mut docs = Docs::load(project)?;
     let calls = crate::usage::scan(&src::transcripts_dir(&docs.key), opts.sessions);
     let mut ledger = Ledger::load(&docs.key);
     ledger.notice_user_choices(|k, n| docs.is_off(k, n));
+    drop_dead_overrides(&mut docs, &mut ledger);
     let hk_off_skills = ledger
         .off
         .get(Kind::Skill.key())
@@ -561,6 +607,7 @@ pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
         project: &docs.project,
         sessions: calls.sessions,
         local_ok: docs.local_state != src::LocalFile::Tracked,
+        idle: idle(&docs.claude, &items),
     };
     for i in items.iter_mut() {
         (i.want, i.reason) = decide(i, &ctx);
@@ -622,6 +669,7 @@ mod tests {
             project: Path::new("/nonexistent-hk-project"),
             sessions,
             local_ok: true,
+            idle: [(Kind::Plugin, "old".to_string())].into(),
         }
     }
 
@@ -637,6 +685,20 @@ mod tests {
         assert_eq!(decide(&idle, &ctx(&opts, &l, 2)).0, Want::Leave);
         let busy = item(Kind::Mcp, "busy", 4);
         assert_eq!(decide(&busy, &ctx(&opts, &l, 3)).0, Want::Leave);
+    }
+
+    #[test]
+    fn few_sessions_still_drop_a_plugin_no_project_uses() {
+        let opts = Opts {
+            min_sessions: 3,
+            ..Opts::default()
+        };
+        let l = Ledger::default();
+        let want = |kind, name, calls| decide(&item(kind, name, calls), &ctx(&opts, &l, 0)).0;
+        assert_eq!(want(Kind::Plugin, "old", 0), Want::Off);
+        assert_eq!(want(Kind::Plugin, "old", 1), Want::Leave);
+        assert_eq!(want(Kind::Plugin, "recent", 0), Want::Leave);
+        assert_eq!(want(Kind::Mcp, "old", 0), Want::Leave);
     }
 
     #[test]

@@ -268,6 +268,46 @@ keeps its head and tail. The full result is saved to a log whose path is the
 first line of the shortened text. Turn it off, or skip some tools, in
 `[mcp]`.
 
+## Limits the agent sets itself
+
+hk has no filter for most programs, and cannot tell whether the agent needed
+one's output whole. The agent can. When a program or MCP tool has printed 5
+large outputs in a project, over 2 sessions and 4,000 tokens, and nothing
+shortens them, a PostToolUse hook says so beside the next one. The agent then
+decides, without asking you:
+
+```
+hk tune set NAME [--lines N | --chars N] [--project]   # its two ends are enough
+hk tune keep NAME                                      # it is needed whole
+hk tune undo NAME                                      # forget either
+hk tune                                                # what was decided here, and what is open
+```
+
+- **Where a rule holds.** In the project it was seen in; in every project when
+  3 of them show the same pattern. `--project` keeps it to this one, and what a
+  project decided wins over what holds everywhere.
+- **Nothing is lost.** The full output goes to a log, as with any filter. A rule
+  whose log the agent opens too often (the lower bound of the re-read rate over
+  15%, after 4 shortened runs) is dropped in that project.
+- **Your files win.** A name in your `hk.toml` is never touched. Rules are kept
+  in hk's data folder, not in the repository.
+- **What is never offered.** Programs that print what they were asked to read
+  (`cat`, `sed`, `grep`, `git`, `gh`) or run something else (`python3`,
+  `timeout`, `ssh`). Shortening those only makes the agent read again.
+- The agent hears of a name once per session, and after 3 sessions without an
+  answer no more. In a permission mode that asks, `hk tune` asks like any other
+  command.
+
+Turn it off with `[tune] enabled = false`.
+
+## Look-ups that could go together
+
+Every turn reads the whole context again. When the agent sends three look-ups
+(`Read`, `Grep`, `Glob`, or a Bash command that only reads) one per turn, and
+none uses a word or number the one before found, a PostToolUse hook suggests
+sending such calls in one message. It says so once per session, and again after
+a compaction. Turn it off with `[batch] enabled = false`.
+
 ## Formatting
 
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
@@ -722,6 +762,12 @@ min_chars = 2000
 loosen = true            # show more lines of a filter whose logs the agent keeps re-reading
 tighten = false          # show fewer lines of a filter whose logs are never re-read
 
+[tune]                   # limits the agent sets itself (see "Limits the agent sets itself")
+enabled = true
+
+[batch]                  # say so when independent look-ups go one per turn
+enabled = true
+
 [session_start]
 enabled = true
 ```
@@ -791,8 +837,8 @@ much larger, and says nothing about the bill.
 duration back from now (`30m`, `12h`, `7d`, `2w`). MCP results count under
 `mcp`.
 
-`hk misses` shows the other side: large Bash outputs hk did *not* wrap, grouped
-by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`) and
+`hk misses` shows the other side: large outputs hk did *not* shorten, grouped
+by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`, `mcp`) and
 program, so the next filter is chosen from data.
 
 `hk rereads` shows what a summary cost. When the agent goes back to a saved
@@ -1059,6 +1105,16 @@ hk keeps every request you make, per project, until it is closed:
   that says how to see them, so that one session does not take up another's
   work. `others = "list"` lists the ones younger than `stale_days` too, each
   marked as another session's.
+- **At the end of a turn** hk closes what the turn finished, and says so: a
+  question that was answered; the request the turn began with, when the turn
+  committed; and any request of the turn, when the reply neither asks nor
+  leaves something pending. While the project's check fails only questions are
+  closed. `hk requests reopen <id>` undoes it, and a go-ahead to what the reply
+  offered opens it again. Over 45 days of one person's sessions, 4% of the
+  turns that committed were followed by a complaint, which is recorded as a
+  request of its own.
+- **After a commit** or a merged pull request, the agent is told which
+  other requests of the session are open, to close the ones it finished.
 - **Stop** shows a one-line reminder of this session's open requests
   (`systemMessage`, never blocking), only when that list changed since the
   last reminder.
@@ -1071,6 +1127,7 @@ hk requests list --global            # every project's
 hk requests show 3                   # one request, whole
 hk requests done 3 --evidence 1a2b3c # closing needs a commit, a URL or text
 hk requests drop 4 --reason "not needed after #3"
+hk requests reopen 3                 # closed too early
 hk requests drop --older 7d --reason "stale"      # every open one older than 7 days
 hk requests drop --session 1f2e --reason "other topic"  # every open one of a session
 hk requests list --json
@@ -1090,6 +1147,7 @@ folder's project, as a terminal outside Claude Code does.
 [requests]
 enabled = true     # false: no ledger, no notes
 others = "count"   # other sessions' requests at SessionStart: "count" or "list"
+auto_close = true  # close at the end of a turn what it finished
 stale_days = 7     # with "list", only those younger than this; 0 lists all
 ```
 
@@ -1108,6 +1166,7 @@ Code's own toggles use:
 | MCP server, claude.ai connector | `disabledMcpServers`, project entry of `~/.claude.json` |
 | `.mcp.json` server | `disabledMcpjsonServers`, `.claude/settings.local.json` |
 | Plugin with skills, agents, commands or MCP | `enabledPlugins`, `.claude/settings.local.json` |
+| Plugin synced from claude.ai (`<name>@synced`) | `enabledPlugins`, `.claude/settings.local.json` |
 | User skill (`~/.claude/skills`) | `skillOverrides`, `.claude/settings.local.json` |
 
 Global settings are never edited and nothing is uninstalled. Hook-only and
@@ -1121,13 +1180,19 @@ project from then on. Changes take effect in the next session.
 enabled = true       # report at SessionStart (fresh starts only)
 auto_apply = false   # also switch them off
 sessions = 10        # newest sessions audited
-min_sessions = 5     # fewer sessions than this: nothing goes off for lack of use
+min_sessions = 5     # fewer than this: only what no project uses goes off (see below)
 keep = []            # names never switched off (server, plugin or skill)
 hint_tokens = 3000   # one SessionStart line when the never-called set costs this much; 0 = off
 
 [prune.require]      # name -> file: on only where the file exists
 po-agent = "product-context.md"
 ```
+
+A folder with fewer than `min_sessions` sessions says little about what it
+needs, so there hk goes by the whole machine, as Claude Code counts it: a plugin
+unused in the last 50 session starts goes off, and a skill unused for 30 days is
+listed by name only. Skills you added in the last 30 days, and MCP servers, are
+left alone.
 
 With `enabled = false` (the default), a fresh SessionStart still prints one
 line when what the project never calls costs at least `hint_tokens` tokens
