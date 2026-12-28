@@ -39,6 +39,10 @@ pub struct Record {
     /// have been counted as text (see [`Record::counts_an_image`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ver: String,
+    /// The program of a run or of a re-read log, or the MCP tool: the filter
+    /// alone does not say whose output it was when it is `generic`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prog: String,
 }
 
 /// Append a record from a PostToolUse hook, which has the hook's `input`.
@@ -287,7 +291,7 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
         .sum();
     if missed > 0 {
         out.push(format!(
-            "  another {} tokens of large Bash outputs went through untouched (`hk misses`)",
+            "  another {} tokens of large outputs went through untouched (`hk misses`)",
             tokens(missed)
         ));
     }
@@ -413,7 +417,7 @@ pub fn misses(records: &[Record], scope: &Scope) -> String {
         ));
     }
     out.push(String::new());
-    out.push("reasons: no-filter = no filter knows the program; shape = redirection, subshell or other pipe; unparsable = heredoc, background or comment; permissions = a filter exists but your rules did not allow the rewrite; watch = long-running mode".into());
+    out.push("reasons: no-filter = no filter knows the program; shape = redirection, subshell or other pipe; unparsable = heredoc, background or comment; permissions = a filter exists but your rules did not allow the rewrite; watch = long-running mode; mcp = under the limit of `[mcp] max_chars`".into());
     out.join("\n")
 }
 

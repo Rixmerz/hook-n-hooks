@@ -3067,3 +3067,153 @@ fn stats_puts_the_savings_next_to_all_that_was_spent() {
     assert!(run(&["stats"]).starts_with("Of everything Claude Code spent (1 calls"));
     assert!(run(&["stats", "--quick"]).starts_with("Estimated tokens saved: 1000"));
 }
+
+/// The whole way of a learned limit: large outputs, what the agent is told,
+/// its answer, the shorter output, and the rule dropped once it does not pay.
+#[test]
+fn the_agent_tunes_a_program_whose_output_keeps_coming_back() {
+    let base = data_dir("tune");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let data = base.join("data");
+    let hk = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(HK)
+            .args(args)
+            .current_dir(&repo)
+            .env("HK_DATA_DIR", &data)
+            .env("HK_CONFIG", base.join("none.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let event = |session: &str, command: &str, stdout: &str| {
+        serde_json::json!({
+            "session_id": session, "cwd": repo, "tool_name": "Bash",
+            "permission_mode": "bypassPermissions",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false},
+        })
+        .to_string()
+    };
+    let big = "one line of a status report\n".repeat(200);
+    let mut told = Vec::new();
+    for i in 0..6 {
+        let out = hk(
+            &["hook", "post-tool-use"],
+            &event(&format!("s{}", i % 2), "acme report", &big),
+        );
+        told.push(out.contains("hk tune set acme"));
+    }
+    assert_eq!(told, [false, false, false, false, true, true]);
+    assert!(hk(&["hook", "pre-tool-use"], &event("s", "acme report", "")).is_empty());
+
+    assert!(hk(&["tune", "set", "acme"], "").contains("this project"));
+    let rewritten = hk(&["hook", "pre-tool-use"], &event("s", "acme report", ""));
+    assert!(rewritten.contains("--filter generic"), "{rewritten}");
+    assert!(!hk(
+        &["hook", "post-tool-use"],
+        &event("s9", "acme report", &big)
+    )
+    .contains("hk tune"));
+
+    // `hk` stands in for acme: tests have no other program on every system.
+    let rule = std::fs::read_to_string(data.join("tune.jsonl")).unwrap();
+    std::fs::write(data.join("tune.jsonl"), rule.replace("\"acme\"", "\"hk\"")).unwrap();
+    let mut log = String::new();
+    for _ in 0..4 {
+        let out = hk(
+            &[
+                "run",
+                "--filter",
+                "generic",
+                "--session",
+                "s",
+                "--",
+                HK,
+                "__emit",
+                "0",
+                "row",
+                "200",
+            ],
+            "",
+        );
+        assert!(
+            out.lines().count() < 50 && out.contains("lines omitted"),
+            "{out}"
+        );
+        log = out
+            .lines()
+            .find_map(|l| l.strip_prefix("[hk] log: "))
+            .unwrap()
+            .to_string();
+    }
+    assert!(hk(&["tune"], "").contains("shortened 4 time(s) here, log opened 0"));
+    for _ in 0..3 {
+        let read = serde_json::json!({
+            "session_id": "s", "cwd": repo, "tool_name": "Read",
+            "tool_input": {"file_path": log},
+        });
+        hk(&["hook", "post-tool-use"], &read.to_string());
+    }
+    assert!(hk(&["tune"], "").contains("dropped  hk"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The same for an MCP tool, whose result only the hook can shorten.
+#[test]
+fn the_agent_tunes_an_mcp_tool() {
+    let base = data_dir("tune-mcp");
+    std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+    let hk = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(HK)
+            .args(args)
+            .current_dir(base.join("repo"))
+            .env("HK_DATA_DIR", base.join("data"))
+            .env("HK_CONFIG", base.join("none.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let event = |session: &str| {
+        serde_json::json!({
+            "session_id": session, "cwd": base.join("repo"),
+            "tool_name": "mcp__some-server__list_all",
+            "tool_response": [{"type": "text", "text": "a row of the listing\n".repeat(300)}],
+        })
+        .to_string()
+    };
+    let mut last = String::new();
+    for i in 0..5 {
+        last = hk(&["hook", "post-tool-use"], &event(&format!("s{i}")));
+    }
+    assert!(
+        last.contains("hk tune set mcp__some-server__list_all --chars 4000"),
+        "{last}"
+    );
+    assert!(!last.contains("updatedToolOutput"));
+    hk(&["tune", "set", "mcp__some-server__list_all"], "");
+    let short = hk(&["hook", "post-tool-use"], &event("s9"));
+    assert!(
+        short.contains("updatedToolOutput") && short.contains("full result:"),
+        "{short}"
+    );
+    assert!(short.len() < 3_000, "{}", short.len());
+    let _ = std::fs::remove_dir_all(&base);
+}

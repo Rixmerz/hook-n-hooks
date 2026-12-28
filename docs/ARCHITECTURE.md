@@ -31,6 +31,7 @@ crates/hk/                       the binary
   hooks/hk.tsx                   mod: the `compact` tool and the idle-time compaction (calls `hk compact`)
   src/stats.rs, src/paths.rs     local stats and data directory
   src/learn.rs                   re-reads of saved logs: `hk rereads` and limits that follow them
+  src/tune.rs                    limits the agent sets for outputs that keep coming back
   src/history.rs                 delta against the last run of a test command, flaky tests
   tests/fixtures/<tool>/         captured outputs (the few hand-written ones are listed in CRAFTED)
   tests/snapshots/               insta snapshots of the compacted outputs

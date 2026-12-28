@@ -19,6 +19,25 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Whether the config names `tool` already, to shorten or to leave alone.
+pub fn has_rule(cfg: &Config, tool: &str) -> bool {
+    cfg.mcp.skip.iter().any(|p| matches(p, tool))
+        || cfg.mcp.tools.iter().any(|r| matches(&r.name, tool))
+}
+
+/// Characters of a result that went through as it was and is large enough to
+/// be worth recording.
+pub fn untouched_chars(input: &Value, cfg: &Config) -> Option<usize> {
+    let tool = input.get("tool_name")?.as_str()?;
+    if !cfg.misses.enabled || !cfg.mcp.enabled || has_rule(cfg, tool) {
+        return None;
+    }
+    let resp = input.get("tool_response")?;
+    let raw = serde_json::to_string(resp).ok()?.chars().count();
+    let text = raw.saturating_sub(binary_chars(resp));
+    (text >= cfg.misses.min_chars).then_some(text)
+}
+
 pub fn post_tool_use(input: &Value, cfg: &Config) -> Option<Value> {
     let tool = input.get("tool_name")?.as_str()?;
     if !tool.starts_with("mcp__") || !cfg.mcp.enabled {
@@ -131,15 +150,19 @@ fn save_log(tool: &str, resp: &Value) -> Option<String> {
     save_text(tool, &serde_json::to_string_pretty(resp).ok()?)
 }
 
+/// How a tool is called in the name of its logs.
+pub(crate) fn log_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(64)
+        .collect()
+}
+
 /// Keep `body` in a private log, secrets masked; returns its path.
 pub(crate) fn save_text(name: &str, body: &str) -> Option<String> {
     let dir = crate::paths::logs_dir();
     crate::paths::create_private_dir(&dir).ok()?;
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(64)
-        .collect();
+    let safe = log_name(name);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?

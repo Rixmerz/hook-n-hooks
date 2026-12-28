@@ -17,10 +17,15 @@ Usage:
       (--quick skips that), then per filter, project and session (local only).
       --since keeps runs from YYYY-MM-DD (UTC) or the last 30m, 12h, 7d, 2w.
   hk misses [--session ID] [--project NAME]
-      Large Bash outputs hk did not wrap, grouped by reason.
+      Large outputs hk did not shorten, grouped by reason.
   hk rereads [--session ID] [--project NAME]
       Per filter: how often the agent went back to the full log after a
       summary, and whether the filter hides too much or could hide more.
+  hk tune [list | set NAME [--lines N | --chars N] [--project] | keep NAME | undo NAME]
+      Shorten the output of a program or MCP tool no filter knows, in this
+      project (in every one, when several show the pattern). The hooks tell
+      the agent when one keeps printing large outputs; the full output stays
+      in a log, and a rule whose log is opened too often is dropped.
   hk explain \"<command line>\"
       Which filter would wrap the command, or why it would not.
   hk log [last|list|path] [--session ID] [--grep TEXT] [--lines A:B]
@@ -260,6 +265,10 @@ fn main() {
                 hk::learn::report(&stats::load(&hk::paths::stats_file()), &scope)
             );
             0
+        }
+        Some("tune") => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            hk::tune::cli(&args[1..], &cwd, &mut std::io::stdout())
         }
         Some("explain") => {
             let Some(cmd) = args.get(1) else {

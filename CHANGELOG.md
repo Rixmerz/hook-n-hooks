@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- When a program or MCP tool that no filter knows keeps printing large outputs, a hook tells the agent, which decides by itself whether to shorten them (`hk tune set`) or leave them whole (`hk tune keep`). A rule holds in its project, or in every one when three show the pattern, and is dropped when its log is opened too often. `[tune] enabled = false` turns it off.
+- `hk misses` counts MCP results that went through whole.
+
+### Fixed
+
+- A `limits.commands` cap under 60 lines is respected. The first 30 and last 30 lines were shown whatever the cap.
+
 ## [1.23.0] - 2026-12-28
 
 ### Added

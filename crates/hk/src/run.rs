@@ -93,6 +93,9 @@ pub fn run(args: RunArgs) -> i32 {
         .and_then(|c| cfg.limits.commands.get(&c.program))
     {
         cfg.limits.generic_max_lines = *n;
+        // Fewer lines than the two ends would show: the cap is the smaller.
+        cfg.limits.head = cfg.limits.head.min(n.div_ceil(2));
+        cfg.limits.tail = cfg.limits.tail.min(n / 2);
     }
     let filter = match &args.filter {
         Some(n) => filters::by_name(n),
@@ -244,6 +247,11 @@ fn record(
         // Which filter a passthrough went through, to tell which wraps never pay.
         kind,
         ver: String::new(),
+        prog: args
+            .argv
+            .first()
+            .map(|p| filters::program_name(p))
+            .unwrap_or_default(),
     };
     let _ = stats::append(&crate::paths::stats_file(), &rec);
     prune_logs(&crate::paths::logs_dir(), &args.session);

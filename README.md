@@ -268,6 +268,38 @@ keeps its head and tail. The full result is saved to a log whose path is the
 first line of the shortened text. Turn it off, or skip some tools, in
 `[mcp]`.
 
+## Limits the agent sets itself
+
+hk has no filter for most programs, and cannot tell whether the agent needed
+one's output whole. The agent can. When a program or MCP tool has printed 5
+large outputs in a project, over 2 sessions and 4,000 tokens, and nothing
+shortens them, a PostToolUse hook says so beside the next one. The agent then
+decides, without asking you:
+
+```
+hk tune set NAME [--lines N | --chars N] [--project]   # its two ends are enough
+hk tune keep NAME                                      # it is needed whole
+hk tune undo NAME                                      # forget either
+hk tune                                                # what was decided here, and what is open
+```
+
+- **Where a rule holds.** In the project it was seen in; in every project when
+  3 of them show the same pattern. `--project` keeps it to this one, and what a
+  project decided wins over what holds everywhere.
+- **Nothing is lost.** The full output goes to a log, as with any filter. A rule
+  whose log the agent opens too often (the lower bound of the re-read rate over
+  15%, after 4 shortened runs) is dropped in that project.
+- **Your files win.** A name in your `hk.toml` is never touched. Rules are kept
+  in hk's data folder, not in the repository.
+- **What is never offered.** Programs that print what they were asked to read
+  (`cat`, `sed`, `grep`, `git`, `gh`) or run something else (`python3`,
+  `timeout`, `ssh`). Shortening those only makes the agent read again.
+- The agent hears of a name once per session, and after 3 sessions without an
+  answer no more. In a permission mode that asks, `hk tune` asks like any other
+  command.
+
+Turn it off with `[tune] enabled = false`.
+
 ## Formatting
 
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
@@ -722,6 +754,9 @@ min_chars = 2000
 loosen = true            # show more lines of a filter whose logs the agent keeps re-reading
 tighten = false          # show fewer lines of a filter whose logs are never re-read
 
+[tune]                   # limits the agent sets itself (see "Limits the agent sets itself")
+enabled = true
+
 [session_start]
 enabled = true
 ```
@@ -791,8 +826,8 @@ much larger, and says nothing about the bill.
 duration back from now (`30m`, `12h`, `7d`, `2w`). MCP results count under
 `mcp`.
 
-`hk misses` shows the other side: large Bash outputs hk did *not* wrap, grouped
-by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`) and
+`hk misses` shows the other side: large outputs hk did *not* shorten, grouped
+by reason (`no-filter`, `shape`, `unparsable`, `permissions`, `watch`, `mcp`) and
 program, so the next filter is chosen from data.
 
 `hk rereads` shows what a summary cost. When the agent goes back to a saved

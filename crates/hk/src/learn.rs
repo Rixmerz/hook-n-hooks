@@ -39,8 +39,30 @@ const WINDOW_S: u64 = 30 * 86_400;
 /// z for a two-sided 90% interval.
 const Z: f64 = 1.645;
 
-/// The filter whose saved log this tool call reads again, if it does.
-pub fn reread_filter(input: &Value) -> Option<String> {
+/// The filter whose saved log this tool call reads again, if it does, and the
+/// program or MCP tool that log is of.
+pub fn reread(input: &Value) -> Option<(String, String)> {
+    let path = reread_log(input)?;
+    let filter = filter_of(&path)?;
+    let prog = program_of(&path).unwrap_or_else(|| filter.clone());
+    Some((filter, prog))
+}
+
+/// The program in the header `hk run` writes at the top of a log.
+fn program_of(path: &str) -> Option<String> {
+    let mut head = String::new();
+    let f = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(f.take(4096))
+        .read_to_string(&mut head)
+        .ok()?;
+    let command = head
+        .lines()
+        .find_map(|l| l.strip_prefix("[hk] command: "))?;
+    let first = command.split_whitespace().next()?;
+    Some(crate::filters::program_name(first))
+}
+
+fn reread_log(input: &Value) -> Option<String> {
     let tool = input.get("tool_name")?.as_str()?;
     let ti = input.get("tool_input")?;
     let logs = crate::paths::logs_dir();
@@ -48,7 +70,7 @@ pub fn reread_filter(input: &Value) -> Option<String> {
     match tool {
         "Read" => {
             let p = ti.get("file_path")?.as_str()?;
-            is_log_path(p, &logs).then(|| filter_of(p)).flatten()
+            is_log_path(p, &logs).then(|| p.to_string())
         }
         "Bash" => {
             let cmd = ti.get("command")?.as_str()?;
@@ -57,13 +79,13 @@ pub fn reread_filter(input: &Value) -> Option<String> {
                 .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
                 .find(|w| is_log_path(w, &logs))
             {
-                return filter_of(p);
+                return Some(p.to_string());
             }
             if names_hk_log(cmd) {
                 // `hk log` without a path reads the session's newest log.
                 let session = input.get("session_id").and_then(Value::as_str);
                 let newest = crate::logcmd::list(session).into_iter().next()?;
-                return filter_of(&newest.to_string_lossy());
+                return Some(newest.to_string_lossy().into_owned());
             }
             None
         }
@@ -348,6 +370,7 @@ mod tests {
             ms: None,
             kind: String::new(),
             ver: String::new(),
+            prog: String::new(),
         }
     }
 
@@ -372,13 +395,13 @@ mod tests {
     #[test]
     fn a_read_of_a_saved_log_is_a_reread() {
         let i = json!({"tool_name": "Read", "tool_input": {"file_path": "/home/u/.local/share/hk/logs/1-2-s-pytest.log"}});
-        assert_eq!(reread_filter(&i).as_deref(), Some("pytest"));
+        assert_eq!(super::reread(&i).map(|r| r.0).as_deref(), Some("pytest"));
         let i = json!({"tool_name": "Read", "tool_input": {"file_path": "/work/src/main.rs"}});
-        assert_eq!(reread_filter(&i), None);
+        assert_eq!(super::reread(&i), None);
         let i = json!({"tool_name": "Bash", "tool_input": {"command": "sed -n 1,80p /h/.local/share/hk/logs/1-2-s-build.log"}});
-        assert_eq!(reread_filter(&i).as_deref(), Some("build"));
+        assert_eq!(super::reread(&i).map(|r| r.0).as_deref(), Some("build"));
         let i = json!({"tool_name": "Bash", "tool_input": {"command": "hk log list"}});
-        assert_eq!(reread_filter(&i), None);
+        assert_eq!(super::reread(&i), None);
     }
 
     #[test]

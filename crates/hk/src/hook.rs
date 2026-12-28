@@ -353,10 +353,16 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
         "Bash" => {
             record_reread(input, &cwd);
             let shown = crate::bash_out::shorten(input, &cfg);
-            if shown.is_none() {
-                record_miss(input, &cwd, &cfg);
+            let missed = match shown {
+                Some(_) => None,
+                None => record_miss(input, &cwd, &cfg),
+            };
+            let mut notes = post_shell(input, &cwd, &cfg);
+            if let Some(told) =
+                missed.and_then(|p| crate::tune::advice(&cfg, &cwd, &session_of(input), &p))
+            {
+                notes = with_note(notes, &told);
             }
-            let notes = post_shell(input, &cwd, &cfg);
             let Some(shown) = shown else {
                 return notes;
             };
@@ -369,7 +375,16 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
             record_reread(input, &cwd);
             None
         }
-        t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg),
+        t if t.starts_with("mcp__") => crate::mcp::post_tool_use(input, &cfg).or_else(|| {
+            let raw = crate::mcp::untouched_chars(input, &cfg)?;
+            crate::stats::note_hook(input, t, "miss:mcp", raw, raw);
+            added_context(vec![crate::tune::advice(
+                &cfg,
+                &cwd,
+                &session_of(input),
+                t,
+            )?])
+        }),
         _ => None,
     }
 }
@@ -698,6 +713,19 @@ pub fn explain(command: &str, cwd: &Path, cfg: &Config) -> String {
     format!("not wrapped:\n  {}", reasons.join("\n  "))
 }
 
+/// `reply` with one more line of context for the agent.
+fn with_note(reply: Option<Value>, note: &str) -> Option<Value> {
+    let Some(mut reply) = reply else {
+        return added_context(vec![note.to_string()]);
+    };
+    let context = &mut reply["hookSpecificOutput"]["additionalContext"];
+    *context = match context.as_str() {
+        Some(said) => json!(format!("{said}\n{note}")),
+        None => json!(note),
+    };
+    Some(reply)
+}
+
 /// A Read or command that goes back to a saved log, or runs the command again
 /// into a file: the summary hid too much
 /// (see [`crate::learn`]).
@@ -707,7 +735,8 @@ fn record_reread(input: &Value, cwd: &Path) {
         let runs = crate::session::file(&session_of(input), "runs");
         crate::learn::rerun_filter(command, &runs, crate::paths::now())
     };
-    let Some(filter) = crate::learn::reread_filter(input).or_else(rerun) else {
+    let again = crate::learn::reread(input).or_else(|| Some((rerun()?, String::new())));
+    let Some((filter, prog)) = again else {
         return;
     };
     let _ = crate::stats::append(
@@ -723,8 +752,10 @@ fn record_reread(input: &Value, cwd: &Path) {
             ms: None,
             kind: "reread".into(),
             ver: String::new(),
+            prog: prog.clone(),
         },
     );
+    crate::tune::review(cwd, &prog);
 }
 
 /// Short machine reason for `hk misses`.
@@ -755,19 +786,14 @@ fn miss_reason(command: &str, cwd: &Path, cfg: &Config) -> String {
     "empty".into()
 }
 
-fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
+/// The program with no filter, when that is why hk left the output alone.
+fn record_miss(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
     if !cfg.misses.enabled {
-        return;
+        return None;
     }
-    let Some(command) = input
-        .get("tool_input")
-        .and_then(|t| t.get("command"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
+    let command = input.get("tool_input")?.get("command")?.as_str()?;
     if command.contains(" run --filter ") {
-        return; // wrapped by hk: already counted by `hk run`
+        return None; // wrapped by hk: already counted by `hk run`
     }
     let resp = input.get("tool_response");
     let size = |k: &str| {
@@ -780,7 +806,7 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
         _ => size("stdout") + size("stderr"),
     };
     if raw < cfg.misses.min_chars {
-        return;
+        return None;
     }
     let reason = miss_reason(command, cwd, cfg);
     let program = shell::split_chain(command)
@@ -801,8 +827,10 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
             ms: None,
             kind: format!("miss:{reason}"),
             ver: String::new(),
+            prog: String::new(),
         },
     );
+    reason.strip_prefix("no-filter:").map(String::from)
 }
 
 /// SessionStart: plain-text repo map (Claude Code adds SessionStart stdout to context).

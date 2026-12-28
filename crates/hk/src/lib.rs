@@ -45,6 +45,7 @@ pub mod stats;
 pub mod text;
 pub mod tmpguard;
 pub mod trust;
+pub mod tune;
 pub mod usage;
 pub mod verify;
 pub mod whole;
