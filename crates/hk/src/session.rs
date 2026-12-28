@@ -185,8 +185,23 @@ pub fn note_run(session: &str, filter: &str, argv: &[String], now: u64) {
     write(&f, &(lines[from..].join("\n") + "\n"));
 }
 
+/// `path` inside the project, else from the home folder, else whole.
+fn short_path(path: &Path, root: &Path) -> String {
+    if let Ok(p) = path.strip_prefix(root) {
+        return p.display().to_string();
+    }
+    match crate::prune_sources::home_dir()
+        .and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf))
+    {
+        Some(p) => Path::new("~").join(p).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
 /// The lines to add after a compaction, or `None` when nothing was recorded.
-pub fn resume_note(session: &str, root: &Path) -> Option<String> {
+/// `listed`: the open requests are shown next to this note, so those are not
+/// repeated here.
+pub fn resume_note(session: &str, root: &Path, listed: bool) -> Option<String> {
     let mut out = String::new();
     let edits = std::fs::read_to_string(file(session, "edits")).unwrap_or_default();
     // Two edits of one file at once may both have noted it.
@@ -196,7 +211,7 @@ pub fn resume_note(session: &str, root: &Path) -> Option<String> {
         .filter(|l| once.insert(*l))
         .map(Path::new)
         .filter(|p| p.is_file())
-        .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string())
+        .map(|p| short_path(p, root))
         .collect();
     if !files.is_empty() {
         let shown: Vec<&str> = files.iter().take(MAX_FILES).map(String::as_str).collect();
@@ -221,10 +236,11 @@ pub fn resume_note(session: &str, root: &Path) -> Option<String> {
     }
     if let Ok(t) = std::fs::read_to_string(file(session, "prompts")) {
         // One that another program kept from Claude is not its to do yet.
-        let held: Vec<String> = crate::requests::held(session, root)
-            .iter()
-            .filter_map(|p| prompt_record(p))
-            .collect();
+        let mut skip = crate::requests::held(session, root);
+        if listed {
+            skip.extend(crate::requests::shown_whole(session, root));
+        }
+        let held: Vec<String> = skip.iter().filter_map(|p| prompt_record(p)).collect();
         let asked: Vec<&str> = t
             .lines()
             .filter(|l| !l.is_empty() && !held.iter().any(|h| h == l))

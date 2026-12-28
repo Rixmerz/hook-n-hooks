@@ -15,7 +15,7 @@ use std::path::Path;
 /// Claude Code's default `BASH_MAX_OUTPUT_LENGTH`.
 pub const BASH_OUTPUT_CAP: usize = 30_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Record {
     pub ts: u64,
     pub session: String,
@@ -31,12 +31,52 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
     /// Empty for an `hk run`; `miss:<reason>` for a Bash output hk did not
-    /// wrap (see `hk misses`), `mcp` for a compacted MCP result.
+    /// wrap (see `hk misses`), `mcp` for a compacted MCP result, `bash` for a
+    /// Bash output shortened after it ran.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// The hk that wrote an `mcp` record. Without it, a screenshot's data may
+    /// have been counted as text (see [`Record::counts_an_image`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ver: String,
+}
+
+/// Append a record from a PostToolUse hook, which has the hook's `input`.
+pub fn note_hook(input: &serde_json::Value, filter: &str, kind: &str, raw: usize, out: usize) {
+    let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let rec = Record {
+        ts: crate::paths::now(),
+        session: text("session_id").to_string(),
+        filter: filter.to_string(),
+        raw,
+        out,
+        project: crate::paths::project_root(Path::new(text("cwd")))
+            .display()
+            .to_string(),
+        kind: kind.to_string(),
+        ver: env!("CARGO_PKG_VERSION").to_string(),
+        ..Record::default()
+    };
+    let _ = append(&crate::paths::stats_file(), &rec);
 }
 
 impl Record {
+    /// Before 1.20 hk counted, and cut, the data of a screenshot as if it were
+    /// text. A picture costs a fixed, small number of tokens, so what those
+    /// records say was saved never was.
+    pub fn counts_an_image(&self) -> bool {
+        self.kind == "mcp"
+            && self.ver.is_empty()
+            && ["__computer", "browser_batch", "screenshot"]
+                .iter()
+                .any(|t| self.filter.contains(t))
+    }
+
+    /// A run whose output hk had a hand in: neither a miss nor a re-read.
+    pub fn is_run(&self) -> bool {
+        !is_miss(self) && self.kind != "reread" && !self.counts_an_image()
+    }
+
     pub fn saved_chars(&self) -> usize {
         self.raw.min(BASH_OUTPUT_CAP).saturating_sub(self.out)
     }
@@ -191,7 +231,7 @@ pub fn report(records: &[Record], session: Option<&str>) -> String {
 pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
     let recs: Vec<&Record> = records
         .iter()
-        .filter(|r| scope.keep(r) && !is_miss(r))
+        .filter(|r| scope.keep(r) && r.is_run())
         .collect();
     if recs.is_empty() {
         return "hk: no stats recorded yet".to_string();
@@ -232,6 +272,32 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
         out.push(format!(
             "  net of {} tokens lost where the wrapped output was longer than the raw one",
             tokens(total.lost)
+        ));
+    }
+    if total.raw > 0 && total.out < total.raw {
+        out.push(format!(
+            "  {}% shorter: a share of the output hk shortened or tried to, not of all your tokens",
+            (total.raw - total.out) * 100 / total.raw
+        ));
+    }
+    let missed: usize = records
+        .iter()
+        .filter(|r| scope.keep(r) && is_miss(r))
+        .map(|r| r.raw.min(BASH_OUTPUT_CAP))
+        .sum();
+    if missed > 0 {
+        out.push(format!(
+            "  another {} tokens of large Bash outputs went through untouched (`hk misses`)",
+            tokens(missed)
+        ));
+    }
+    let images = records
+        .iter()
+        .filter(|r| scope.keep(r) && r.counts_an_image())
+        .count();
+    if images > 0 {
+        out.push(format!(
+            "  {images} browser result(s) from before 1.23 left out: hk may have counted a screenshot as text"
         ));
     }
     out.push(String::new());
@@ -290,7 +356,7 @@ fn shorten(s: &str, n: usize) -> String {
 pub fn report_json(records: &[Record], scope: &Scope) -> serde_json::Value {
     let mut by: BTreeMap<&str, BTreeMap<String, Agg>> = BTreeMap::new();
     let mut total = Agg::default();
-    for r in records.iter().filter(|r| scope.keep(r) && !is_miss(r)) {
+    for r in records.iter().filter(|r| scope.keep(r) && r.is_run()) {
         total.add(r);
         by.entry("filters")
             .or_default()
@@ -376,9 +442,7 @@ mod tests {
             raw,
             out,
             project: String::new(),
-            exit: None,
-            ms: None,
-            kind: String::new(),
+            ..Record::default()
         }
     }
 
@@ -401,6 +465,36 @@ mod tests {
         let j = report_json(&rs, &Scope::default());
         assert_eq!(j["total"]["tokens_lost"], 115);
         assert_eq!(j["total"]["tokens_saved"], -15);
+    }
+
+    #[test]
+    fn old_screenshots_and_rereads_are_no_savings() {
+        let shot = |ver: &str| Record {
+            kind: "mcp".into(),
+            ver: ver.into(),
+            ..rec("a", "mcp__claude-in-chrome__computer", 28_000, 4_000)
+        };
+        let reread = Record {
+            kind: "reread".into(),
+            ..rec("a", "pytest", 0, 0)
+        };
+        let rs = vec![rec("a", "pytest", 4000, 1000), shot(""), reread];
+        let r = report(&rs, None);
+        assert!(
+            r.starts_with("Estimated tokens saved: 750 over 1 run(s)"),
+            "{r}"
+        );
+        assert!(
+            r.contains("75% shorter") && r.contains("1 browser result(s)"),
+            "{r}"
+        );
+        assert_eq!(report_json(&rs, &Scope::default())["total"]["runs"], 1);
+        // Counted right since: its text is text.
+        let r = report(&[shot("1.23.0")], None);
+        assert!(
+            r.starts_with("Estimated tokens saved: 6000 over 1 run(s)"),
+            "{r}"
+        );
     }
 
     #[test]

@@ -249,6 +249,15 @@ unwrapped. `--disallowedTools` and the `deny` and `ask` rules in `--settings` ar
 read from the process that started the hook, and such a command is never
 rewritten.
 
+## Very long lines
+
+Most of what no filter owns is source the agent asked to read (`cat`, `sed -n`)
+and is left alone: hiding lines of it only makes the agent read it again. A line
+over `limits.bash_line_chars` (2,000) characters is minified code or one-line
+JSON, whatever command printed it. A PostToolUse hook keeps its two ends and
+saves the whole output to a log whose path is the last line. `# hk:raw` in the
+command, or reading that log, shows it whole.
+
 ## MCP results
 
 Large MCP tool results (over 8,000 characters of JSON by default) are
@@ -638,6 +647,7 @@ install = false
 [limits]
 generic_max_lines = 80   # generic filter: truncate above this many lines
 line_chars = 4000        # any filter: a longer line keeps its two ends
+bash_line_chars = 2000   # the same for a Bash output no filter owns; 0 = off
 diff_lines = 300         # git diff/show: whole up to this long, then shared among the files
 head = 30
 tail = 30
@@ -731,8 +741,9 @@ GitHub workflows); and a 2-level tree. Dot directories that the root
 `.gitignore` lists (tool state) and SQLite or lock side files are left out,
 and `src/`, `tests/` and friends list up to 40 entries. A folder that only
 groups repositories gets one line per repository instead: branch, stack, test
-and build commands. After a compaction only the short version (git, stack, CI)
-is injected, followed by what hk saw the session do and the summary may have
+and build commands. A resumed or forked session, which still holds the map it
+started with, gets the short version (git, stack, CI). So does a compacted one,
+followed by what hk saw the session do and the summary may have
 lost: the files it edited, how its last test run ended, with its log, and what
 the user asked (the last 8 prompts, each cut to 600 characters, secrets masked;
 slash commands and prompts under 4 characters are skipped). They are kept
@@ -747,14 +758,34 @@ its own commit rules turns the line off with `[commits] intent = false`.
 
 ```
 $ hk stats
+Of everything Claude Code spent (4640 calls, tokens weighted by price), hk saved:
+  shorter outputs                  +0.6%
+  hk's own messages                -0.2%
+  compactions it asked for (27)   +16.7%  at most: as if none had been run without hk
+  total                           +17.1%
+
 Estimated tokens saved: 218 over 2 run(s) (1248 -> 376 chars, tokens = chars/4)
+  69% shorter: a share of the output hk shortened or tried to, not of all your tokens
 
 filter             runs tokens saved
 cargo_test            1          145
 pytest                1           72
 ```
 
-`hk stats` breaks the savings down per filter, project and session;
+The first block is the one that says what hk is worth. It reads the transcripts
+of the period (subagents included) and weighs tokens by the published price
+ratios (cache read 0.1x, cache write 1.25x, output 5x). A cut output counts
+once when it would have been written and again on every later call that would
+have read it, until the next compaction; what hk itself puts in the context
+costs the same way. The compactions are those the agent asked for through hk's
+`compact` tool, compared with a context that grows until its window is full:
+a ceiling, since some of them would have been run by hand. Expect a few seconds
+for a month of heavy use; `--quick` skips it.
+
+The percentage in the second block is of the outputs hk handled only. It is
+much larger, and says nothing about the bill.
+
+`hk stats` then breaks the savings down per filter, project and session;
 `--project NAME`, `--session ID` and `--json` narrow or reshape it, and
 `--since` keeps only runs from a date (`2026-12-01`, midnight UTC) or a
 duration back from now (`30m`, `12h`, `7d`, `2w`). MCP results count under
@@ -1022,19 +1053,21 @@ hk keeps every request you make, per project, until it is closed:
   hazlo", "dale gracias", "2"), a reply of one or two words (or a question of up
   to four) when Claude's last message ends by asking something, and text the harness or an agent submits
   (task notifications, system reminders, command echoes).
-- **SessionStart** (startup, resume, compact, clear) lists the project's open
-  requests from the last `stale_days` days (7 by default) and this session's,
-  oldest first, 15 at most plus how many more, with how to close them. Older
-  open requests are not listed one by one: a single line says how many there
-  are, that `hk requests list` shows them, and how to close them in bulk. A
-  project that collects requests from many sessions and topics no longer pays
-  for all of them in every session.
+- **SessionStart** (startup, resume, compact, clear) lists this session's open
+  requests, oldest first, 15 at most plus how many more, with how to close
+  them. Those of the project's other sessions are only counted, in one line
+  that says how to see them, so that one session does not take up another's
+  work. `others = "list"` lists the ones younger than `stale_days` too, each
+  marked as another session's.
 - **Stop** shows a one-line reminder of this session's open requests
   (`systemMessage`, never blocking), only when that list changed since the
   last reminder.
 
 ```sh
-hk requests                          # open requests (list --all for every one)
+hk requests                          # the project's open requests, by session (list --all: closed too)
+hk requests list --mine              # this session's only
+hk requests list --session 1f2e      # one session's (the start of its id is enough)
+hk requests list --global            # every project's
 hk requests show 3                   # one request, whole
 hk requests done 3 --evidence 1a2b3c # closing needs a commit, a URL or text
 hk requests drop 4 --reason "not needed after #3"
@@ -1056,7 +1089,8 @@ folder's project, as a terminal outside Claude Code does.
 ```toml
 [requests]
 enabled = true     # false: no ledger, no notes
-stale_days = 7     # SessionStart lists only open requests younger than this; 0 lists all
+others = "count"   # other sessions' requests at SessionStart: "count" or "list"
+stale_days = 7     # with "list", only those younger than this; 0 lists all
 ```
 
 ## Prune what a project never calls

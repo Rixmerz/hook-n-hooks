@@ -352,8 +352,18 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => post_edit(input, tool, &cwd, &cfg),
         "Bash" => {
             record_reread(input, &cwd);
-            record_miss(input, &cwd, &cfg);
-            post_shell(input, &cwd, &cfg)
+            let shown = crate::bash_out::shorten(input, &cfg);
+            if shown.is_none() {
+                record_miss(input, &cwd, &cfg);
+            }
+            let notes = post_shell(input, &cwd, &cfg);
+            let Some(shown) = shown else {
+                return notes;
+            };
+            let mut out = notes
+                .unwrap_or_else(|| json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}}));
+            out["hookSpecificOutput"]["updatedToolOutput"] = shown;
+            Some(out)
         }
         "Read" => {
             record_reread(input, &cwd);
@@ -531,7 +541,8 @@ pub fn note_prompt(input: &Value) {
                 .and_then(|t| crate::compact::tail(Path::new(t)))
                 .is_some_and(|tail| crate::requests::is_answer(p, &tail));
             if !answer {
-                crate::requests::record(&ledger, &session, p, crate::paths::now());
+                let root = crate::requests::session_root(&session, &cwd);
+                crate::requests::record_in(&ledger, &session, p, crate::paths::now(), Some(&root));
             }
         }
     }
@@ -711,6 +722,7 @@ fn record_reread(input: &Value, cwd: &Path) {
             exit: None,
             ms: None,
             kind: "reread".into(),
+            ver: String::new(),
         },
     );
 }
@@ -788,6 +800,7 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) {
             exit: None,
             ms: None,
             kind: format!("miss:{reason}"),
+            ver: String::new(),
         },
     );
 }
@@ -849,7 +862,7 @@ pub fn session_start(input: &Value) -> Option<String> {
             &ledger,
             &session_of(input),
             crate::paths::now(),
-            cfg.requests.stale_days,
+            &cfg.requests,
         ) {
             notes.push_str(&n);
         }
@@ -861,12 +874,15 @@ pub fn session_start(input: &Value) -> Option<String> {
         notes.push_str(&n);
         notes.push('\n');
     }
-    let short = input.get("source").and_then(Value::as_str) == Some("compact");
-    if short {
+    let source = input.get("source").and_then(Value::as_str);
+    let compacted = source == Some("compact");
+    // A resumed or forked session still has the map it started with.
+    let short = compacted || matches!(source, Some("resume" | "fork"));
+    if compacted {
         crate::rules::forget(&session_of(input));
     }
     // What the agent asked to keep before this compaction, once.
-    let handoff = if short {
+    let handoff = if compacted {
         crate::compact::session_start(&session_of(input), &cfg, crate::paths::now())
             .unwrap_or_default()
     } else {
@@ -877,9 +893,10 @@ pub fn session_start(input: &Value) -> Option<String> {
         return (!notes.is_empty()).then_some(notes);
     }
     let root = crate::paths::project_root(&cwd);
-    if short {
+    if compacted {
         // The summary may have lost what the session did; hk saw it go by.
-        if let Some(n) = crate::session::resume_note(&session_of(input), &root) {
+        let listed = cfg.requests.enabled;
+        if let Some(n) = crate::session::resume_note(&session_of(input), &root, listed) {
             notes.push_str(&n);
         }
         notes.push_str(&handoff);
@@ -887,7 +904,8 @@ pub fn session_start(input: &Value) -> Option<String> {
         crate::session::prune();
     }
     let mut map = crate::repomap::render_with(&cwd, short);
-    if cfg.commits.intent && root.join(".git").exists() {
+    let told = short && !compacted;
+    if cfg.commits.intent && !told && root.join(".git").exists() {
         map.push_str(crate::repomap::COMMIT_INTENT);
     }
     Some(map + &notes)

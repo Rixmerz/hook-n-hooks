@@ -49,8 +49,9 @@ pub fn render(root: &Path) -> String {
     render_with(root, false)
 }
 
-/// `short`: after a compaction, the summary already carries the context; the
-/// stack and git lines are enough.
+/// `short`: after a compaction the summary already carries the context, and a
+/// resumed session still holds the map it started with; the stack and git
+/// lines are enough.
 pub fn render_with(root: &Path, short: bool) -> String {
     let mut out = String::from("[hk] repo map\n");
     if let Some(g) = git_line(root) {
@@ -59,6 +60,13 @@ pub fn render_with(root: &Path, short: bool) -> String {
     let stacks = crate::stack::detect(root);
     if stacks.is_empty() {
         let repos = sub_repos(root);
+        if repos.len() >= 2 && short {
+            out.push_str(&format!(
+                "folder with {} repositories (not a repo itself; `hk map` lists them)\n",
+                repos.len()
+            ));
+            return cap(out);
+        }
         if repos.len() >= 2 {
             out.push_str(&format!(
                 "folder with {} repositories (not a repo itself):\n",

@@ -59,11 +59,11 @@ const WARM_MARGIN_S: u64 = 30;
 /// What a request costs relative to one input token at the full input price
 /// (the published ratios, the same for every model; hk keeps no price list and
 /// never states a dollar figure): a cache read, a cache write, an output token.
-const READ_W: f64 = 0.1;
-const WRITE_W: f64 = 1.25;
-const OUT_W: f64 = 5.0;
+pub(crate) const READ_W: f64 = 0.1;
+pub(crate) const WRITE_W: f64 = 1.25;
+pub(crate) const OUT_W: f64 = 5.0;
 /// Assumed size of the summary the compaction writes, in output tokens.
-const SUMMARY_OUT: f64 = 3_000.0;
+pub(crate) const SUMMARY_OUT: f64 = 3_000.0;
 /// Assumed size of the context right after a compaction (the summary, the
 /// system prompt and the kept messages), in tokens.
 const AFTER_TOKENS: u64 = 20_000;
@@ -737,7 +737,7 @@ pub fn ask(input: &Value, session: &str, cfg: &Config, tree: Tree, now: u64) -> 
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fff]Z` (or `+00:00`) as unix seconds.
-fn parse_iso(s: &str) -> Option<u64> {
+pub(crate) fn parse_iso(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b' ') {
         return None;

@@ -347,6 +347,7 @@ mod tests {
             exit: Some(0),
             ms: None,
             kind: String::new(),
+            ver: String::new(),
         }
     }
 

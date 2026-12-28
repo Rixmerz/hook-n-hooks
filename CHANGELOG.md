@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-28
+
+### Added
+
+- `hk stats` starts with what hk saved of everything that was spent, read from the transcripts: the shortened outputs, less what hk's own messages cost, plus the compactions the agent asked for. The percentage it showed was easy to take for a share of the whole bill. `--quick` skips it; `--json` has it under `whole`.
+- `hk requests list` takes `--mine`, `--session ID` and `--global` (every project), and groups what it lists by session.
+- A line over 2,000 characters in a Bash output that no filter owns (minified code, one-line JSON) keeps its two ends, and the whole output goes to a log. `limits.bash_line_chars` sets the length; 0 turns it off.
+
+### Changed
+
+- The start of a session lists only that session's open requests, and says in one line how many the project's other sessions have. One session took another's requests for its own. `[requests] others = "list"` brings them back.
+- A resumed or forked session is not given the tree and the commit line it already has. After a compaction, open requests are listed once instead of twice, and a folder of repositories is one line.
+
+### Fixed
+
+- `hk stats` leaves out the browser results recorded before 1.23. Until 1.20 the data of a screenshot was counted as text saved, which was most of the total on a machine that uses the browser.
+- `hk stats` no longer counts re-reads of a log as runs.
+
 ## [1.22.1] - 2026-12-28
 
 ### Added

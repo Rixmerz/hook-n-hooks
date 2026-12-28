@@ -11,8 +11,10 @@ Usage:
       path last, for output that goes through `| tail` or `| head`.
   hk hook <pre-tool-use|post-tool-use|session-start|user-prompt-submit|stop>
       Hook entry points (read the hook JSON on stdin).
-  hk stats [--session ID] [--project NAME] [--since DATE|DURATION] [--json]
-      Estimated tokens saved, per filter, project and session (local only).
+  hk stats [--session ID] [--project NAME] [--since DATE|DURATION] [--quick]
+           [--json]
+      What hk saved of all the tokens spent, read from the transcripts
+      (--quick skips that), then per filter, project and session (local only).
       --since keeps runs from YYYY-MM-DD (UTC) or the last 30m, 12h, 7d, 2w.
   hk misses [--session ID] [--project NAME]
       Large Bash outputs hk did not wrap, grouped by reason.
@@ -96,7 +98,7 @@ Usage:
       home directory that nobody opened for N days (default 30), and the
       projects in use whose caches are over [disk_clean] warn_gib. Lists
       them; only --apply deletes. Never needs root.
-  hk requests [list [--all] | show <id> | done <id> --evidence TEXT |
+  hk requests [list [--all] [--mine | --session ID | --global] | show <id> | done <id> --evidence TEXT |
               drop <id> --reason TEXT] [--here] [--json]
       The request ledger of the project this session started in (--here,
       or outside a session: the current one): every request the user made,
@@ -213,9 +215,20 @@ fn main() {
                 since,
             };
             let recs = stats::load(&hk::paths::stats_file());
+            let quick = args.iter().any(|a| a == "--quick");
+            let whole = (!quick)
+                .then(|| hk::whole::measure(&recs, &scope))
+                .flatten();
             if args.iter().any(|a| a == "--json") {
-                println!("{}", stats::report_json(&recs, &scope));
+                let mut v = stats::report_json(&recs, &scope);
+                if let Some(w) = whole {
+                    v["whole"] = w.json();
+                }
+                println!("{v}");
             } else {
+                if let Some(w) = whole {
+                    println!("{}\n", w.render());
+                }
                 println!("{}", stats::report_scoped(&recs, &scope));
             }
             0

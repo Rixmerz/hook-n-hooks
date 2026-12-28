@@ -545,8 +545,15 @@ fn a_prompt_another_program_holds_is_not_shown_to_claude() {
         let input = serde_json::json!({"session_id": session, "cwd": repo, "source": source});
         hook_in(&repo, "session-start", input)
     };
-    for note in [told("v", "compact"), told("other", "startup")] {
-        assert!(note.contains("add the login test"), "{note}");
+    let (mine, others) = (told("v", "compact"), told("other", "startup"));
+    assert!(mine.contains("add the login test"), "{mine}");
+    // Another session is told how many there are, the held ones left out.
+    assert!(
+        others.contains("[hk] 1 open request(s) from other"),
+        "{others}"
+    );
+    assert!(!others.contains("add the login test"), "{others}");
+    for note in [mine, others] {
         assert!(!note.contains("old tables"), "{note}");
         assert!(!note.contains("rename the module"), "{note}");
     }
@@ -1361,6 +1368,19 @@ fn compaction_gets_back_what_the_user_asked() {
     };
     let fresh = start("startup");
     assert!(!fresh.contains("what the user asked"), "{fresh}");
+    // Open requests are listed already: they are not said twice.
+    let after = start("compact");
+    assert!(!after.contains("what the user asked"), "{after}");
+    assert_eq!(after.matches("add a retry to the uploader").count(), 1);
+    assert_eq!(after.matches("now write the docs").count(), 1);
+    // Closed ones are only in what was asked.
+    for id in ["1", "2"] {
+        let (code, out, _) = hk_in(
+            &repo,
+            &["requests", "done", id, "--evidence", "x", "--here"],
+        );
+        assert_eq!(code, 0, "{out}");
+    }
     let after = start("compact");
     assert!(
         after.contains("[hk] what the user asked in this session (verbatim, cut):"),
@@ -2442,20 +2462,38 @@ fn requests_are_recorded_shown_and_closed() {
 
     let start = hook("session-start", &ev("s2", ""));
     assert!(
-        start.contains("open requests in this project (2, oldest first)"),
+        start.contains("[hk] 2 open request(s) from other sessions of this project"),
         "{start}"
     );
+    assert!(!start.contains("add an export button"), "{start}");
+    let start = hook("session-start", &ev("s1", ""));
     assert!(
-        start.contains("#1 (") && start.contains(") add an export button"),
+        start.contains("open requests in this session (2, oldest first)")
+            && start.contains(") add an export button"),
         "{start}"
     );
-    assert!(!start.contains("this session"), "{start}");
+    std::fs::create_dir_all(base.join("other/.git")).unwrap();
+    let elsewhere = serde_json::json!({"session_id": "s3", "cwd": base.join("other"),
+        "prompt": "translate the menu"});
+    hook("user-prompt-submit", &elsewhere.to_string());
 
     let req = |args: &[&str]| {
         let mut a = vec!["requests"];
         a.extend_from_slice(args);
         hk_ledger(&repo.join("sub"), &data, &a, "")
     };
+    assert!(!req(&["list"]).contains("translate the menu"));
+    let all = req(&["list", "--global"]);
+    assert!(
+        all.contains(&format!(
+            "{} (1)\nsession s3:\n#1 ",
+            base.join("other").display()
+        )) && all.contains("add an export button"),
+        "{all}"
+    );
+    let all: serde_json::Value = serde_json::from_str(&req(&["--global", "--json"])).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert!(req(&["done", "1", "--global"]).contains("--global only lists"));
     assert!(req(&["done", "1"]).contains("needs --evidence"));
     assert_eq!(req(&["done", "1", "--evidence", "abc1234"]), "#1 done\n");
     assert_eq!(
@@ -2909,4 +2947,123 @@ fn the_daily_disk_clean_runs_only_when_the_user_turned_it_on() {
     assert!(!start().contains("disk clean: deleted"));
     assert_eq!(std::fs::read_to_string(&state).unwrap(), first);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_bash_output_with_a_huge_line_is_cut_and_kept_in_a_log() {
+    let base = data_dir("long-lines");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let whole = format!("first\nconst a=\"{}END\";\nlast", "x y".repeat(3_000));
+    let ev = |command: &str| {
+        serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": whole, "stderr": "warn", "interrupted": false, "isImage": false}})
+        .to_string()
+    };
+    let hook = |command: &str| hk_ledger(&repo, &data, &["hook", "post-tool-use"], &ev(command));
+    let out: serde_json::Value = serde_json::from_str(&hook("cat dist/app.js")).unwrap();
+    let new = &out["hookSpecificOutput"]["updatedToolOutput"];
+    // The rest of the output keeps its shape, or Claude Code ignores it.
+    assert_eq!(new["stderr"], "warn");
+    assert_eq!(new["isImage"], false);
+    let text = new["stdout"].as_str().unwrap();
+    assert!(
+        text.starts_with("first\nconst a=") && text.contains("END\";\nlast\n[hk]"),
+        "{text}"
+    );
+    assert!(text.len() < 2_500, "{}", text.len());
+    let log = text.rsplit("full output: ").next().unwrap();
+    assert!(std::fs::read_to_string(log).unwrap().contains(&whole));
+    // Reading that log, to see what was cut, shows it whole and is noted.
+    assert_eq!(hook(&format!("cat {log}")), "");
+    let stats = std::fs::read_to_string(data.join("stats.jsonl")).unwrap();
+    let kinds: Vec<String> = stats
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        kinds[..2],
+        ["bash", "reread"],
+        "a cut output is no miss: {stats}"
+    );
+}
+
+#[test]
+fn a_resumed_session_is_not_told_again_what_it_still_has() {
+    let base = data_dir("resumed");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let hook = |e: &str, source: &str| {
+        let ev = serde_json::json!({"session_id": "s", "cwd": repo, "source": source,
+            "prompt": "add an export button"});
+        hk_ledger(&repo, &data, &["hook", e], &ev.to_string())
+    };
+    let first = hook("session-start", "startup");
+    assert!(
+        first.contains("tree (2 levels)") && first.contains("commits: one per"),
+        "{first}"
+    );
+    hook("user-prompt-submit", "");
+    for source in ["resume", "fork"] {
+        let n = hook("session-start", source);
+        assert!(
+            n.contains("repo map") && n.contains("add an export button"),
+            "{n}"
+        );
+        assert!(
+            !n.contains("tree (2 levels)") && !n.contains("commits: one per"),
+            "{n}"
+        );
+    }
+    // After a compaction the open request is listed once, not twice.
+    let n = hook("session-start", "compact");
+    assert_eq!(n.matches("add an export button").count(), 1, "{n}");
+    assert!(n.contains("commits: one per"), "{n}");
+}
+
+#[test]
+fn stats_puts_the_savings_next_to_all_that_was_spent() {
+    let base = data_dir("whole");
+    let (repo, data) = (base.join("repo"), base.join("data"));
+    let transcripts = base.join("claude/projects/-repo");
+    for d in [&repo, &data, &transcripts] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        data.join("stats.jsonl"),
+        "{\"ts\":100,\"session\":\"s\",\"filter\":\"pytest\",\"raw\":4400,\"out\":400}\n",
+    )
+    .unwrap();
+    let lines = [
+        serde_json::json!({"type": "user", "timestamp": "1970-01-01T00:01:40.000Z",
+            "message": {"content": [{"type": "tool_result", "content": "x"}]}}),
+        serde_json::json!({"type": "assistant", "timestamp": "1970-01-01T00:01:45.000Z",
+            "message": {"id": "m", "usage": {"input_tokens": 98_750, "output_tokens": 0}}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(transcripts.join("s.jsonl"), text).unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_hk"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HK_DATA_DIR", &data)
+            .env("CLAUDE_CONFIG_DIR", base.join("claude"))
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    // 1,000 tokens never written, at 1.25 each, of the 100,000 it would have been.
+    let v: serde_json::Value = serde_json::from_str(&run(&["stats", "--json"])).unwrap();
+    assert_eq!(v["whole"]["total_percent"], 1.25, "{v}");
+    assert_eq!(v["total"]["tokens_saved"], 1_000);
+    assert!(run(&["stats"]).starts_with("Of everything Claude Code spent (1 calls"));
+    assert!(run(&["stats", "--quick"]).starts_with("Estimated tokens saved: 1000"));
 }
