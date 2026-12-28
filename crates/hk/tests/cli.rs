@@ -1202,6 +1202,9 @@ fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> Str
         .env("HK_DATA_DIR", repo.parent().unwrap().join("data"))
         .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
+        // Set when these tests run from a Claude Code hook (hk's own Stop
+        // check): it names another project, whose rules would be read.
+        .env_remove("CLAUDE_PROJECT_DIR")
         // The temp-dir guard prints live free disk space, which changes between two
         // calls on a nearly full disk; keep it out of compared hook output.
         .env("CLAUDE_CODE_TMPDIR", "/nonexistent/claude-tmp")
