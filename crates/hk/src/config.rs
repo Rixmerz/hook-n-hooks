@@ -31,6 +31,9 @@ pub struct Config {
     /// SessionStart: mention a home file system 90% full or more (see
     /// [`crate::disk`]).
     pub disk_guard: Toggle,
+    /// Delete the caches of idle projects, once a day (see
+    /// [`crate::disk_clean`]). Read from the user's file only.
+    pub disk_clean: DiskClean,
     /// Keep every request the user makes in a per-project ledger, and show
     /// the open ones at SessionStart and Stop (see [`crate::requests`]).
     pub requests: Requests,
@@ -44,6 +47,33 @@ pub struct Config {
     /// Hand Claude the path-scoped rules of a file it edited through the
     /// shell (see [`crate::rules`]).
     pub rules: Toggle,
+}
+
+/// Daily clean of the caches of projects nobody opens (see
+/// [`crate::disk_clean`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DiskClean {
+    /// Off by default: it deletes files.
+    pub enabled: bool,
+    /// A project unused for this many days loses its caches.
+    pub idle_days: u64,
+    /// A project in use with this many GiB of caches is named, never
+    /// cleaned; 0 names none.
+    pub warn_gib: u64,
+    /// Folders never looked at (absolute, or `~/...`).
+    pub exclude: Vec<String>,
+}
+
+impl Default for DiskClean {
+    fn default() -> Self {
+        DiskClean {
+            enabled: false,
+            idle_days: 30,
+            warn_gib: 10,
+            exclude: Vec::new(),
+        }
+    }
 }
 
 /// PostToolUse formatting of touched files.
@@ -417,6 +447,7 @@ impl Default for Config {
             suggest: Toggle { enabled: true },
             tmp_guard: Toggle { enabled: true },
             disk_guard: Toggle { enabled: true },
+            disk_clean: DiskClean::default(),
             requests: Requests::default(),
             rewrite: Rewrite::default(),
             mcp: Mcp::default(),
@@ -488,7 +519,7 @@ impl Config {
 
     fn load_from(dir: &Path, commands: bool) -> Config {
         let mut merged = toml::Table::new();
-        let mut read = |p: &Path, keep: bool| {
+        let mut read = |p: &Path, keep: bool, user: bool| {
             let Ok(s) = std::fs::read_to_string(p) else {
                 return;
             };
@@ -496,6 +527,9 @@ impl Config {
                 Ok(mut t) => {
                     if !keep {
                         drop_strangers(&mut t);
+                    }
+                    if !user {
+                        t.remove(USER_ONLY);
                     }
                     merge(&mut merged, t)
                 }
@@ -506,10 +540,10 @@ impl Config {
             }
         };
         if let Some(user) = crate::paths::user_config() {
-            read(&user, true);
+            read(&user, true, true);
         }
         if let Some(p) = Self::project_file(dir) {
-            read(&p, commands);
+            read(&p, commands, false);
         }
         match toml::Value::Table(merged).try_into() {
             Ok(c) => c,
@@ -525,6 +559,18 @@ impl Config {
     /// line per file. Serde skips them, so a typo (`command` for `commands`)
     /// would leave a setting off without a word.
     pub fn unknown_keys(dir: &Path) -> Vec<String> {
+        let misplaced = Self::project_file(dir).filter(|p| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|s| s.parse::<toml::Table>().ok())
+                .is_some_and(|t| t.contains_key(USER_ONLY))
+        });
+        let misplaced = misplaced.map(|p| {
+            format!(
+                "{}: `{USER_ONLY}` belongs in the user's hk.toml",
+                p.display()
+            )
+        });
         [crate::paths::user_config(), Self::project_file(dir)]
             .into_iter()
             .flatten()
@@ -536,6 +582,7 @@ impl Config {
                 let keys = keys.join("`, `");
                 (!keys.is_empty()).then(|| format!("{}: hk has no setting `{keys}`", p.display()))
             })
+            .chain(misplaced)
             .collect()
     }
 
@@ -584,6 +631,9 @@ impl Config {
         self.filters.get(name).copied().unwrap_or(true)
     }
 }
+
+/// A section no project's file may set: it deletes files of other projects.
+const USER_ONLY: &str = "disk_clean";
 
 /// Take what a stranger may not decide out of a project's config: the command
 /// lines, and whether the check runs at all. True when it had any.

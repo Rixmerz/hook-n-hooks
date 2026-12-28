@@ -907,6 +907,42 @@ pip and others) plus well-known package caches that may not tag themselves
 (npm, pnpm, Gradle, Cargo registry, Go, Playwright, pacman). Neither deletes
 anything. Turn the notice off with `[disk_guard] enabled = false`.
 
+### Clean the caches of idle projects
+
+`hk disk clean [--days N]` lists the caches of the projects under your home
+directory that nobody opened for N days (default 30): Cargo's `target`,
+`node_modules` and `.next`. `--apply` deletes them. The next build or install
+brings them back.
+
+A project counts as opened when one of its files, its git `HEAD`, a Claude
+Code session in it, or the first level of its caches changed. Its caches are
+also kept, and the reason is printed, when:
+
+- a program is running in it (seen on Linux only), a command on `PATH` links
+  into the cache, or a user service, launcher, shell or Claude Code setting
+  names the project;
+- git tracks files in the cache, or does not answer;
+- part of the project cannot be read.
+
+Not looked at: a `node_modules` without a lockfile, Python environments (they
+may hold packages no file lists), hidden folders of the home directory, and
+the caches shared by all projects (uv, pnpm, pacman; see `hk disk`). A cron
+job or system-wide service that uses a project is not seen: add its folder to
+`exclude`. Sizes are upper bounds, since pnpm and Cargo share files by links.
+
+To do it once a day, in the background when a session starts, turn it on in
+your own `~/.config/hk/hk.toml`; a project's file cannot:
+
+```toml
+[disk_clean]
+enabled = true           # default false
+idle_days = 30
+warn_gib = 10            # name a project in use over this size, at most weekly; 0 = never
+exclude = ["~/work/kiosk"]
+```
+
+The next session says what was deleted. It never needs root.
+
 ## Run only the tests a change touches
 
 `hk affected [DIR]` prints the narrowest test commands for the files changed
