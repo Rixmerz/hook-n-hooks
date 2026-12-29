@@ -413,8 +413,11 @@ pub(crate) fn is_test_file(p: &Path) -> bool {
         || s.ends_with("_spec")
 }
 
-/// All files under `root` (skipping vendored folders), by extension.
+/// All files under `root` (skipping vendored folders and what git ignores), by
+/// extension. An ignored folder can hold copies of the project's tests, such as
+/// the saved output of a tool, and those say nothing about the change.
 fn source_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let ignored = crate::base::ignored(root);
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -423,6 +426,9 @@ fn source_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
         };
         for e in rd.flatten() {
             let p = e.path();
+            if ignored.contains(&p) {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
                 let skip = name.starts_with('.')
@@ -1265,6 +1271,31 @@ mod tests {
             std::fs::write(p, "").unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn tests_in_a_folder_git_ignores_are_not_picked() {
+        let d = project("ignored", &["billing.py"]);
+        for t in [
+            "tests/test_billing.py",
+            "runs/one/tests/test_billing.py",
+            "test_billing_local.py",
+        ] {
+            let p = d.join(t);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "from billing import x").unwrap();
+        }
+        std::fs::write(d.join(".gitignore"), "/runs/\n*_local.py\n").unwrap();
+        let picked = || tests_by_name(&[d.join("billing.py")], &d, &["py"]);
+        assert_eq!(picked().len(), 3, "without a repository nothing is ignored");
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        assert_eq!(picked(), vec![d.join("tests/test_billing.py")]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

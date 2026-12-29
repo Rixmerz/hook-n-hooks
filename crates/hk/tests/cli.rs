@@ -1212,6 +1212,8 @@ fn hook_in(repo: &std::path::Path, event: &str, input: serde_json::Value) -> Str
         // Set when these tests run from a Claude Code hook (hk's own Stop
         // check): it names another project, whose rules would be read.
         .env_remove("CLAUDE_PROJECT_DIR")
+        // Set in the sessions Relay opens: it turns the offers into notes.
+        .env_remove("HK_COMPACT_MODE")
         // The temp-dir guard prints live free disk space, which changes between two
         // calls on a nearly full disk; keep it out of compared hook output.
         .env("CLAUDE_CODE_TMPDIR", "/nonexistent/claude-tmp")
@@ -1862,6 +1864,7 @@ fn hk_in(repo: &std::path::Path, args: &[&str]) -> (i32, String, String) {
         .env("CLAUDE_CONFIG_DIR", repo.parent().unwrap().join("claude"))
         .env("HK_CONFIG", "/nonexistent/hk.toml")
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("HK_COMPACT_MODE")
         .output()
         .unwrap();
     (
@@ -2305,6 +2308,7 @@ fn hk_as(
         .env("HK_CONFIG", data.join("hk.toml"))
         .env("CLAUDE_CODE_SESSION_ID", session)
         .env_remove("CLAUDE_SESSION_ID")
+        .env_remove("HK_COMPACT_MODE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2620,6 +2624,69 @@ fn independent_lookups_one_per_turn_are_pointed_out_once() {
     assert!(!read("a1".into()).contains("one per turn"));
     assert!(read(serde_json::Value::Null).contains("one per turn"));
     assert!(!read(serde_json::Value::Null).contains("one per turn"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// Twenty files and three hours without a commit: said once, to the agent.
+#[cfg(unix)]
+#[test]
+fn work_that_piles_up_without_a_commit_is_pointed_out_once() {
+    let repo = verify_repo("pile", "");
+    let data = repo.parent().unwrap().join("data");
+    let old = "2020-01-01T00:00:00Z";
+    let amended = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(["commit", "-q", "--amend", "--allow-empty", "-m", "old"])
+        .env("GIT_COMMITTER_DATE", old)
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(amended.success());
+    hook_in(
+        &repo,
+        "user-prompt-submit",
+        serde_json::json!({"session_id": "s", "cwd": repo, "prompt": "measure the twelve tasks"}),
+    );
+    for i in 0..20 {
+        std::fs::write(repo.join(format!("result-{i}.txt")), "x").unwrap();
+    }
+    let sessions = data.join("session");
+    let find = |end: &str| {
+        let names = std::fs::read_dir(&sessions).unwrap().flatten();
+        names
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(end))
+            .unwrap()
+    };
+    let bash = || {
+        hook_in(
+            &repo,
+            "post-tool-use",
+            serde_json::json!({"session_id": "s", "cwd": repo, "tool_name": "Bash",
+                "tool_input": {"command": "make report"}, "tool_response": {"stdout": ""}}),
+        )
+    };
+    assert!(
+        !bash().contains("without a commit"),
+        "the session just began"
+    );
+
+    // The same session, begun three hours ago, and the next look at it.
+    let record = find(".base");
+    let mut began: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    began["at"] = serde_json::json!(began["at"].as_u64().unwrap() - 3 * 3_600);
+    std::fs::write(&record, began.to_string()).unwrap();
+    assert!(!bash().contains("without a commit"), "looked a moment ago");
+    std::fs::remove_file(find("pile-checked")).unwrap();
+    let told = bash();
+    assert!(
+        told.contains("20 files of this session have gone 3 h without a commit"),
+        "{told}"
+    );
+    std::fs::remove_file(find("pile-checked")).unwrap();
+    assert!(!bash().contains("without a commit"), "once per commit");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 

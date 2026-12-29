@@ -47,6 +47,9 @@ pub struct Config {
     /// PostToolUse: say so when independent look-ups go one per turn (see
     /// [`crate::batch`]).
     pub batch: Toggle,
+    /// PostToolUse(Bash): say so when a lot of the session's work has gone
+    /// hours without a commit (see [`crate::pile`]).
+    pub uncommitted: Toggle,
     /// PostToolUse(Bash): treat a file a shell command wrote like one edited
     /// with Edit or Write: check it, and format it when it is new.
     pub shell_edits: Toggle,
@@ -473,6 +476,7 @@ impl Default for Config {
             adapt: Adapt::default(),
             tune: Toggle { enabled: true },
             batch: Toggle { enabled: true },
+            uncommitted: Toggle { enabled: true },
             shell_edits: Toggle { enabled: true },
             rules: Toggle { enabled: true },
         }
