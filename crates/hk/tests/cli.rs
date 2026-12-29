@@ -3366,6 +3366,37 @@ fn stats_puts_the_savings_next_to_all_that_was_spent() {
     assert!(run(&["stats", "--quick"]).starts_with("Estimated tokens saved: 1000"));
 }
 
+/// A hook gets the folder as it was opened, `hk tune` sees the real one.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_through_a_link_keeps_its_learned_limits() {
+    let repo = verify_repo("tune-link", "");
+    let link = repo.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    let event = |session: &str, stdout: &str| {
+        serde_json::json!({
+            "session_id": session, "cwd": link, "tool_name": "Bash",
+            "permission_mode": "bypassPermissions",
+            "tool_input": {"command": "acme report"},
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false},
+        })
+    };
+    let big = "one line of a status report\n".repeat(200);
+    for i in 0..5 {
+        let session = format!("s{}", i % 2);
+        hook_in(&repo, "post-tool-use", event(&session, &big));
+    }
+    let (code, out, _) = hk_in(&repo, &["tune"]);
+    assert!(
+        code == 0 && out.contains("open     acme: 5 large outputs"),
+        "{out}"
+    );
+    assert_eq!(hk_in(&repo, &["tune", "set", "acme"]).0, 0);
+    let rewritten = hook_in(&repo, "pre-tool-use", event("s", ""));
+    assert!(rewritten.contains("--filter generic"), "{rewritten}");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// The whole way of a learned limit: large outputs, what the agent is told,
 /// its answer, the shorter output, and the rule dropped once it does not pay.
 #[test]

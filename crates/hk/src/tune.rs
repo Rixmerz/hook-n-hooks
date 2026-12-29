@@ -199,7 +199,9 @@ fn project_of(dir: &Path) -> String {
             (worktrees.file_name()? == "worktrees")
                 .then(|| worktrees.parent()?.parent().map(Path::to_path_buf))?
         });
-    main.unwrap_or(root).display().to_string()
+    crate::paths::real(main.unwrap_or(root))
+        .display()
+        .to_string()
 }
 
 /// What stands for `name` in `project`: its own decision, else everyone's.
@@ -374,7 +376,7 @@ pub fn review(dir: &Path, prog: &str) {
     let Some(rule) = standing(&states, &project, name).filter(|s| s.act == Act::Set) else {
         return;
     };
-    let here = crate::paths::project_root(dir).display().to_string();
+    let here = crate::paths::project_name(dir);
     let (runs, rereads) = pays(&records(), &[&project, &here], name, rule.ts);
     if runs >= MIN_RUNS && wilson(rereads.min(runs), runs).0 > TIGHT {
         let _ = note(&project, name, Act::Dropped, 0);
@@ -527,7 +529,7 @@ fn list(dir: &Path, project: &str) -> String {
     let states = states();
     let records = records();
     let written = Config::written(dir);
-    let here = crate::paths::project_root(dir).display().to_string();
+    let here = crate::paths::project_name(dir);
     let mut out = Vec::new();
     for (name, s) in rules(&states, project) {
         let everyone = !states
@@ -772,6 +774,7 @@ mod tests {
         // A submodule's `.git` is a file too, and it is a project of its own.
         let module = p.repo().join(".git/modules/x");
         std::fs::write(tree.join(".git"), format!("gitdir: {}\n", module.display())).unwrap();
-        assert_eq!(project_of(&tree), tree.display().to_string());
+        let own = crate::paths::real(tree.clone());
+        assert_eq!(project_of(&tree), own.display().to_string());
     }
 }

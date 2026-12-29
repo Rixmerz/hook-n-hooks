@@ -54,9 +54,7 @@ pub fn note_hook(input: &serde_json::Value, filter: &str, kind: &str, raw: usize
         filter: filter.to_string(),
         raw,
         out,
-        project: crate::paths::project_root(Path::new(text("cwd")))
-            .display()
-            .to_string(),
+        project: crate::paths::project_name(Path::new(text("cwd"))),
         kind: kind.to_string(),
         ver: env!("CARGO_PKG_VERSION").to_string(),
         ..Record::default()

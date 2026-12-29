@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Stop check and `hk affected` no longer pick tests from folders git ignores. A project that saves the output of a tool in one had copies of its tests there, and hk ran them and sent their failures back to the agent.
 - What Relay types to ask about a long leg is not recorded as a request of yours.
 - A release goes out when GitHub gives no macOS machine, and the macOS binaries are added once they are built. 1.24.0 and 1.24.1 were never released because of that, while the plugin already asked for them. Their changes ship here.
+- `hk tune` works in a project opened through a symbolic link. The hook kept its records under the link and the command its rules under the real folder, so a rule was never applied.
 - hk's own tests pass inside a session that Relay opened.
 
 ## [1.24.1] - 2026-12-28 [not released]
