@@ -259,6 +259,7 @@ fn no_verdict(argv: &[String], code: i32, out: &str) -> Option<&'static str> {
     let found_none = match crate::filters::Cmd::from_argv(argv)?.program.as_str() {
         "pytest" => code == 5,
         "jest" | "vitest" => NO_TESTS.iter().any(|m| out.contains(m)),
+        "ng" => out.contains("No tests found matching the following patterns"),
         "mocha" => out.contains("Error: No test files found"),
         "playwright" => out.contains("Error: No tests found"),
         "deno" => out.contains("error: No test modules found"),
@@ -470,6 +471,7 @@ fn notes(plan: &crate::affected::Plan) -> Option<String> {
     };
     let mut lines = Vec::new();
     for (files, what) in [
+        (&plan.whole, "the whole suite of their project ran"),
         (&plan.untested, "only checked that they compile"),
         (&plan.unchecked, "nothing checked them"),
     ] {
@@ -1132,6 +1134,10 @@ mod tests {
             ),
             ("npx jest", jest),
             ("vitest run", "No test files found, exiting with code 1"),
+            (
+                "npx ng test --no-watch",
+                "Error: No tests found matching the following patterns:",
+            ),
             ("npx mocha", "Error: No test files found: \"test\""),
             ("playwright test", "Error: No tests found"),
         ] {

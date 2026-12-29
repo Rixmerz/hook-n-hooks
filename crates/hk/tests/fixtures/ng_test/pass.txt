@@ -1,0 +1,32 @@
+Using Vitest configuration file: //work/vitest.config.ts
+❯ Building...
+✔ Building...
+Initial chunk files                   | Names                              |  Raw size
+styles.css                            | styles                             |  73.09 kB | 
+spec-app-core-services-api.service.js | spec-app-core-services-api.service |  16.94 kB | 
+chunk-M65JKFVJ.js                     | -                                  |   5.80 kB | 
+init-testbed.js                       | init-testbed                       |   1.27 kB | 
+vitest-mock-patch.js                  | vitest-mock-patch                  | 974 bytes | 
+polyfills.js                          | polyfills                          | 121 bytes | 
+
+                                      | Initial total                      |  98.20 kB
+
+Lazy chunk files                      | Names                              |  Raw size
+brand-theme.css                       | brand-theme                        |   8.88 kB | 
+brand-theme.css                  | brand-theme                   |   8.53 kB | 
+brand-theme.css                    | brand-theme                     |   8.47 kB | 
+brand-theme.css                      | brand-theme                       |   8.41 kB | 
+brand-theme.css                        | brand-theme                         |   8.35 kB | 
+brand-theme.css                        | brand-theme                         |   8.35 kB | 
+
+Application bundle generation complete. [3.444 seconds] - 2026-12-29T14:44:33.058Z
+
+
+ RUN  v4.1.12 //work
+
+
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+   Start at  11:44:33
+   Duration  1.98s (transform 65ms, setup 221ms, import 1.22s, tests 33ms, environment 387ms)
+

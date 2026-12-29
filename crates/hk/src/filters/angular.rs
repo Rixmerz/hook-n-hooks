@@ -1,10 +1,12 @@
-//! Angular CLI: `ng build` and `ng test` (Karma, single run). Keeps TS/NG
+//! Angular CLI: `ng build` and `ng test` (Karma or vitest, single run). With
+//! vitest, the build comes first and the tests say how it went. Keeps TS/NG
 //! errors with their location, every warning (budgets first, since they are
 //! what CI and Sonar complain about later) and the `Initial total` line.
 
 use super::{Cmd, Filter};
 use crate::config::Limits;
 use crate::filters::build::dedup_count;
+use crate::filters::js_test::JsTest;
 use crate::text::push_capped;
 
 pub struct Angular;
@@ -42,6 +44,9 @@ impl Filter for Angular {
     fn filter(&self, output: &str, exit: i32, limits: &Limits) -> Option<String> {
         if let Some(t) = karma(output, exit, limits) {
             return Some(t);
+        }
+        if JsTest.sniff(output) {
+            return JsTest.filter(output, exit, limits);
         }
         let d = scan(output);
         let total = output

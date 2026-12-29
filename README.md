@@ -40,7 +40,7 @@ The Bash filters:
 | `git` | `git diff`, `git show`, unbounded `git log` | unchanged up to `limits.diff_lines` (300) | long: stat summary + the start of every file's diff, or the first commits |
 | `docker` | `docker build`, `docker buildx build`, `docker compose build`, `docker compose up -d` | the result (image, tags, containers) | the failing step, the tail of its output, the error lines |
 | `logs` | `docker logs`, `docker compose logs`, `kubectl logs`, `journalctl`, `curl -v` | unchanged if short | repeated lines collapsed (`(x120 similar)`), then head/tail; curl's TLS noise dropped |
-| `angular` | `ng build`, `ng test --watch=false` | `✓ ng build ok: N warning(s); Initial total …` or `✓ Executed N of N SUCCESS` | `file:line:col: TS…/NG…` errors, budget warnings first, failing Karma specs |
+| `angular` | `ng build`, `ng test --watch=false` | `✓ ng build ok: N warning(s); Initial total …`, `✓ Executed N of N SUCCESS` (Karma) or `✓ N passed` (vitest) | `file:line:col: TS…/NG…` errors, budget warnings first, failing specs |
 | `json` | `curl … https://…`, `gh api`, `kubectl get -o json`, `aws`/`gcloud`/`az` with JSON output | unchanged if short | the same JSON shape: every key, 3 items per array with the total, long strings cut |
 | `table` | `psql -c`, `mysql -e`, `sqlite3 db query`, `kubectl get`, `docker ps`/`images` | unchanged if short | header, first rows, row count |
 | `git_list` | `git status`, `git ls-files`, `git grep` | unchanged if short | status grouped by state and directory; files counted per top-level directory; grep matches counted per file, then the first matches |
@@ -1028,7 +1028,11 @@ stack offers: `cargo test -p` per changed crate, `go test` per changed
 package, `vitest related` or `jest --findRelatedTests` (with
 `--passWithNoTests`: jest exits 1 when nothing relates to the change),
 `pytest --testmon` when installed (otherwise the changed test files and the
-tests that import a changed module), and `deno test` the same way. Java and
+tests that import a changed module), and `deno test` the same way. In an
+Angular project whose `angular.json` tests with `@angular/build:unit-test`, the
+specs that import a changed file run with `ng test --no-watch --include <spec>`,
+or all of the project's when none does: `vitest` alone lacks what the CLI
+prepares. Java and
 Kotlin use the same selection by class name (`FooTest`, `FooTests`, `FooIT`)
 per module: `mvn test -Dtest=… -Dsurefire.failIfNoSpecifiedTests=false`
 (`-pl <module> -am` below the root) or `gradle :module:test --tests …`, with

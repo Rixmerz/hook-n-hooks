@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Angular projects tested by `@angular/build:unit-test` are checked with `ng test --no-watch --include <spec>`, for the specs that import a changed file, or with all of the project's when none does. hk ran `vitest related`, which cannot resolve what the Angular CLI prepares, so every stop was sent back with "0 failed, 0 passed". A `verify.commands` written only to avoid that can go.
+- `ng test` with vitest shows the tests that failed. It was summed up as a build, `✗ ng build failed: 0 error(s)`, and a passing run did not say how many tests ran.
+
 ## [1.24.1] - 2026-12-28
 
 ### Fixed

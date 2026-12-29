@@ -1,0 +1,55 @@
+Using Vitest configuration file: /work/vitest.config.ts
+❯ Building...
+✔ Building...
+Initial chunk files  | Names             |  Raw size
+styles.css           | styles            |  73.09 kB | 
+init-testbed.js      | init-testbed      |   5.12 kB | 
+vitest-mock-patch.js | vitest-mock-patch | 974 bytes | 
+spec-app-zz.js       | spec-app-zz       | 258 bytes | 
+polyfills.js         | polyfills         | 121 bytes | 
+
+                     | Initial total     |  79.57 kB
+
+Lazy chunk files     | Names             |  Raw size
+brand-theme.css      | brand-theme       |   8.88 kB | 
+brand-theme.css | brand-theme  |   8.53 kB | 
+brand-theme.css   | brand-theme    |   8.47 kB | 
+brand-theme.css     | brand-theme      |   8.41 kB | 
+brand-theme.css       | brand-theme        |   8.35 kB | 
+brand-theme.css       | brand-theme        |   8.35 kB | 
+
+Application bundle generation complete. [3.444 seconds] - 2026-12-29T14:44:39.738Z
+
+
+ RUN  v4.1.12 /work
+
+ ❯ |shop| src/app/zz.spec.ts (2 tests | 1 failed) 8ms
+     × falla a propósito 6ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |shop| src/app/zz.spec.ts > suma > falla a propósito
+AssertionError: expected 2 to be 3 // Object.is equality
+
+- Expected
++ Received
+
+- 3
++ 2
+
+ ❯ src/app/zz.spec.ts:2:72
+      1| import { describe, expect, it } from 'vitest';
+      2| describe('suma', () => { it('falla a propósito', () => { expect(1 + 1)…
+       |                                                                        ^
+      3|
+ ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
+ ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 1 passed (2)
+   Start at  11:44:39
+   Duration  751ms (transform 42ms, setup 222ms, import 10ms, tests 8ms, environment 381ms)
+
