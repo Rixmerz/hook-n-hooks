@@ -109,7 +109,7 @@ const MACHINE_TAGS: &[&str] = &[
 
 /// Text submitted in the user's place: a background task's notification, a
 /// system reminder, a local command's echo, a message from another session
-/// or an integration, or hk's own note to itself.
+/// or an integration, hk's own note to itself, or Relay's about a long leg.
 pub(crate) fn not_the_user(t: &str) -> bool {
     let tag = t.strip_prefix('<').map(|r| {
         r.split(|c: char| c == '>' || c.is_whitespace())
@@ -121,6 +121,7 @@ pub(crate) fn not_the_user(t: &str) -> bool {
     }
     [
         "[hk] ",
+        "[Relay] ",
         "Caveat: The messages below",
         "[Request interrupted",
         "Stop hook feedback:",

@@ -1344,6 +1344,7 @@ mod tests {
             "[hk] note",
             "go on? continue",
             "a",
+            "[Relay] This leg has taken 2 hours of work and its goal is not met.",
         ] {
             assert!(!is_request(p), "{p:?} should be skipped");
         }

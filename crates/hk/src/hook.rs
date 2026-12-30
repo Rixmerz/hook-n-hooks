@@ -363,10 +363,12 @@ pub fn post_tool_use(input: &Value) -> Option<Value> {
             {
                 notes = with_note(notes, &told);
             }
-            for told in [batch_note(input, &cfg), requests_note(input, &cwd, &cfg)]
-                .into_iter()
-                .flatten()
-            {
+            let told = [
+                batch_note(input, &cfg),
+                requests_note(input, &cwd, &cfg),
+                pile_note(input, &cwd, &cfg),
+            ];
+            for told in told.into_iter().flatten() {
                 notes = with_note(notes, &told);
             }
             let Some(shown) = shown else {
@@ -551,6 +553,12 @@ fn batch_note(input: &Value, cfg: &Config) -> Option<String> {
     cfg.batch
         .enabled
         .then(|| crate::batch::advice(input, &session_of(input)))?
+}
+
+fn pile_note(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
+    cfg.uncommitted
+        .enabled
+        .then(|| crate::pile::advice(input, &session_of(input), cwd))?
 }
 
 fn session_of(input: &Value) -> String {
@@ -809,7 +817,7 @@ fn record_reread(input: &Value, cwd: &Path) {
             filter,
             raw: 0,
             out: 0,
-            project: crate::paths::project_root(cwd).display().to_string(),
+            project: crate::paths::project_name(cwd),
             exit: None,
             ms: None,
             kind: "reread".into(),
@@ -884,7 +892,7 @@ fn record_miss(input: &Value, cwd: &Path, cfg: &Config) -> Option<String> {
             filter: program,
             raw,
             out: raw,
-            project: crate::paths::project_root(cwd).display().to_string(),
+            project: crate::paths::project_name(cwd),
             exit: None,
             ms: None,
             kind: format!("miss:{reason}"),
@@ -971,6 +979,7 @@ pub fn session_start(input: &Value) -> Option<String> {
     if compacted {
         crate::rules::forget(&session_of(input));
         crate::batch::forget(&session_of(input));
+        crate::pile::forget(&session_of(input));
     }
     // What the agent asked to keep before this compaction, once.
     let handoff = if compacted {
