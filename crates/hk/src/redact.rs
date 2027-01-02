@@ -267,8 +267,16 @@ fn key_values(s: &str) -> String {
         }
     }
     hits.sort();
-    hits.dedup();
-    for (a, b) in hits.into_iter().rev() {
+    // One value can hold another key and its value. They become one hit, since
+    // masking the inner one would move the end of the outer one.
+    let mut apart: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in hits {
+        match apart.last_mut() {
+            Some(last) if a < last.1 => last.1 = last.1.max(b),
+            _ => apart.push((a, b)),
+        }
+    }
+    for (a, b) in apart.into_iter().rev() {
         out.replace_range(a..b, MASK);
     }
     out
@@ -334,6 +342,29 @@ mod tests {
             "eyJust a word",
         ] {
             assert_eq!(line(s), s);
+        }
+    }
+
+    #[test]
+    fn masks_a_secret_inside_another_once() {
+        for (given, wanted) in [
+            (
+                r#"config: {"token": "api_key:abcd1234"}"#,
+                r#"config: {"token": "***"}"#,
+            ),
+            ("password=token=abcdefgh", "password=***"),
+            (
+                "password=token=abcdefgh and some text after it",
+                "password=*** and some text after it",
+            ),
+            ("password=token=secret=abcdefgh end", "password=*** end"),
+            ("ToKeN=passwd==/é", "ToKeN=***"),
+            (
+                "token=abcdefgh password=secret:12345678 end",
+                "token=*** password=*** end",
+            ),
+        ] {
+            assert_eq!(line(given), wanted);
         }
     }
 
