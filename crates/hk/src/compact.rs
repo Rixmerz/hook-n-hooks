@@ -69,6 +69,9 @@ pub(crate) const SUMMARY_OUT: f64 = 3_000.0;
 /// Assumed size of the context right after a compaction (the summary, the
 /// system prompt and the kept messages), in tokens.
 const AFTER_TOKENS: u64 = 20_000;
+/// The summary and messages a requested compaction leaves (median of 247). One
+/// that Claude Code prepares ahead also keeps the messages since it began.
+const KEPT_TOKENS: u64 = 40_000;
 
 // --- what the transcript says ---------------------------------------------
 
@@ -303,9 +306,12 @@ const MAX_AFTER_SAMPLES: usize = 20;
 /// The first context size after the last compaction in `tail`, with the
 /// compaction entry's uuid: the boundary is a `system` entry with subtype
 /// `compact_boundary` (or the user entry flagged `isCompactSummary`), and the
-/// size is the first main-conversation assistant usage after it.
+/// size is the first main-conversation assistant usage after it, less what a
+/// compaction prepared ahead kept beyond [`KEPT_TOKENS`]: hk weighs one that
+/// is asked for, which does not.
 pub fn after_of(tail: &[u8]) -> Option<(String, u64)> {
     let mut boundary: Option<String> = None;
+    let mut extra = 0;
     let mut found: Option<(String, u64)> = None;
     for line in tail.split(|b| *b == b'\n') {
         let is_boundary = line.windows(16).any(|w| w == b"compact_boundary")
@@ -320,6 +326,15 @@ pub fn after_of(tail: &[u8]) -> Option<(String, u64)> {
         let compacted = v.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
             || v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
         if compacted {
+            if let Some(m) = v.get("compactMetadata") {
+                let kept = m.get("postTokens").and_then(Value::as_u64).unwrap_or(0);
+                let ahead = m.get("precomputed").and_then(Value::as_bool) == Some(true);
+                extra = if ahead {
+                    kept.saturating_sub(KEPT_TOKENS)
+                } else {
+                    0
+                };
+            }
             let id = v
                 .get("uuid")
                 .and_then(Value::as_str)
@@ -338,7 +353,7 @@ pub fn after_of(tail: &[u8]) -> Option<(String, u64)> {
         let tokens = v.pointer("/message/usage").map(size).unwrap_or(0);
         if tokens > 0 {
             if let Some(id) = boundary.take() {
-                found = Some((id, tokens));
+                found = Some((id, tokens.saturating_sub(extra)));
             }
         }
     }
@@ -1352,6 +1367,27 @@ mod tests {
         assert_eq!(
             after_of(b"{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":9}}}"),
             None
+        );
+    }
+
+    #[test]
+    fn what_an_automatic_compaction_keeps_is_not_counted() {
+        let tail = |metadata: &str| {
+            format!(
+                "{{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b\",\"compactMetadata\":{metadata}}}\n\
+                 {{\"type\":\"user\",\"isCompactSummary\":true,\"uuid\":\"u\"}}\n\
+                 {{\"type\":\"assistant\",\"message\":{{\"usage\":{{\"input_tokens\":160000}}}}}}"
+            )
+        };
+        let after = |m: &str| after_of(tail(m).as_bytes()).map(|(_, t)| t);
+        assert_eq!(
+            after(r#"{"precomputed":true,"postTokens":68000}"#),
+            Some(132_000)
+        );
+        assert_eq!(after(r#"{"postTokens":68000}"#), Some(160_000));
+        assert_eq!(
+            after(r#"{"precomputed":true,"postTokens":30000}"#),
+            Some(160_000)
         );
     }
 

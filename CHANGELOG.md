@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.1] - 2027-01-02
+
+### Fixed
+
+- A commit no longer closes a request whose reply says that something is pending, or that an agent is still working on it. A commit can be one step of the request, and a request closed too early is forgotten.
+- The advice to compact no longer expects a requested compaction to leave as much as one that Claude Code prepares ahead, which also keeps the recent messages (about 28,000 tokens more). In long sessions hk took that size for its own and never offered one.
+
 ## [1.26.0] - 2027-01-01
 
 ### Added
