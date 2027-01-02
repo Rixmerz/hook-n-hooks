@@ -251,10 +251,15 @@ const PENDING: &[&str] = &[
     "no pude",
     "no alcancé",
     "sigue corriendo",
+    "sigue trabajando",
+    "sigue en marcha",
+    "siguen en marcha",
+    "sin resultado",
     "segundo plano",
     "te aviso",
     "a medias",
     "still running",
+    "still working",
     "in the background",
     "could not",
     "couldn't",
@@ -339,7 +344,8 @@ pub fn interrupted(tail: &[u8]) -> bool {
 /// evidence. The agent forgets to, and the list stops meaning anything.
 ///
 /// - A question, when it was answered.
-/// - The request the turn began with, when the turn committed.
+/// - The request the turn began with, when the turn committed and the reply
+///   leaves nothing pending: a commit can be one step of it.
 /// - Any request of the turn, when the reply neither asks nor leaves
 ///   something pending.
 ///
@@ -361,7 +367,8 @@ pub fn settle(
         return Vec::new();
     };
     let asking = mentions_a_question(reply);
-    let over = !asking && !leaves_something(reply);
+    let leaves = leaves_something(reply);
+    let over = !asking && !leaves;
     let asked_back = asking && reply.chars().count() < ASKING_BACK;
     load(file)
         .iter()
@@ -371,7 +378,7 @@ pub fn settle(
                 ANSWERED.to_string()
             } else if red {
                 return None;
-            } else if let Some(c) = landed.as_ref().filter(|_| r.id == first) {
+            } else if let Some(c) = landed.as_ref().filter(|_| r.id == first && !leaves) {
                 format!("{c} {BY_HK}")
             } else if over {
                 format!("the turn ended with nothing pending {BY_HK}")
@@ -1288,6 +1295,8 @@ mod tests {
             "Listo.\nFalta publicarlo.",
             "The build is still running.",
             "I could not test it",
+            "El subagente sigue trabajando.",
+            "The agent is still working.",
         ] {
             assert!(leaves_something(r), "{r}");
         }

@@ -2501,6 +2501,13 @@ fn a_finished_turn_closes_its_request_by_itself() {
         "{back}"
     );
 
+    // A commit that is one step of it does not finish it.
+    ask("paint the sidebar green");
+    commit();
+    let out = stop("The colour is in. The agent is still working on the icons.");
+    assert!(!out.contains("closed"), "{out}");
+    assert!(open().contains("sidebar"), "{}", open());
+
     // An acknowledgement starts no request: nothing older is closed by it.
     ask("gracias");
     assert!(!stop("De nada.").contains("closed"));

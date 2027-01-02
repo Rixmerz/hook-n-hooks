@@ -547,7 +547,8 @@ what must survive and what to go on with.
   summary assumed at 3,000 output tokens + the new context written to the
   cache (1.25x, or 2x when the transcript shows that it is kept for an hour).
   The new context is measured: after each compaction hk reads the first
-  context size in the transcript and uses the median of the last 20 (stored in
+  context size in the transcript (less the recent messages that only Claude
+  Code's own compactions keep) and uses the median of the last 20 (stored in
   `compact-after.jsonl` in its data folder), and 20,000 tokens until it has
   seen 3. Each later turn then saves (context - new context) x 0.1. Turns to pay for itself = ceil(cost / saving). At `worth` hk advises only
   with a warm cache and a payback within `compact.max_payback_turns` (20); at
@@ -1136,8 +1137,8 @@ hk keeps every request you make, per project, until it is closed:
   marked as another session's.
 - **At the end of a turn** hk closes what the turn finished, and says so: a
   question that was answered; the request the turn began with, when the turn
-  committed; and any request of the turn, when the reply neither asks nor
-  leaves something pending. While the project's check fails only questions are
+  committed and the reply leaves nothing pending; and any request of the turn,
+  when the reply neither asks nor leaves something pending. While the project's check fails only questions are
   closed. `hk requests reopen <id>` undoes it, and a go-ahead to what the reply
   offered opens it again. Over 45 days of one person's sessions, 4% of the
   turns that committed were followed by a complaint, which is recorded as a
