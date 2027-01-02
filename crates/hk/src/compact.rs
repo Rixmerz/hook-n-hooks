@@ -61,6 +61,8 @@ const WARM_MARGIN_S: u64 = 30;
 /// never states a dollar figure): a cache read, a cache write, an output token.
 pub(crate) const READ_W: f64 = 0.1;
 pub(crate) const WRITE_W: f64 = 1.25;
+/// A cache write that lasts an hour.
+pub(crate) const WRITE_LONG_W: f64 = 2.0;
 pub(crate) const OUT_W: f64 = 5.0;
 /// Assumed size of the summary the compaction writes, in output tokens.
 pub(crate) const SUMMARY_OUT: f64 = 3_000.0;
@@ -221,6 +223,15 @@ pub fn cache_of(c: &Context, now: u64) -> Cache {
     }
 }
 
+/// What a cache write costs at the lifetime the transcript shows.
+fn write_price(c: &Context) -> f64 {
+    if c.ttl == TTL_LONG_S {
+        WRITE_LONG_W
+    } else {
+        WRITE_W
+    }
+}
+
 /// What compacting now costs and saves, in input-token equivalents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Economics {
@@ -233,6 +244,8 @@ pub struct Economics {
     pub per_turn: f64,
     /// The context size after compacting that these numbers assume.
     pub after: u64,
+    /// The price of a cache write that these numbers assume.
+    pub write: f64,
     /// `cost` as the number of turns of reading this context.
     pub cost_in_turns: f64,
     /// Turns until the saving pays for the cost; `None` when nothing is saved.
@@ -241,15 +254,17 @@ pub struct Economics {
 
 /// Pure arithmetic over the documented weights. `after` is the size after
 /// the compaction: measured ([`learned_after`]) or assumed ([`AFTER_TOKENS`]).
-pub fn economics(tokens: u64, after: u64, warm: bool) -> Economics {
+/// `write` is what this session pays for a cache write ([`write_price`]).
+pub fn economics(tokens: u64, after: u64, warm: bool, write: f64) -> Economics {
     let c = tokens as f64;
     let read = if warm { READ_W } else { 1.0 };
-    let cost = c * read + SUMMARY_OUT * OUT_W + after as f64 * WRITE_W;
+    let cost = c * read + SUMMARY_OUT * OUT_W + after as f64 * write;
     let per_turn = tokens.saturating_sub(after) as f64 * READ_W;
     Economics {
         cost,
         per_turn,
         after,
+        write,
         cost_in_turns: cost / (c * READ_W).max(1.0),
         payback: (per_turn > 0.0).then(|| (cost / per_turn).ceil() as u64),
     }
@@ -267,11 +282,12 @@ pub fn numbers(tokens: u64, window: u64, cache: Cache, e: &Economics) -> String 
         None => "saves nothing per turn".to_string(),
     };
     format!(
-        "context {} tokens ({}% of the {} window), {cache}; compacting now costs about as much as {:.1} turns at this size and {pays} (estimate in input-token equivalents: cache read {READ_W}x, cache write {WRITE_W}x, output {OUT_W}x; summary ~{}k tokens, context ~{} after)",
+        "context {} tokens ({}% of the {} window), {cache}; compacting now costs about as much as {:.1} turns at this size and {pays} (estimate in input-token equivalents: cache read {READ_W}x, cache write {}x, output {OUT_W}x; summary ~{}k tokens, context ~{} after)",
         k(tokens),
         percent(tokens, window),
         k(window),
         e.cost_in_turns,
+        e.write,
         SUMMARY_OUT as u64 / 1000,
         k(e.after),
     )
@@ -659,7 +675,12 @@ pub fn facts(path: &Path, session: &str, now: u64) -> Option<String> {
     let known = load_state(session).map_or(0, |s| s.peak);
     let window = window_of(ctx.model.as_deref(), ctx.peak.max(known));
     let cache = cache_of(&ctx, now);
-    let e = economics(ctx.tokens, learned_after(), cache == Cache::Warm);
+    let e = economics(
+        ctx.tokens,
+        learned_after(),
+        cache == Cache::Warm,
+        write_price(&ctx),
+    );
     Some(numbers(ctx.tokens, window, cache, &e))
 }
 
@@ -693,7 +714,12 @@ pub fn ask(input: &Value, session: &str, cfg: &Config, tree: Tree, now: u64) -> 
         dirty = true;
     }
     let cache = cache_of(&ctx, now);
-    let econ = economics(ctx.tokens, learned_after(), cache == Cache::Warm);
+    let econ = economics(
+        ctx.tokens,
+        learned_after(),
+        cache == Cache::Warm,
+        write_price(&ctx),
+    );
     // An agent that already chose is not advised again.
     let chose = load_request(session).is_some_and(|r| r.phase != "compacted");
     let go = match level {
@@ -1213,7 +1239,7 @@ mod tests {
 
     #[test]
     fn reasons_state_the_numbers() {
-        let e = economics(163_400, AFTER_TOKENS, true);
+        let e = economics(163_400, AFTER_TOKENS, true, WRITE_W);
         let l = numbers(163_400, 200_000, Cache::Warm, &e);
         assert!(
             l.contains("context 163k tokens (81% of the 200k window), cache warm"),
@@ -1231,24 +1257,28 @@ mod tests {
     #[test]
     fn break_even_is_arithmetic_on_the_weights() {
         // Warm: 163,400*0.1 + 3,000*5 + 20,000*1.25 = 56,340; saves 14,340 a turn.
-        let w = economics(163_400, 20_000, true);
+        let w = economics(163_400, 20_000, true, WRITE_W);
         assert!((w.cost - 56_340.0).abs() < 1e-6, "{}", w.cost);
         assert!((w.per_turn - 14_340.0).abs() < 1e-6);
         assert_eq!(w.payback, Some(4));
         assert!((w.cost_in_turns - 56_340.0 / 16_340.0).abs() < 1e-9);
         // Cold: the whole context at the full input price: 163,400 + 15,000 + 25,000.
-        let c = economics(163_400, 20_000, false);
+        let c = economics(163_400, 20_000, false, WRITE_W);
         assert!((c.cost - 203_400.0).abs() < 1e-6);
         assert_eq!(c.payback, Some(15));
+        // Written for an hour: 16,340 + 15,000 + 20,000*2.
+        let long = economics(163_400, 20_000, true, WRITE_LONG_W);
+        assert!((long.cost - 71_340.0).abs() < 1e-6);
+        assert!(numbers(163_400, 200_000, Cache::Warm, &long).contains("cache write 2x"));
         // Nothing saved when the context is no larger than the assumed size.
-        assert_eq!(economics(20_000, 20_000, true).payback, None);
-        assert_eq!(economics(0, 20_000, true).payback, None);
+        assert_eq!(economics(20_000, 20_000, true, WRITE_W).payback, None);
+        assert_eq!(economics(0, 20_000, true, WRITE_W).payback, None);
     }
 
     #[test]
     fn worth_needs_a_warm_cache_and_a_payback_inside_the_horizon() {
-        let warm = economics(163_400, 20_000, true); // pays after 4
-        let cold = economics(163_400, 20_000, false); // after 15
+        let warm = economics(163_400, 20_000, true, WRITE_W); // pays after 4
+        let cold = economics(163_400, 20_000, false, WRITE_W); // after 15
         assert!(pays(Level::Worth, Cache::Warm, &warm, 10));
         assert!(
             pays(Level::Worth, Cache::Warm, &warm, 4),
@@ -1261,7 +1291,7 @@ mod tests {
         assert!(!pays(
             Level::Worth,
             Cache::Warm,
-            &economics(10, 20_000, true),
+            &economics(10, 20_000, true, WRITE_W),
             10
         ));
         // Pressing advises either way, and the line says it is cold.

@@ -37,8 +37,11 @@ use std::path::{Path, PathBuf};
 pub struct Opts {
     /// How many of the newest sessions to look at.
     pub sessions: usize,
-    /// Below this many sessions there is not enough evidence to disable.
+    /// Below this many sessions there is not enough evidence to disable,
+    /// unless they made [`Opts::min_calls`].
     pub min_sessions: usize,
+    /// Tool calls that are enough evidence, in however few sessions; 0 = none.
+    pub min_calls: usize,
     /// Names never switched off.
     pub keep: Vec<String>,
     /// Name -> marker file: on only where the file exists in the project.
@@ -426,12 +429,20 @@ struct Ctx<'a> {
     opts: &'a Opts,
     ledger: &'a Ledger,
     project: &'a Path,
-    sessions: usize,
+    /// Whether the sessions read say enough about what the project needs.
+    enough: bool,
     /// False when the local settings file is committed: only `~/.claude.json`
     /// items can change then.
     local_ok: bool,
     /// Plugins and skills no project has used for a long time.
     idle: BTreeSet<(Kind, String)>,
+}
+
+/// Whether the sessions read say what the project needs: several of them, or a
+/// few long ones. One session can hold months of work and never be closed.
+fn enough(opts: &Opts, calls: &Calls) -> bool {
+    calls.sessions >= opts.min_sessions.max(1)
+        || opts.min_calls > 0 && calls.total >= opts.min_calls
 }
 
 /// Decide what hk wants for `item`.
@@ -457,15 +468,11 @@ fn decide(item: &Item, ctx: &Ctx) -> (Want, &'static str) {
         Some(true) if hk_off => (Want::On, "required file present"),
         Some(true) => (Want::Leave, "required file present"),
         None if item.calls > 0 => (Want::Leave, ""),
-        // A folder with few sessions says little; the whole machine says more.
-        None if ctx.sessions < ctx.opts.min_sessions.max(1)
-            && ctx.idle.contains(&(item.kind, item.name.clone())) =>
-        {
+        // A folder with little work says little; the whole machine says more.
+        None if !ctx.enough && ctx.idle.contains(&(item.kind, item.name.clone())) => {
             (Want::Off, "unused in any project")
         }
-        None if ctx.sessions < ctx.opts.min_sessions.max(1) => {
-            (Want::Leave, "unused, too few sessions to act")
-        }
+        None if !ctx.enough => (Want::Leave, "unused, too few sessions and calls to act"),
         None => (Want::Off, "unused"),
     }
 }
@@ -475,6 +482,8 @@ fn decide(item: &Item, ctx: &Ctx) -> (Want, &'static str) {
 pub struct Report {
     pub project: String,
     pub sessions: usize,
+    /// Tool calls in those sessions.
+    pub calls: usize,
     pub items: Vec<Item>,
     pub switched_off: Vec<String>,
     pub switched_on: Vec<String>,
@@ -492,8 +501,8 @@ impl Report {
 
     pub fn render(&self) -> String {
         let mut out = format!(
-            "{} (calls in the last {} sessions)\n",
-            self.project, self.sessions
+            "{} ({} tool calls in the last {} sessions)\n",
+            self.project, self.calls, self.sessions
         );
         let w = self.items.iter().map(|i| i.name.len()).max().unwrap_or(0);
         for kind in Kind::ALL {
@@ -605,7 +614,7 @@ pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
         opts,
         ledger: &ledger,
         project: &docs.project,
-        sessions: calls.sessions,
+        enough: enough(opts, &calls),
         local_ok: docs.local_state != src::LocalFile::Tracked,
         idle: idle(&docs.claude, &items),
     };
@@ -616,6 +625,7 @@ pub fn run(project: &Path, opts: &Opts, write: bool) -> Result<Report, String> {
     let mut report = Report {
         project: docs.key.clone(),
         sessions: calls.sessions,
+        calls: calls.total,
         items,
         switched_off: Vec::new(),
         switched_on: Vec::new(),
@@ -663,11 +673,15 @@ mod tests {
     }
 
     fn ctx<'a>(opts: &'a Opts, ledger: &'a Ledger, sessions: usize) -> Ctx<'a> {
+        let calls = Calls {
+            sessions,
+            ..Calls::default()
+        };
         Ctx {
             opts,
             ledger,
             project: Path::new("/nonexistent-hk-project"),
-            sessions,
+            enough: enough(opts, &calls),
             local_ok: true,
             idle: [(Kind::Plugin, "old".to_string())].into(),
         }
@@ -685,6 +699,28 @@ mod tests {
         assert_eq!(decide(&idle, &ctx(&opts, &l, 2)).0, Want::Leave);
         let busy = item(Kind::Mcp, "busy", 4);
         assert_eq!(decide(&busy, &ctx(&opts, &l, 3)).0, Want::Leave);
+    }
+
+    #[test]
+    fn one_long_session_is_enough() {
+        let opts = Opts {
+            min_sessions: 5,
+            min_calls: 300,
+            ..Opts::default()
+        };
+        let of = |sessions, total| Calls {
+            sessions,
+            total,
+            ..Calls::default()
+        };
+        assert!(enough(&opts, &of(1, 300)));
+        assert!(!enough(&opts, &of(4, 299)));
+        assert!(enough(&opts, &of(5, 0)));
+        let only_sessions = Opts {
+            min_calls: 0,
+            ..opts
+        };
+        assert!(!enough(&only_sessions, &of(1, 9_000)));
     }
 
     #[test]

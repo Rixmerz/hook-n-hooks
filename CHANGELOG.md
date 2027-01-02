@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hk prune` also acts in a project worked on in a few long sessions: 300 tool calls (`[prune] min_calls`) are as much evidence as 5 sessions. Until now a project with one session of thousands of calls kept every server, plugin and skill it never called, and loaded them again after each compaction. With `auto_apply` the audit also runs when a session is resumed.
+
+### Changed
+
+- At the first level, a compaction is offered when it pays for itself within 20 turns, not 10 (`[compact] max_payback_turns`), and its cost counts cache writes at 2x when the transcript shows that they are kept for an hour.
+
+### Fixed
+
+- `hk stats` no longer overstates what hk saves. A compaction is compared with a context that grows to where Claude Code compacts by itself, read from your transcripts, and not with one that fills its window. A cache write for an hour counts at its price, and of an output over 30,000 characters only the part that Claude Code would have shown counts as saved. The README gives the figures of a real case.
+
 ## [1.25.1] - 2027-01-01
 
 ### Fixed

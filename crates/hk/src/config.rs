@@ -211,7 +211,7 @@ impl Default for Compact {
             worth_tokens: 150_000,
             pressing_tokens: 300_000,
             mode: "agent".into(),
-            max_payback_turns: 10,
+            max_payback_turns: 20,
         }
     }
 }
@@ -292,6 +292,9 @@ pub struct Prune {
     pub auto_apply: bool,
     pub sessions: usize,
     pub min_sessions: usize,
+    /// So many tool calls say as much as `min_sessions`, for a project worked
+    /// on in a few long sessions. `0` = only sessions count.
+    pub min_calls: usize,
     /// Servers and plugins never disabled.
     pub keep: Vec<String>,
     /// Plugin id or name -> marker file in the project root. The plugin is
@@ -310,6 +313,7 @@ impl Default for Prune {
             auto_apply: false,
             sessions: 10,
             min_sessions: 5,
+            min_calls: 300,
             keep: Vec::new(),
             require: BTreeMap::new(),
             hint_tokens: 3_000,
@@ -322,6 +326,7 @@ impl Prune {
         crate::prune::Opts {
             sessions: self.sessions,
             min_sessions: self.min_sessions,
+            min_calls: self.min_calls,
             keep: self.keep.clone(),
             require: self.require.clone(),
         }

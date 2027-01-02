@@ -1012,10 +1012,12 @@ pub fn session_start(input: &Value) -> Option<String> {
 }
 
 /// One line about what this project loads but never calls, or `None`.
-/// Runs only on a fresh start: after a compaction or a resume the session
-/// has already loaded everything.
+/// Runs on a fresh start. After a resume only when it applies what it finds:
+/// some projects are only ever resumed, and a hint would repeat each time.
 fn prune_note(cwd: &Path, cfg: &Config, input: &Value) -> Option<String> {
-    if input.get("source").and_then(Value::as_str) != Some("startup") {
+    let source = input.get("source").and_then(Value::as_str);
+    let applies = cfg.prune.enabled && cfg.prune.auto_apply;
+    if source != Some("startup") && !(source == Some("resume") && applies) {
         return None;
     }
     if !cfg.prune.enabled {
