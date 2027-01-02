@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.25.1] - 2027-01-01
+
 ### Fixed
 
 - `hk run` no longer crashes, or drops text that is not secret, when the value of a secret holds another key and its value, as in `{"token": "api_key:abcd1234"}`. The crash lost the command's output and its exit status.
