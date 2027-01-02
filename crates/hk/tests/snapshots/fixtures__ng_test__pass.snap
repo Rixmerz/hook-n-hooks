@@ -1,0 +1,11 @@
+---
+source: crates/hk/tests/fixtures.rs
+expression: report
+---
+used: angular
+raw chars: 1692
+compact chars: 10
+--- final output
+✓ 9 passed
+--- angular filter output
+✓ 9 passed

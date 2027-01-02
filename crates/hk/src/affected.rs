@@ -12,7 +12,10 @@
 //! - JS/TS with vitest: `vitest related --run <files>`; with jest:
 //!   `jest --passWithNoTests --findRelatedTests <files>`. Both follow the
 //!   import graph; jest exits 1 when nothing is related, unless told that
-//!   is fine. Each package runs its own runner, and one whose runner is not
+//!   is fine. An Angular project tested by `@angular/build:unit-test` runs
+//!   `ng test --no-watch --include <spec>`: vitest alone lacks what the CLI
+//!   prepares, and `ng test` does not follow imports, so the specs are chosen
+//!   as for Python. Each package runs its own runner, and one whose runner is not
 //!   installed is skipped, not failed.
 //! - Python: `pytest --testmon` when pytest-testmon is installed; otherwise
 //!   `pytest` on the changed test files plus the test files that import a
@@ -342,12 +345,147 @@ fn js_command(runner: &str, dir: &Path) -> Option<String> {
         .then(|| format!("yarn {runner}"))
 }
 
-/// Vitest and jest commands per package; the changed files no runner takes.
+/// A project of an `angular.json` whose tests only `ng test` can run.
+struct NgProject {
+    name: String,
+    /// `sourceRoot`, relative to the workspace.
+    source: PathBuf,
+    /// The folders its specs may be in: `source`, and those its `include`
+    /// reaches with `../`.
+    specs: Vec<PathBuf>,
+}
+
+impl NgProject {
+    /// One run of the project's `specs`, or of all with none given or when a
+    /// path would be read as a pattern.
+    fn command(&self, cmd: &str, name: Option<&str>, specs: &[&PathBuf], dir: &Path) -> String {
+        let mut line = format!("{cmd} test");
+        if let Some(n) = name {
+            line.push_str(&format!(" {}", quoted(&[n.to_string()])));
+        }
+        line.push_str(" --no-watch");
+        // A path in the source root may be given from the workspace; any other
+        // counts from the source root.
+        let source = dir.join(&self.source);
+        let up = "../".repeat(self.source.components().count());
+        let mut paths = rel(specs, dir);
+        for (path, spec) in paths.iter_mut().zip(specs) {
+            if !spec.starts_with(&source) {
+                path.insert_str(0, &up);
+            }
+        }
+        if !paths.iter().any(|p| p.contains(NG_GLOB)) {
+            for p in paths {
+                line.push_str(&format!(" --include {}", quoted(&[p])));
+            }
+        }
+        line
+    }
+}
+
+/// The `@angular/build:unit-test` projects of the workspace at `dir`, and
+/// whether it has other projects too, so that one has to be named.
+fn ng_projects(dir: &Path) -> (Vec<NgProject>, bool) {
+    let conf: serde_json::Value = std::fs::read_to_string(dir.join("angular.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let Some(all) = conf["projects"].as_object() else {
+        return (Vec::new(), false);
+    };
+    let found = all.iter().filter_map(|(name, p)| {
+        let test = [&p["architect"]["test"], &p["targets"]["test"]]
+            .into_iter()
+            .find(|t| t["builder"] == "@angular/build:unit-test")?;
+        let source = match p["sourceRoot"].as_str() {
+            Some(s) => PathBuf::from(s),
+            None => Path::new(p["root"].as_str().unwrap_or("")).join("src"),
+        };
+        let source = resolved(&source);
+        let include = test["options"]["include"].as_array();
+        let outside = include
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().filter(|i| i.starts_with("../")))
+            .map(|i| {
+                let fixed = i.split('/').take_while(|s| !s.contains(NG_GLOB));
+                resolved(&source.join(fixed.collect::<PathBuf>()))
+            });
+        Some(NgProject {
+            name: name.clone(),
+            specs: std::iter::once(source.clone()).chain(outside).collect(),
+            source,
+        })
+    });
+    (found.collect(), all.len() > 1)
+}
+
+/// Characters that make an `--include` a pattern instead of a path.
+const NG_GLOB: &[char] = &['*', '?', '[', ']', '(', ')', '{', '}', '!'];
+
+/// `p` without its `.` and `..`.
+fn resolved(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `ng test` for the specs of the files changed in the Angular workspace at
+/// `dir`: all those of the project when no spec reaches a changed file.
+/// Returns the files no project tests.
+fn ng(files: &[PathBuf], dir: &Path, cmd: &str, root: &Path, plan: &mut Plan) -> Vec<PathBuf> {
+    let (projects, named) = ng_projects(dir);
+    let picked = select(files, dir, JS_EXTS);
+    let within = |f: &Path, d: &Path| f.starts_with(dir.join(d));
+    let mut left: Vec<PathBuf> = picked.untested;
+    left.retain(|f| f.is_file());
+    let mut taken: BTreeSet<&PathBuf> = BTreeSet::new();
+    for p in &projects {
+        let own = |f: &Path| p.specs.iter().any(|d| within(f, d));
+        let specs: Vec<&PathBuf> = picked.tests.iter().filter(|f| own(f)).collect();
+        taken.extend(&specs);
+        let (alone, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|f| within(f, &p.source));
+        left = rest;
+        let any_spec = || {
+            source_files(dir, JS_EXTS)
+                .iter()
+                .any(|f| is_test_file(f) && own(f))
+        };
+        let whole = !alone.is_empty() && (!specs.is_empty() || any_spec());
+        if whole {
+            plan.whole
+                .extend(rel(&alone.iter().collect::<Vec<_>>(), root));
+        } else {
+            left.extend(alone);
+        }
+        if specs.is_empty() && !whole {
+            continue;
+        }
+        let include = if whole { &[][..] } else { &specs[..] };
+        let name = named.then_some(p.name.as_str());
+        plan.tests.push(p.command(cmd, name, include, dir));
+    }
+    let orphans = picked.tests.iter().filter(|f| !taken.contains(f));
+    left.extend(orphans.filter(|f| files.contains(f)).cloned());
+    left
+}
+
+/// Vitest, jest and `ng test` commands per package; the changed files no
+/// runner takes.
 fn js(files: &[PathBuf], deleted: &[PathBuf], root: &Path, plan: &mut Plan) -> Vec<PathBuf> {
     let is_js = |f: &&PathBuf| JS_EXTS.contains(&ext(f));
     let mut groups: BTreeMap<PathBuf, (Vec<&PathBuf>, Vec<PathBuf>)> = BTreeMap::new();
     let mut left = Vec::new();
-    let package = |f: &Path| owner(f, root, |d| js_runner(d).is_some());
+    let is_ng = |d: &Path| !ng_projects(d).0.is_empty();
+    let package = |f: &Path| owner(f, root, |d| js_runner(d).is_some() || is_ng(d));
     for f in files.iter().filter(is_js) {
         match package(f) {
             Some(d) => groups.entry(d).or_default().0.push(f),
@@ -360,7 +498,12 @@ fn js(files: &[PathBuf], deleted: &[PathBuf], root: &Path, plan: &mut Plan) -> V
         }
     }
     for (dir, (changed, gone)) in groups {
-        let runner = js_runner(&dir).unwrap_or("vitest");
+        let is_ng = is_ng(&dir);
+        let runner = if is_ng {
+            "ng"
+        } else {
+            js_runner(&dir).unwrap_or("vitest")
+        };
         let at = rel_dir(&dir, root);
         let Some(cmd) = js_command(runner, &dir) else {
             let place = if at.is_empty() { "." } else { &at };
@@ -375,6 +518,11 @@ fn js(files: &[PathBuf], deleted: &[PathBuf], root: &Path, plan: &mut Plan) -> V
         } else {
             format!("cd {} && ", quoted(&[at]))
         };
+        if is_ng {
+            let all: Vec<PathBuf> = changed.into_iter().cloned().chain(gone).collect();
+            left.extend(ng(&all, &dir, &format!("{cd}{cmd}"), root, plan));
+            continue;
+        }
         if !changed.is_empty() {
             let list = rel_list(&changed, &dir);
             plan.tests.push(if runner == "vitest" {
@@ -1051,6 +1199,9 @@ pub struct Plan {
     /// covers; a command in `checks` (or a tested module's build) at least
     /// compiles them.
     pub untested: Vec<String>,
+    /// Changed source files, relative to the root, that no test was found
+    /// for, so that a command in `tests` runs every test of their project.
+    pub whole: Vec<String>,
     /// Changed source files nothing here checks at all.
     pub unchecked: Vec<String>,
     /// One line per language whose project manifest is missing (a `main.go`
@@ -1511,6 +1662,122 @@ mod tests {
                 "cd web && npx vitest run old.test.ts"
             ]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn angular_projects_are_tested_by_the_cli() {
+        let conf = r#"{"projects": {
+            "shop": {"root": "", "sourceRoot": "src", "architect": {"test": {
+                "builder": "@angular/build:unit-test",
+                "options": {"include": ["**/*.spec.ts", "../test/**/*.spec.ts"]}}}}}}"#;
+        let d = tree(
+            "ng",
+            &[
+                ("package.json", r#"{"devDependencies":{"vitest":"4"}}"#),
+                ("angular.json", conf),
+                ("src/main.ts", ""),
+                ("src/app/cart.service.ts", ""),
+                ("src/app/cart.service.spec.ts", "import './cart.service'"),
+                ("src/app/tax.ts", ""),
+                ("src/app/bill.ts", "import { tax } from './tax'"),
+                ("test/bill.spec.ts", "import '../src/app/bill'"),
+                ("scripts/seed.mjs", ""),
+                ("e2e/login.spec.ts", ""),
+            ],
+        );
+        let run = |files: &[&str]| {
+            let mut p = Plan::default();
+            let files: Vec<PathBuf> = files.iter().map(|f| d.join(f)).collect();
+            let left = js(&files, &[], &d, &mut p);
+            (p.tests, p.whole, names(&left, &d))
+        };
+        let none = Vec::<String>::new;
+        // Not `npx vitest`, which would fail for lack of what the CLI sets up.
+        let (tests, _, left) = run(&["src/app/tax.ts"]);
+        assert!(tests.is_empty() && left == ["src/app/tax.ts"], "{tests:?}");
+        install(&d, "ng");
+        assert_eq!(
+            run(&["src/app/cart.service.ts", "src/app/tax.ts"]),
+            (
+                vec![
+                    "npx ng test --no-watch --include src/app/cart.service.spec.ts \
+                     --include ../test/bill.spec.ts"
+                        .to_string()
+                ],
+                none(),
+                none()
+            )
+        );
+        // No spec reaches it: every one runs.
+        assert_eq!(
+            run(&["src/main.ts", "src/app/tax.ts"]),
+            (
+                vec!["npx ng test --no-watch".to_string()],
+                vec!["src/main.ts".to_string()],
+                none()
+            )
+        );
+        // What the project does not test is not its business.
+        assert_eq!(
+            run(&["scripts/seed.mjs", "e2e/login.spec.ts"]),
+            (
+                none(),
+                none(),
+                vec!["scripts/seed.mjs".into(), "e2e/login.spec.ts".into()]
+            )
+        );
+        // A deleted file's specs, with the file gone.
+        std::fs::remove_file(d.join("src/app/cart.service.ts")).unwrap();
+        let mut p = Plan::default();
+        js(&[], &[d.join("src/app/cart.service.ts")], &d, &mut p);
+        assert_eq!(
+            p.tests,
+            ["npx ng test --no-watch --include src/app/cart.service.spec.ts"]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_angular_workspace_names_the_project_it_tests() {
+        let unit = r#""architect": {"test": {"builder": "@angular/build:unit-test"}}"#;
+        let conf = format!(
+            r#"{{"projects": {{
+            "shop": {{"root": "projects/shop", {unit}}},
+            "old": {{"root": "projects/old", "architect": {{"test": {{"builder": "@angular/build:karma"}}}}}},
+            "ui": {{"root": "projects/ui", "sourceRoot": "projects/ui/src", {unit}}}}}}}"#
+        );
+        let d = tree(
+            "ng-many",
+            &[
+                ("web/package.json", "{}"),
+                ("web/angular.json", &conf),
+                ("web/projects/shop/src/page.spec.ts", "import 'ui/button'"),
+                ("web/projects/ui/src/button.ts", ""),
+                ("web/projects/ui/src/button.spec.ts", ""),
+                ("web/projects/ui/src/lonely.ts", ""),
+                ("web/projects/old/src/x.ts", ""),
+            ],
+        );
+        install(&d.join("web"), "ng");
+        let run = |f: &str| {
+            let mut p = Plan::default();
+            let left = js(&[d.join(f)], &[], &d, &mut p);
+            (p.tests, left.len())
+        };
+        // Both the library and the application that uses it.
+        assert_eq!(
+            run("web/projects/ui/src/button.ts").0,
+            [
+                "cd web && npx ng test shop --no-watch --include projects/shop/src/page.spec.ts",
+                "cd web && npx ng test ui --no-watch --include projects/ui/src/button.spec.ts"
+            ]
+        );
+        assert_eq!(
+            run("web/projects/ui/src/lonely.ts").0,
+            ["cd web && npx ng test ui --no-watch"]
+        );
+        assert_eq!(run("web/projects/old/src/x.ts"), (vec![], 1));
         let _ = std::fs::remove_dir_all(&d);
     }
 
