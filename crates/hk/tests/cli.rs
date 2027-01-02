@@ -2599,7 +2599,7 @@ fn prune_acts_on_one_long_session_when_it_is_resumed() {
         hook_in(
             &repo,
             "session-start",
-            serde_json::json!({"session_id": "long", "cwd": repo, "source": source}),
+            serde_json::json!({"session_id": "long", "cwd": real, "source": source}),
         )
     };
     session(299);
