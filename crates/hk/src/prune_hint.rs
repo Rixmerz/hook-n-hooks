@@ -296,6 +296,7 @@ mod tests {
         let report = Report {
             project: "/p".into(),
             sessions: 5,
+            calls: 0,
             items: vec![
                 item(Kind::Mcp, "claude.ai Docs", &[], Want::Off),
                 item(

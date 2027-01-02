@@ -8,14 +8,15 @@
 //!   have been read again until the next compaction;
 //! - what hk's own messages cost, counted the same way;
 //! - what the compactions the agent asked for through hk saved, as if without
-//!   them the context had grown until its window was full. That is a ceiling:
-//!   some of them would have been run by hand.
+//!   them the context had grown until Claude Code compacted it. Where it does
+//!   so is read from the compactions that it ran by itself; only without any is
+//!   it the window. That is a ceiling: some would have been run by hand.
 //!
 //! Everything is weighted by the published price ratios `compact.rs` uses, in
 //! input-token equivalents. Output sizes are characters / 4.
 
-use crate::compact::{parse_iso, window_of, OUT_W, READ_W, SUMMARY_OUT, WRITE_W};
-use crate::stats::{Record, Scope, BASH_OUTPUT_CAP};
+use crate::compact::{parse_iso, window_of, OUT_W, READ_W, SUMMARY_OUT, WRITE_LONG_W, WRITE_W};
+use crate::stats::{Record, Scope};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -43,6 +44,16 @@ struct Line<'a> {
     message: Option<Message<'a>>,
     #[serde(default)]
     attachment: Option<Value>,
+    #[serde(rename = "compactMetadata", default)]
+    compaction: Option<Compaction>,
+}
+
+#[derive(Deserialize)]
+struct Compaction {
+    #[serde(default)]
+    trigger: String,
+    #[serde(rename = "preTokens", default)]
+    before: u64,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +74,14 @@ struct Usage {
     cache_read_input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation: Option<Writes>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+struct Writes {
+    #[serde(default)]
+    ephemeral_1h_input_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -72,10 +91,22 @@ impl Usage {
             + self.cache_read_input_tokens.unwrap_or(0)
     }
 
+    /// Tokens written to the cache, and what they cost.
+    fn written(&self) -> (f64, f64) {
+        let all = self.cache_creation_input_tokens.unwrap_or(0);
+        let long = self
+            .cache_creation
+            .and_then(|c| c.ephemeral_1h_input_tokens)
+            .unwrap_or(0)
+            .min(all);
+        let cost = WRITE_W * (all - long) as f64 + WRITE_LONG_W * long as f64;
+        (all as f64, cost)
+    }
+
     fn weighted(&self) -> f64 {
         let n = |v: Option<u64>| v.unwrap_or(0) as f64;
         n(self.input_tokens)
-            + WRITE_W * n(self.cache_creation_input_tokens)
+            + self.written().1
             + READ_W * n(self.cache_read_input_tokens)
             + OUT_W * n(self.output_tokens)
     }
@@ -89,6 +120,8 @@ struct Scan {
     calls: Vec<(u64, String, Usage)>,
     results: Vec<u64>,
     compactions: Vec<u64>,
+    /// How large the context was when Claude Code compacted it by itself.
+    automatic: Vec<u64>,
     asked: Vec<u64>,
     /// (time, characters) of what hk put in the context.
     notes: Vec<(u64, usize)>,
@@ -159,7 +192,10 @@ impl Scan {
             }
             "user" => self.results.push(ts),
             "system" if l.subtype.as_deref() == Some("compact_boundary") => {
-                self.compactions.push(ts)
+                self.compactions.push(ts);
+                let own = l.compaction.filter(|c| c.trigger == "auto");
+                self.automatic
+                    .extend(own.map(|c| c.before).filter(|b| *b > 0));
             }
             "attachment" => {
                 if let Some(n) = l.attachment.as_ref().and_then(note_chars) {
@@ -206,13 +242,37 @@ impl Scan {
     /// on every later call until a compaction.
     fn cost(&self, t: u64, tokens: f64) -> f64 {
         let reads = self.calls_after(t).len().saturating_sub(1) as f64;
-        tokens * (WRITE_W + READ_W * reads)
+        tokens * (self.write_price() + READ_W * reads)
+    }
+
+    /// What a token written to the cache costs here, on average.
+    fn write_price(&self) -> f64 {
+        let (tokens, cost) = self
+            .calls
+            .iter()
+            .map(|c| c.2.written())
+            .fold((0.0, 0.0), |a, w| (a.0 + w.0, a.1 + w.1));
+        if tokens > 0.0 {
+            cost / tokens
+        } else {
+            WRITE_W
+        }
+    }
+
+    /// Where Claude Code would have compacted: where it did in this session, or
+    /// else in the others, `usual`.
+    fn full(&self, usual: Option<u64>) -> f64 {
+        let peak = self.calls.iter().map(|c| c.2.context()).max().unwrap_or(0);
+        let window = window_of(None, peak) as f64 * FULL;
+        median(&self.automatic)
+            .or(usual)
+            .map_or(window, |t| window.min(t as f64))
     }
 
     /// Net tokens saved by each compaction hk asked for.
-    fn compaction_savings(&self) -> Vec<f64> {
-        let peak = self.calls.iter().map(|c| c.2.context()).max().unwrap_or(0);
-        let full = window_of(None, peak) as f64 * FULL;
+    fn compaction_savings(&self, usual: Option<u64>) -> Vec<f64> {
+        let full = self.full(usual);
+        let price = self.write_price();
         self.compactions
             .iter()
             .filter(|c| self.asked.iter().any(|a| a <= c && *c - a < ASKED_S))
@@ -226,11 +286,23 @@ impl Scan {
                     .iter()
                     .take_while(|x| x.2.context() as f64 + dropped < full)
                     .count() as f64;
-                let cost = READ_W * before + OUT_W * SUMMARY_OUT + WRITE_W * start;
-                Some(dropped * READ_W * turns - cost)
+                let cost = |before: f64| READ_W * before + OUT_W * SUMMARY_OUT + price * start;
+                // Had the context filled up, Claude Code's own one was due.
+                let avoided = if turns < after.len() as f64 {
+                    cost(full)
+                } else {
+                    0.0
+                };
+                Some(dropped * READ_W * turns + avoided - cost(before))
             })
             .collect()
     }
+}
+
+fn median(v: &[u64]) -> Option<u64> {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
 }
 
 /// `<session>.jsonl`, or a file under `<session>/` for a subagent.
@@ -337,6 +409,8 @@ pub fn measure(records: &[Record], scope: &Scope) -> Option<Whole> {
 fn total(recs: &[&Record], scans: &[Scan]) -> Whole {
     let mut w = Whole::default();
     let mut by_session: BTreeMap<&str, Vec<&Scan>> = BTreeMap::new();
+    let automatic: Vec<u64> = scans.iter().flat_map(|s| s.automatic.clone()).collect();
+    let usual = median(&automatic);
     for s in scans {
         by_session.entry(&s.session).or_default().push(s);
         w.calls += s.calls.len();
@@ -346,12 +420,12 @@ fn total(recs: &[&Record], scans: &[Scan]) -> Whole {
             .iter()
             .map(|(t, n)| s.cost(*t, *n as f64 / 4.0))
             .sum::<f64>();
-        let saved = s.compaction_savings();
+        let saved = s.compaction_savings(usual);
         w.compactions += saved.len();
         w.compacted += saved.iter().sum::<f64>();
     }
     for r in recs.iter().filter(|r| r.is_run()) {
-        let tokens = (r.raw.min(BASH_OUTPUT_CAP) as f64 - r.out as f64) / 4.0;
+        let tokens = (r.shown() as f64 - r.out as f64) / 4.0;
         // The session or subagent whose next tool result is this one's.
         let at = by_session
             .get(r.session.as_str())
@@ -401,7 +475,7 @@ impl Whole {
             out.push(row(
                 &format!("compactions it asked for ({})", self.compactions),
                 self.compacted,
-                "  at most: as if none had been run without hk",
+                "  at most: as if without hk only Claude Code had compacted",
             ));
         }
         out.push(row("total", self.net(), ""));
@@ -525,14 +599,66 @@ mod tests {
         for i in 0..10 {
             lines.push(call(4 + i, &format!("c{i}"), 50_000 + 10_000 * i));
         }
-        let saved = scan(&lines).compaction_savings();
+        let saved = scan(&lines).compaction_savings(None);
         // 100k fewer tokens on each call until 190k: 50k..80k, four of them.
-        let cost = 15_000.0 + 15_000.0 + 62_500.0;
+        // Then Claude Code would have paid for a compaction of its own.
+        let cost = |before: f64| 0.1 * before + 15_000.0 + 62_500.0;
         assert_eq!(saved.len(), 1);
         assert!(
-            (saved[0] - (4.0 * 10_000.0 - cost)).abs() < 1e-6,
+            (saved[0] - (4.0 * 10_000.0 + cost(190_000.0) - cost(150_000.0))).abs() < 1e-6,
             "{saved:?}"
         );
+    }
+
+    fn automatic(t: u64, before: u64) -> String {
+        json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(t),
+            "compactMetadata": {"trigger": "auto", "preTokens": before}})
+        .to_string()
+    }
+
+    #[test]
+    fn without_hk_the_context_grows_only_to_where_claude_code_compacts() {
+        let mut lines = vec![
+            call(1, "peak", 400_000),
+            automatic(2, 360_000),
+            json!({"type": "assistant", "timestamp": at(3), "message": {"id": "a",
+                "content": [{"type": "tool_use", "name": "mcp__hook-n-hooks__compact"}],
+                "usage": {"cache_read_input_tokens": 300_000}}})
+            .to_string(),
+            compaction(4),
+        ];
+        for i in 0..5 {
+            lines.push(call(5 + i, &format!("c{i}"), 100_000 + 50_000 * i));
+        }
+        let s = scan(&lines);
+        assert_eq!(s.automatic, vec![360_000]);
+        // 200k fewer on the first two calls, and then an automatic one was due.
+        let cost = |before: f64| 0.1 * before + 15_000.0 + 1.25 * 100_000.0;
+        let wanted = 2.0 * 20_000.0 + cost(360_000.0) - cost(300_000.0);
+        let saved = s.compaction_savings(Some(900_000));
+        assert!((saved[0] - wanted).abs() < 1e-6, "{saved:?}, not {wanted}");
+        // A session with none of its own goes by the others, up to its window.
+        let other = scan(&[call(1, "a", 300_000)]);
+        assert_eq!(other.full(Some(360_000)), 360_000.0);
+        assert_eq!(other.full(None), 950_000.0);
+        assert_eq!(scan(&[call(1, "a", 9_000)]).full(Some(360_000)), 190_000.0);
+    }
+
+    #[test]
+    fn a_cache_write_for_an_hour_costs_more() {
+        let usage = |long: u64| Usage {
+            cache_creation_input_tokens: Some(1_000),
+            cache_creation: Some(Writes {
+                ephemeral_1h_input_tokens: Some(long),
+            }),
+            ..Usage::default()
+        };
+        assert_eq!(usage(0).weighted(), 1_250.0);
+        assert_eq!(usage(1_000).weighted(), 2_000.0);
+        let mut s = scan(&[call(1, "a", 1_000)]);
+        assert_eq!(s.write_price(), WRITE_W);
+        s.calls[0].2 = usage(500);
+        assert_eq!(s.write_price(), 1.625);
     }
 
     #[test]

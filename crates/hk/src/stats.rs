@@ -3,9 +3,9 @@
 //! Each filtered run appends one JSON line to `stats.jsonl`:
 //! `{"ts":1700000000,"session":"abc","filter":"cargo_test","raw":12345,"out":40}`
 //! where `raw` and `out` are character counts. Tokens are estimated as
-//! `chars / 4`. `raw` is capped at [`BASH_OUTPUT_CAP`] because Claude Code
-//! itself truncates longer Bash output, so counting beyond that would
-//! overstate the savings.
+//! `chars / 4`. Of a Bash output over [`BASH_OUTPUT_CAP`] only [`PREVIEW`]
+//! counts, because Claude Code itself shows no more of it: counting the rest
+//! would overstate the savings.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +14,8 @@ use std::path::Path;
 
 /// Claude Code's default `BASH_MAX_OUTPUT_LENGTH`.
 pub const BASH_OUTPUT_CAP: usize = 30_000;
+/// Of a longer output Claude Code keeps a file, and shows this much of it.
+pub const PREVIEW: usize = 2_200;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Record {
@@ -79,13 +81,22 @@ impl Record {
         !is_miss(self) && self.kind != "reread" && !self.counts_an_image()
     }
 
+    /// Chars that would have reached the context without hk.
+    pub fn shown(&self) -> usize {
+        if self.raw > BASH_OUTPUT_CAP && self.kind != "mcp" {
+            PREVIEW
+        } else {
+            self.raw.min(BASH_OUTPUT_CAP)
+        }
+    }
+
     pub fn saved_chars(&self) -> usize {
-        self.raw.min(BASH_OUTPUT_CAP).saturating_sub(self.out)
+        self.shown().saturating_sub(self.out)
     }
 
     /// Chars hk added: a wrapped output longer than the raw one costs tokens.
     pub fn lost_chars(&self) -> usize {
-        self.out.saturating_sub(self.raw.min(BASH_OUTPUT_CAP))
+        self.out.saturating_sub(self.shown())
     }
 }
 
@@ -130,7 +141,7 @@ pub struct Agg {
 impl Agg {
     fn add(&mut self, r: &Record) {
         self.runs += 1;
-        self.raw += r.raw.min(BASH_OUTPUT_CAP);
+        self.raw += r.shown();
         self.out += r.out;
         self.saved += r.saved_chars();
         self.lost += r.lost_chars();
@@ -285,7 +296,7 @@ pub fn report_scoped(records: &[Record], scope: &Scope) -> String {
     let missed: usize = records
         .iter()
         .filter(|r| scope.keep(r) && is_miss(r))
-        .map(|r| r.raw.min(BASH_OUTPUT_CAP))
+        .map(Record::shown)
         .sum();
     if missed > 0 {
         out.push(format!(
@@ -397,7 +408,7 @@ pub fn misses(records: &[Record], scope: &Scope) -> String {
         let reason = reason.split(':').next().unwrap_or(reason);
         let e = by.entry((reason, &r.filter)).or_default();
         e.0 += 1;
-        e.1 += r.raw.min(BASH_OUTPUT_CAP);
+        e.1 += r.shown();
     }
     if by.is_empty() {
         return "hk: no unwrapped large outputs recorded".into();
@@ -450,7 +461,13 @@ mod tests {
 
     #[test]
     fn caps_raw_at_bash_limit() {
-        assert_eq!(rec("s", "f", 100_000, 0).saved_chars(), BASH_OUTPUT_CAP);
+        assert_eq!(rec("s", "f", 30_000, 0).saved_chars(), BASH_OUTPUT_CAP);
+        // Claude Code shows the start of a longer one, and keeps the rest.
+        assert_eq!(rec("s", "f", 30_001, 200).saved_chars(), PREVIEW - 200);
+        assert_eq!(rec("s", "f", 100_000, 3_000).lost_chars(), 3_000 - PREVIEW);
+        let mut mcp = rec("s", "f", 100_000, 0);
+        mcp.kind = "mcp".into();
+        assert_eq!(mcp.saved_chars(), BASH_OUTPUT_CAP);
         assert_eq!(rec("s", "f", 10, 40).saved_chars(), 0);
         assert_eq!(rec("s", "f", 10, 40).lost_chars(), 30);
     }

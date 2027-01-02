@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub struct Calls {
     /// Main sessions read.
     pub sessions: usize,
+    /// Calls of any tool, built-in ones included.
+    pub total: usize,
     /// MCP tool calls per server segment (`mcp__<segment>__tool`).
     pub mcp: BTreeMap<String, usize>,
     /// Skills, subagent types and slash commands, by full name
@@ -81,6 +83,7 @@ impl Calls {
     }
 
     fn record_tool(&mut self, block: &Value) {
+        self.total += 1;
         let name = block.get("name").and_then(Value::as_str).unwrap_or("");
         if let Some(rest) = name.strip_prefix("mcp__") {
             let seg = rest.split("__").next().unwrap_or(rest);

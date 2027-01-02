@@ -1,8 +1,9 @@
 # hook-n-hooks
 
-Token-saving hooks for Claude Code. `hook-n-hooks` is a Claude Code plugin
-backed by one small Rust binary, `hk`. It cuts the tokens Claude spends reading
-test runs, build errors and package installs. It formats the files Claude edits,
+Hooks that keep Claude Code's context small and its work checked. `hook-n-hooks`
+is a Claude Code plugin backed by one small Rust binary, `hk`. It shortens what
+Claude reads of test runs, build errors and package installs, and switches off
+what a project loads but never calls. It formats the files Claude edits,
 and it gives Claude a compact map of the repository at session start. It does
 not block any tool call: blocking and safety are what Claude Code's own
 permission modes are for. The one thing it holds back is a turn that would end
@@ -14,6 +15,15 @@ no summary is shown as it is, with nothing added. There is no telemetry, and
 stats stay on your machine.
 
 ## What it saves
+
+Expect a few percent of the whole bill, not half of it. In five weeks of one
+person's heavy use (51,000 calls), `hk stats` gives +2.2%: +0.3% from shorter
+outputs, -0.2% for hk's own messages and at most +2.1% from the compactions it
+asked for. Shorter outputs save little because most of the bill is the context
+being read again on every call: 64% there, 21% writing it to the cache and 15%
+output. What the projects loaded and never called cost another 5%, which is what
+[`hk prune`](#prune-what-a-project-never-calls) is for. Run `hk stats` for your
+own figures.
 
 | Hook | What it does |
 | --- | --- |
@@ -535,14 +545,15 @@ what must survive and what to go on with.
   equivalents with the published ratios (cache read 0.1x, cache write 1.25x,
   output 5x). Cost of compacting now = context x (0.1 warm, 1.0 cold) + a
   summary assumed at 3,000 output tokens + the new context written to the
-  cache. The new context is measured: after each compaction hk reads the first
+  cache (1.25x, or 2x when the transcript shows that it is kept for an hour).
+  The new context is measured: after each compaction hk reads the first
   context size in the transcript and uses the median of the last 20 (stored in
   `compact-after.jsonl` in its data folder), and 20,000 tokens until it has
   seen 3. Each later turn then saves (context - new context) x 0.1. Turns to pay for itself = ceil(cost / saving). At `worth` hk advises only
-  with a warm cache and a payback within `compact.max_payback_turns` (10); at
+  with a warm cache and a payback within `compact.max_payback_turns` (20); at
   `pressing` it advises either way and says when the cache is cold. These
   constants are named in `compact.rs` (`AFTER_TOKENS`, `SUMMARY_OUT`, `READ_W`,
-  `WRITE_W`, `OUT_W`, `TTL_S`, `TTL_LONG_S`, `WARM_MARGIN_S`); only the three
+  `WRITE_W`, `WRITE_LONG_W`, `OUT_W`, `TTL_S`, `TTL_LONG_S`, `WARM_MARGIN_S`); only the three
   config keys above are configurable.
 - **What the agent is told.** The stop is sent back once, with one line of facts
   and the offer, for example: `context 120k tokens (60% of the 200k window),
@@ -735,7 +746,7 @@ enabled = true           # at a good moment, offer the agent a `compact` tool (s
 mode = "agent"           # or "suggest" (only the person is told) or "off"
 worth_tokens = 150000    # from this size (or 50% of the window), at a clean break
 pressing_tokens = 300000 # from this size (or 80%), whatever the tree
-max_payback_turns = 10   # at the first level, only when compacting pays for itself within this many turns
+max_payback_turns = 20   # at the first level, only when compacting pays for itself within this many turns
 
 [shell_edits]
 enabled = true           # files written by a shell command are checked like edited ones
@@ -815,11 +826,11 @@ its own commit rules turns the line off with `[commits] intent = false`.
 
 ```
 $ hk stats
-Of everything Claude Code spent (4640 calls, tokens weighted by price), hk saved:
-  shorter outputs                  +0.6%
+Of everything Claude Code spent (51126 calls, tokens weighted by price), hk saved:
+  shorter outputs                  +0.3%
   hk's own messages                -0.2%
-  compactions it asked for (27)   +16.7%  at most: as if none had been run without hk
-  total                           +17.1%
+  compactions it asked for (155)   +2.1%  at most: as if without hk only Claude Code had compacted
+  total                            +2.2%
 
 Estimated tokens saved: 218 over 2 run(s) (1248 -> 376 chars, tokens = chars/4)
   69% shorter: a share of the output hk shortened or tried to, not of all your tokens
@@ -831,12 +842,15 @@ pytest                1           72
 
 The first block is the one that says what hk is worth. It reads the transcripts
 of the period (subagents included) and weighs tokens by the published price
-ratios (cache read 0.1x, cache write 1.25x, output 5x). A cut output counts
+ratios (cache read 0.1x, cache write 1.25x or 2x when kept for an hour, output
+5x). A cut output counts
 once when it would have been written and again on every later call that would
 have read it, until the next compaction; what hk itself puts in the context
-costs the same way. The compactions are those the agent asked for through hk's
-`compact` tool, compared with a context that grows until its window is full:
-a ceiling, since some of them would have been run by hand. Expect a few seconds
+costs the same way. Of an output over 30,000 characters only the 2,200 that
+Claude Code shows by itself count as saved. The compactions are those the agent asked for through hk's
+`compact` tool, compared with a context that grows until Claude Code compacts it
+by itself, at the size where it did so in your transcripts (its window, if it
+never did): a ceiling, since some of them would have been run by hand. Expect a few seconds
 for a month of heavy use; `--quick` skips it.
 
 The percentage in the second block is of the outputs hk handled only. It is
@@ -1195,7 +1209,8 @@ project from then on. Changes take effect in the next session.
 enabled = true       # report at SessionStart (fresh starts only)
 auto_apply = false   # also switch them off
 sessions = 10        # newest sessions audited
-min_sessions = 5     # fewer than this: only what no project uses goes off (see below)
+min_sessions = 5     # fewer than this, and fewer calls than min_calls: only what no project uses goes off
+min_calls = 300      # so many tool calls are enough in however few sessions; 0 = only sessions count
 keep = []            # names never switched off (server, plugin or skill)
 hint_tokens = 3000   # one SessionStart line when the never-called set costs this much; 0 = off
 
@@ -1203,11 +1218,15 @@ hint_tokens = 3000   # one SessionStart line when the never-called set costs thi
 po-agent = "product-context.md"
 ```
 
-A folder with fewer than `min_sessions` sessions says little about what it
-needs, so there hk goes by the whole machine, as Claude Code counts it: a plugin
+One session can hold weeks of work, so a project counts as known after
+`min_sessions` sessions or `min_calls` tool calls. A folder with less says little
+about what it needs, so there hk goes by the whole machine, as Claude Code counts it: a plugin
 unused in the last 50 session starts goes off, and a skill unused for 30 days is
 listed by name only. Skills you added in the last 30 days, and MCP servers, are
 left alone.
+
+With `auto_apply` the audit also runs when a session is resumed, for projects
+that are never started afresh.
 
 With `enabled = false` (the default), a fresh SessionStart still prints one
 line when what the project never calls costs at least `hint_tokens` tokens

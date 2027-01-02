@@ -2566,6 +2566,55 @@ fn prune_switches_off_a_synced_plugin_nobody_uses() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+/// A project worked on in one long session, only ever resumed, is audited too.
+#[cfg(unix)]
+#[test]
+fn prune_acts_on_one_long_session_when_it_is_resumed() {
+    let repo = verify_repo("prune-long", "[prune]\nenabled = true\nauto_apply = true\n");
+    let claude = repo.parent().unwrap().join("claude");
+    let json = claude.join(".claude.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    cfg["mcpServers"] = serde_json::json!({"idle": {"command": "x"}, "busy": {"command": "x"}});
+    std::fs::write(&json, cfg.to_string()).unwrap();
+    let real = std::fs::canonicalize(&repo).unwrap();
+    let folder: String = real
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let transcripts = claude.join("projects").join(folder);
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let call = |tool: &str| {
+        serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": tool, "input": {}}]}})
+        .to_string()
+            + "\n"
+    };
+    let session = |calls: usize| {
+        let text = call("mcp__busy__look") + &call("Bash").repeat(calls - 1);
+        std::fs::write(transcripts.join("long.jsonl"), text).unwrap();
+    };
+    let start = |source: &str| {
+        hook_in(
+            &repo,
+            "session-start",
+            serde_json::json!({"session_id": "long", "cwd": real, "source": source}),
+        )
+    };
+    session(299);
+    assert!(!start("resume").contains("hk prune"));
+    session(300);
+    assert!(!start("compact").contains("hk prune"));
+    let out = start("resume");
+    assert!(
+        out.contains("switched off: idle") && !out.contains("busy"),
+        "{out}"
+    );
+    assert!(!start("resume").contains("hk prune"), "said once");
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// A commit is when finished requests are forgotten: the agent is told which
 /// are open.
 #[cfg(unix)]
