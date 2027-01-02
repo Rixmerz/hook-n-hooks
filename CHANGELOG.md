@@ -12,11 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Angular projects tested by `@angular/build:unit-test` are checked with `ng test --no-watch --include <spec>`, for the specs that import a changed file, or with all of the project's when none does. hk ran `vitest related`, which cannot resolve what the Angular CLI prepares, so every stop was sent back with "0 failed, 0 passed". A `verify.commands` written only to avoid that can go.
 - `ng test` with vitest shows the tests that failed. It was summed up as a build, `✗ ng build failed: 0 error(s)`, and a passing run did not say how many tests ran.
 
-## [1.24.1] - 2026-12-28
+## [1.25.1] - 2027-01-01
 
 ### Fixed
 
-- The tests build on Windows again. 1.24.0 was tagged but never released because of it; its changes ship here.
+- `hk run` no longer crashes, or drops text that is not secret, when the value of a secret holds another key and its value, as in `{"token": "api_key:abcd1234"}`. The crash lost the command's output and its exit status.
+
+## [1.25.0] - 2026-12-29
+
+### Added
+
+- When 20 files or more of a session have gone 2 hours without a commit, a hook tells the agent to commit the parts that are finished and checked, if your rules let it, or to tell you. A task that lasts hours could keep everything uncommitted, where nobody can review it or undo one part. `[uncommitted] enabled = false` turns it off.
+
+### Fixed
+
+- The Stop check and `hk affected` no longer pick tests from folders git ignores. A project that saves the output of a tool in one had copies of its tests there, and hk ran them and sent their failures back to the agent.
+- What Relay types to ask about a long leg is not recorded as a request of yours.
+- A release goes out when GitHub gives no macOS machine, and the macOS binaries are added once they are built. 1.24.0 and 1.24.1 were never released because of that, while the plugin already asked for them. Their changes ship here.
+- `hk tune` works in a project opened through a symbolic link. The hook kept its records under the link and the command its rules under the real folder, so a rule was never applied.
+- hk's own tests pass inside a session that Relay opened.
+
+## [1.24.1] - 2026-12-28 [not released]
+
+### Fixed
+
+- The tests build on Windows again. 1.24.0 was tagged but never released because of it.
 
 ## [1.24.0] - 2026-12-28 [not released]
 

@@ -27,6 +27,7 @@ pub mod memory;
 pub mod park;
 pub mod paths;
 pub mod permissions;
+pub mod pile;
 pub mod proc;
 pub mod prune;
 pub mod prune_hint;

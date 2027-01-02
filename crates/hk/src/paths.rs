@@ -109,6 +109,22 @@ pub fn project_root(dir: &std::path::Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// The name records and rules keep for the project `dir` is in. A hook gets the
+/// folder as it was opened and a command sees the real one, so a project opened
+/// through a link would have two names.
+pub fn project_name(dir: &std::path::Path) -> String {
+    real(project_root(dir)).display().to_string()
+}
+
+/// `dir` without links. On Windows as it is: there the real path has a prefix
+/// that the names already kept do not.
+pub fn real(dir: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        return dir;
+    }
+    std::fs::canonicalize(&dir).unwrap_or(dir)
+}
+
 /// Global user config: `$HK_CONFIG`, else `$XDG_CONFIG_HOME/hk/hk.toml`,
 /// else `~/.config/hk/hk.toml` (every OS, so one path is documented).
 pub fn user_config() -> Option<PathBuf> {

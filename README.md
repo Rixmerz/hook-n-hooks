@@ -308,6 +308,14 @@ none uses a word or number the one before found, a PostToolUse hook suggests
 sending such calls in one message. It says so once per session, and again after
 a compaction. Turn it off with `[batch] enabled = false`.
 
+## Work without a commit
+
+When 20 files or more of a session have gone 2 hours without a commit, a
+PostToolUse hook tells the agent to commit the parts that are finished and
+checked, if your rules let it, or to tell you. What was uncommitted before the
+session does not count. It says so once per commit, and again after a
+compaction. Turn it off with `[uncommitted] enabled = false`.
+
 ## Formatting
 
 After `Edit`, `Write` and `MultiEdit` the touched file is formatted with the
@@ -766,6 +774,9 @@ tighten = false          # show fewer lines of a filter whose logs are never re-
 enabled = true
 
 [batch]                  # say so when independent look-ups go one per turn
+enabled = true
+
+[uncommitted]            # say so when a lot of work has gone hours without a commit
 enabled = true
 
 [session_start]

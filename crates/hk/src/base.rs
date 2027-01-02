@@ -10,7 +10,7 @@
 //! session's work: only those the reflog says were made here count.
 
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -93,6 +93,59 @@ fn uncommitted(root: &Path) -> BTreeSet<String> {
     differs(root, head.as_deref().unwrap_or(EMPTY_TREE))
 }
 
+/// Files and folders under `root` that git ignores. A folder with nothing
+/// tracked in it comes as one name.
+pub fn ignored(root: &Path) -> HashSet<PathBuf> {
+    let args = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ];
+    git(root, &args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(|n| root.join(n.trim_end_matches('/')))
+        .collect()
+}
+
+/// Work of this session that no commit holds.
+pub struct Pile {
+    pub files: usize,
+    /// Seconds since the last commit, or since the session began if later.
+    pub age: u64,
+    pub head: String,
+}
+
+/// The uncommitted work under `root`, without what was there before the
+/// session. `None` when the session has no record of how it began.
+pub fn pile(root: &Path, session: &str, now: u64) -> Option<Pile> {
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(file(root, session)).ok()?).ok()?;
+    let began = v["at"].as_u64()?;
+    let head = commit(root, "HEAD").unwrap_or_default();
+    let landed = git(root, &["log", "-1", "--format=%ct"])
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let mut names = uncommitted(root);
+    names.retain(|n| !untouched(root, &v, n));
+    Some(Pile {
+        files: names.len(),
+        age: now.saturating_sub(began.max(landed)),
+        head,
+    })
+}
+
+/// Whether `n` is as it was when the record `v` of the session was made.
+fn untouched(root: &Path, v: &Value, n: &str) -> bool {
+    v["dirty"]
+        .get(n)
+        .is_some_and(|s| *s == json!(stamp(&root.join(n))))
+}
+
 /// Size and modification time; `None` for a file that is gone.
 fn stamp(p: &Path) -> Option<(u64, u64)> {
     let m = std::fs::metadata(p).ok()?;
@@ -134,6 +187,7 @@ fn save(root: &Path, session: &str, dirty: &BTreeSet<String>) {
         .collect();
     let v = json!({
         "commit": commit(root, "HEAD"), "dirty": stamps, "moves": moves(root).len(),
+        "at": crate::paths::now(),
     });
     crate::session::write(&file(root, session), &v.to_string());
 }
@@ -148,14 +202,9 @@ pub fn since(root: &Path, session: &str) -> Changes {
     else {
         return Changes::of(root, now);
     };
-    let untouched = |n: &String| {
-        v["dirty"]
-            .get(n)
-            .is_some_and(|s| *s == json!(stamp(&root.join(n))))
-    };
     let mut names = now;
     names.extend(committed_since(root, &v));
-    names.retain(|n| !untouched(n));
+    names.retain(|n| !untouched(root, &v, n));
     Changes::of(root, names)
 }
 
@@ -386,6 +435,29 @@ mod tests {
         // The person's file counts once the session touches it.
         put(&d, "mine.txt", "touched by the session too");
         assert_eq!(names(&since(&d, &s).files), ["mine.txt"]);
+        let _ = std::fs::remove_file(file(&d, &s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_pile_is_the_uncommitted_work_of_the_session() {
+        let d = repo("pile");
+        let s = format!("pile-{}", std::process::id());
+        put(&d, "a.txt", "1");
+        all(&d);
+        put(&d, "old.txt", "there before");
+        assert!(pile(&d, &s, 0).is_none(), "nothing is known of the session");
+        remember(&d, &s);
+        put(&d, "a.txt", "22");
+        put(&d, "new.txt", "1");
+        let later = crate::paths::now() + 7_200;
+        let p = pile(&d, &s, later).unwrap();
+        assert_eq!(p.files, 2);
+        assert!((7_190..=7_210).contains(&p.age), "{}", p.age);
+        all(&d);
+        let landed = pile(&d, &s, later).unwrap();
+        assert_eq!(landed.files, 0);
+        assert_ne!(landed.head, p.head);
         let _ = std::fs::remove_file(file(&d, &s));
         let _ = std::fs::remove_dir_all(&d);
     }
