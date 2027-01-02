@@ -41,7 +41,7 @@ Usage:
   hk affected [DIR] [--run]
       Print the narrowest test commands that cover the files changed in DIR's
       repository (cargo -p, go packages, vitest related, jest
-      --findRelatedTests, pytest --testmon or importing tests, deno test);
+      --findRelatedTests, ng test --include, pytest --testmon or importing tests, deno test);
       --run runs them.
   hk verify [DIR] [--base REV] [--stats]
       Run now what the Stop hook runs: the tests that cover the changed files

@@ -18,6 +18,8 @@ const CASES: &[(&str, &str, &str, i32)] = &[
     ("pytest", "fail", "pytest", 1),
     ("vitest", "pass", "npx vitest run", 0),
     ("vitest", "fail", "npx vitest run", 1),
+    ("ng_test", "pass", "npx ng test --no-watch", 0),
+    ("ng_test", "fail", "npx ng test --no-watch", 1),
     ("jest", "pass", "npx jest --ci", 0),
     ("jest", "fail", "npx jest --ci", 1),
     ("go_test", "pass", "go test ./...", 0),

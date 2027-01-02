@@ -1,0 +1,29 @@
+---
+source: crates/hk/tests/fixtures.rs
+expression: report
+---
+used: angular
+raw chars: 1839
+compact chars: 357
+--- final output
+✗ 1 failed, 1 passed
+FAIL |shop| src/app/zz.spec.ts > suma > falla a propósito
+  AssertionError: expected 2 to be 3 // Object.is equality
+  - Expected
+  + Received
+  - 3
+  + 2
+  ❯ src/app/zz.spec.ts:2:72
+  ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
+  ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
+--- angular filter output
+✗ 1 failed, 1 passed
+FAIL |shop| src/app/zz.spec.ts > suma > falla a propósito
+  AssertionError: expected 2 to be 3 // Object.is equality
+  - Expected
+  + Received
+  - 3
+  + 2
+  ❯ src/app/zz.spec.ts:2:72
+  ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
+  ❯ new ZoneAwarePromise /work/node_modules/zone.js/fesm2015/zone.js:2701:25
